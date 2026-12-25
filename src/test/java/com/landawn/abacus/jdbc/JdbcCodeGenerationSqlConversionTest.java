@@ -6,15 +6,19 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.SQLException;
+import java.util.Arrays;
 import java.util.List;
 
 import javax.sql.DataSource;
 
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -22,7 +26,7 @@ import org.mockito.Mockito;
 
 import com.landawn.abacus.jdbc.JdbcCodeGenerationUtil.DollarQuoteMode;
 import com.landawn.abacus.jdbc.JdbcCodeGenerationUtil.SqlCommentStyle;
-import com.landawn.abacus.util.function.QuadFunction;
+import com.landawn.abacus.query.SqlDialect.ProductInfo;
 
 class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupport {
 
@@ -199,25 +203,6 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
     }
 
     @ParameterizedTest
-    @ValueSource(ints = { java.sql.Types.REAL, java.sql.Types.FLOAT, java.sql.Types.DATE, java.sql.Types.TIME, java.sql.Types.TIME_WITH_TIMEZONE,
-            java.sql.Types.TIMESTAMP_WITH_TIMEZONE })
-    void sqlTypeMappingsIncludeNumericAndTemporalTypes(final int sqlType) throws Exception {
-        final java.lang.reflect.Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("getClassNameBySqlType", int.class);
-        method.setAccessible(true);
-        final String expected = switch (sqlType) {
-            case java.sql.Types.REAL -> "java.lang.Float";
-            case java.sql.Types.FLOAT -> "java.lang.Double";
-            case java.sql.Types.DATE -> "java.sql.Date";
-            case java.sql.Types.TIME -> "java.sql.Time";
-            case java.sql.Types.TIME_WITH_TIMEZONE -> "java.time.OffsetTime";
-            case java.sql.Types.TIMESTAMP_WITH_TIMEZONE -> "java.time.OffsetDateTime";
-            default -> throw new IllegalArgumentException("Unexpected test type: " + sqlType);
-        };
-
-        assertEquals(expected, method.invoke(null, sqlType));
-    }
-
-    @ParameterizedTest
     @ValueSource(strings = { "\"a\\b\"(id)", "\"a\\\"(id)", "\"a\"\"b\"(id)", "[a]]b](id)" })
     void columnListScannerSkipsEscapedDelimiters(final String sql) throws Exception {
         final java.lang.reflect.Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("findColumnListOpeningParenthesis", String.class, int.class);
@@ -285,28 +270,6 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
 
         assertTrue(assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(dataSource, sql)).getMessage()
                 .contains("Not an INSERT INTO SQL"));
-    }
-
-    // fieldTypeConverter — L485
-    @Test
-    public void testGenerateEntityClass_WithFieldTypeConverter() throws SQLException {
-        setupFullGenerateEntityClassMock();
-        final QuadFunction<String, String, String, String, String> converter = (entity, field, col, cls) -> "java.lang.Object";
-        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder().fieldTypeConverter(converter).build();
-        final String result = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", "SELECT * FROM order_history WHERE 1 > 2", config);
-        assertNotNull(result);
-        assertTrue(result.contains("Object id") || result.contains("Object created_at"));
-    }
-
-    // Exercise line 864 — mapColumClassName returns Object.class when columnClassName is empty
-    @Test
-    public void testGenerateEntityClass_FieldTypeConverterReturnsEmptyString() throws SQLException {
-        setupFullGenerateEntityClassMock();
-        final QuadFunction<String, String, String, String, String> converter = (entity, field, col, cls) -> "";
-        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder().fieldTypeConverter(converter).build();
-        final String result = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", "SELECT * FROM order_history WHERE 1 > 2", config);
-        assertNotNull(result);
-        assertTrue(result.contains("Object "));
     }
 
     // convertInsertSqlToUpdateSql(DataSource, insertSql) - line 1762
@@ -854,5 +817,216 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
         final DataSource ds = Mockito.mock(DataSource.class);
         when(ds.getConnection()).thenReturn(connection); // setUp() makes `connection` report MySQL 8.0
         return ds;
+    }
+
+    private static Connection connectionReporting(final String productName) throws SQLException {
+        final Connection conn = Mockito.mock(Connection.class);
+        final DatabaseMetaData metaData = Mockito.mock(DatabaseMetaData.class);
+        when(conn.getMetaData()).thenReturn(metaData);
+        when(metaData.getDatabaseProductName()).thenReturn(productName);
+        when(metaData.getIdentifierQuoteString()).thenReturn(SqlIdentifierUtil.quoteString(ProductInfo.of(productName, "1")));
+        when(metaData.getDatabaseProductVersion()).thenReturn("1.0");
+        return conn;
+    }
+
+    @Test
+    void convertInsertSqlToUpdateSql_validatesBlankAndInsertIntoPrefixBeforeProductLookup() {
+        final DataSource unusedDs = mock(DataSource.class);
+        final Connection unusedConn = mock(Connection.class);
+
+        for (final String invalidSql : Arrays.asList(null, "", "   ", "\t\n", "SELECT 1", "UPDATE t SET a = 1", "INSERT t(a) VALUES (1)", "INSERT INTO")) {
+            assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(unusedDs, invalidSql));
+            assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(unusedDs, invalidSql, "id = 1"));
+            assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(unusedConn, invalidSql));
+            assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(unusedConn, invalidSql, "id = 1"));
+        }
+
+        verifyNoInteractions(unusedDs, unusedConn);
+    }
+
+    @Test
+    void convertInsertSqlToUpdateSql_connectionOverloadsConvertAndValidateConnection() {
+        assertTrue(assertThrows(IllegalArgumentException.class,
+                () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql((Connection) null, "INSERT INTO t(a) VALUES (1)")).getMessage().contains("conn"));
+
+        assertEquals("UPDATE order_history SET id = 1, status = 'OPEN'",
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(connection, "INSERT INTO order_history(id, status) VALUES (1, 'OPEN')"));
+        assertEquals("UPDATE order_history SET status = 'CLOSED' WHERE id = 42",
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(connection, "INSERT INTO order_history(status) VALUES ('CLOSED')", "id = 42"));
+        assertEquals("UPDATE order_history SET status = 'CLOSED'",
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(connection, "INSERT INTO order_history(status) VALUES ('CLOSED')", "   "));
+    }
+
+    @Test
+    void mysqlAndMariaDbExecutableCommentsInColumnListAreRejected() throws SQLException {
+        for (final String product : List.of("MySQL", "MariaDB")) {
+            when(databaseMetaData.getDatabaseProductName()).thenReturn(product);
+            assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(connection, "INSERT INTO t(a /*!50000 , b */) VALUES (1)", null));
+            assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(connection, "INSERT INTO t(a, /*M!100100 b, */ c) VALUES (1, 2)", null));
+        }
+    }
+
+    @Test
+    void arrayBodyHandlesOracleQLiteralsAndDialectDollarQuoteMode() throws SQLException {
+        when(databaseMetaData.getDatabaseProductName()).thenReturn("Oracle");
+        final String update = JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(connection, "INSERT INTO t(a, b) VALUES (arr[q'(a'(b], 99)'], 2)", null);
+        assertEquals("UPDATE t SET a = arr[q'(a'(b], 99)'], b = 2", update);
+
+        final String h2Expr = "arr[$tag$ + '] ORDER BY id']";
+        assertTrue(JdbcCodeGenerationUtil.startsArrayExpression(h2Expr, 3, 0, 3, SqlCommentStyle.H2, false, -1, DollarQuoteMode.UNTAGGED_ONLY));
+
+        final String nonDollarExpr = "arr[$price$ + '] ORDER BY id']";
+        assertTrue(JdbcCodeGenerationUtil.startsArrayExpression(nonDollarExpr, 3, 0, 3, SqlCommentStyle.ORACLE, false, -1, DollarQuoteMode.NONE));
+        assertTrue(JdbcCodeGenerationUtil.startsArrayExpression(nonDollarExpr, 3, 0, 3, SqlCommentStyle.MYSQL, false, -1, DollarQuoteMode.NONE));
+        assertTrue(JdbcCodeGenerationUtil.startsArrayExpression(nonDollarExpr, 3, 0, 3, SqlCommentStyle.HSQLDB, false, -1, DollarQuoteMode.NONE));
+
+        final String oracleQExpr = "arr[q'(a'(b] ORDER BY id)']";
+        assertTrue(JdbcCodeGenerationUtil.startsArrayExpression(oracleQExpr, 3, 0, 3, SqlCommentStyle.ORACLE, false, -1, DollarQuoteMode.NONE));
+
+        final String midIdentifierQ = "arr[seq'x] ORDER BY id']";
+        assertTrue(JdbcCodeGenerationUtil.startsArrayExpression(midIdentifierQ, 3, 0, 3, SqlCommentStyle.ORACLE, false, -1, DollarQuoteMode.NONE));
+    }
+
+    @Test
+    void arraySubscriptsAfterSupplementaryUnicodeHashAndPositionalParamsWork() throws SQLException {
+        when(databaseMetaData.getDatabaseProductName()).thenReturn("PostgreSQL");
+        assertEquals("UPDATE t SET a = \uD801\uDC00['a], b'], b = 2",
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(connection, "INSERT INTO t(a, b) VALUES (\uD801\uDC00['a], b'], 2)", null));
+        assertEquals("UPDATE t SET a = col\uD801\uDC00['a], b'], b = 2",
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(connection, "INSERT INTO t(a, b) VALUES (col\uD801\uDC00['a], b'], 2)", null));
+        assertEquals("UPDATE t SET a = $1['a], b'], b = 2",
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(connection, "INSERT INTO t(a, b) VALUES ($1['a], b'], 2)", null));
+        assertEquals("UPDATE t SET a = #{arr}['a], b'], b = 2",
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(connection, "INSERT INTO t(a, b) VALUES (#{arr}['a], b'], 2)", null));
+
+        final String hashExpr = "#{arr}['] ORDER BY id']";
+        assertTrue(JdbcCodeGenerationUtil.startsArrayExpression(hashExpr, 6, 0, 6, SqlCommentStyle.NESTED_BLOCKS, false, -1, DollarQuoteMode.FULL));
+    }
+
+    @Nested
+    class InsertConversionComments {
+
+        private String convert(final String product, final String insertSql, final String where) throws SQLException {
+            return JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(connectionReporting(product), insertSql, where);
+        }
+
+        @Test
+        void commentsBetweenColumnListValuesKeywordAndValueListAreSkipped() throws SQLException {
+            assertEquals("UPDATE t SET a = 1, b = 2 WHERE id = 3", convert("PostgreSQL", "INSERT INTO t(a, b) /* note */ VALUES /* tuple */ (1, 2)", "id = 3"));
+            assertEquals("UPDATE t SET a = 1, b = 2 WHERE id = 3", convert("PostgreSQL", "INSERT INTO t(a, b) -- note\nVALUES -- tuple\n(1, 2)", "id = 3"));
+            assertEquals("UPDATE t SET a = 1 WHERE id = 3", convert("MySQL", "INSERT INTO t(a)\n# note\nVALUES(1)", "id = 3"));
+            assertEquals("UPDATE t SET a = 1 WHERE id = 3", convert("H2", "INSERT INTO t(a) // note\nVALUES/**/(1)", "id = 3"));
+        }
+
+        @Test
+        void trailingCommentsAreDroppedSoTheWhereClauseStaysOutsideThem() throws SQLException {
+            assertEquals("UPDATE t SET a = 1, b = 2 WHERE id = 3", convert("PostgreSQL", "INSERT INTO t(a, b) VALUES (1, 2) -- seed row", "id = 3"));
+            assertEquals("UPDATE t SET a = 1, b = 2 WHERE id = 3", convert("PostgreSQL", "INSERT INTO t(a, b) VALUES (1, 2); -- seed row\n", "id = 3"));
+            assertEquals("UPDATE t SET a = 1 WHERE id = 3", convert("Oracle", "INSERT INTO t(a) VALUES (1) /* x */ ; /* y */", "id = 3"));
+            assertEquals("UPDATE t SET a = 1 WHERE id = 3", convert("MySQL", "INSERT INTO t(a) VALUES (1); # seed row", "id = 3"));
+        }
+
+        @Test
+        void sqlAfterTheTupleIsStillRejected() {
+            assertThrows(IllegalArgumentException.class, () -> convert("PostgreSQL", "INSERT INTO t(a) VALUES (1) /* x */ RETURNING a", null));
+            assertThrows(IllegalArgumentException.class, () -> convert("PostgreSQL", "INSERT INTO t(a) VALUES (1); -- x\nDELETE FROM t", null));
+            assertThrows(IllegalArgumentException.class, () -> convert("PostgreSQL", "INSERT INTO t(a) VALUES (1);;", null));
+            assertThrows(IllegalArgumentException.class, () -> convert("MySQL", "INSERT INTO t(a) VALUES (1) /*!50000 ON DUPLICATE KEY UPDATE a = 2 */", null));
+            assertThrows(IllegalArgumentException.class, () -> convert("MariaDB", "INSERT INTO t(a) /*M!100000 */ VALUES (1)", null));
+            assertThrows(IllegalArgumentException.class, () -> convert("MySQL", "INSERT INTO t(a) VALUES (1) --x", null));
+
+            final IllegalArgumentException unclosed = assertThrows(IllegalArgumentException.class,
+                    () -> convert("PostgreSQL", "INSERT INTO t(a) VALUES (1) /* x", null));
+            assertTrue(unclosed.getMessage().contains("unclosed block comment"), unclosed.getMessage());
+        }
+    }
+
+    @Nested
+    class SnowflakeAndDuckDbConversion {
+
+        private String convert(final String product, final String insert, final String where) throws SQLException {
+            return JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(dataSourceReporting(product), insert, where);
+        }
+
+        @Test
+        void snowflakeSlashCommentAfterTheLastValueKeepsItsLineFeedBeforeTheWhereClause() throws SQLException {
+            assertEquals("UPDATE records SET a = 1, b = 2 // note\n WHERE id = 1",
+                    convert("Snowflake", "INSERT INTO records(a, b) VALUES (1, 2 // note\n)", "id = 1"));
+            assertEquals("UPDATE records SET a = 1, b = 2 // note\r\n WHERE id = 1",
+                    convert("Snowflake", "INSERT INTO records(a, b) VALUES (1, 2 // note\r\n)", "id = 1"));
+        }
+
+        @Test
+        void snowflakeSlashCommentHidesListDelimiters() throws SQLException {
+            assertEquals("UPDATE records SET a = 1 // note, (still) comment\n, b = 2 WHERE id = 1",
+                    convert("Snowflake", "INSERT INTO records(a, b) VALUES (1 // note, (still) comment\n, 2)", "id = 1"));
+            assertEquals("UPDATE records SET a = 1, b = 2", convert("Snowflake", "INSERT INTO records(a // first, ) column\n, b) VALUES (1, 2)", null));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "--", "//" })
+        void snowflakeLineCommentsContinueThroughABareCarriageReturn(final String marker) throws SQLException {
+            assertEquals("UPDATE records SET a = 1 " + marker + " note\r ) ,\n, b = 2 WHERE id = 1",
+                    convert("Snowflake", "INSERT INTO records(a, b) VALUES (1 " + marker + " note\r ) ,\n, 2)", "id = 1"));
+            assertThrows(IllegalArgumentException.class, () -> convert("Snowflake", "INSERT INTO records(a, b) VALUES (1, 2 " + marker + " note\r)", "id = 1"));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "DuckDB", "PostgreSQL", "MySQL" })
+        void doubleSlashRemainsAnOperatorOutsideH2AndSnowflake(final String product) throws SQLException {
+            assertEquals("UPDATE records SET score = 10 // 2, id = 1 WHERE id = 1",
+                    convert(product, "INSERT INTO records(score, id) VALUES (10 // 2, 1)", "id = 1"));
+        }
+
+        @Test
+        void slashCommentDetectionDependsOnTheDialect() {
+            final String sql = "a // b, c\r d\n e";
+            assertTrue(JdbcCodeGenerationUtil.startsSqlComment(sql, 2, SqlCommentStyle.SNOWFLAKE));
+            assertTrue(JdbcCodeGenerationUtil.startsSqlComment(sql, 2, SqlCommentStyle.H2));
+            assertFalse(JdbcCodeGenerationUtil.startsSqlComment(sql, 2, SqlCommentStyle.FLAT_BLOCKS));
+            assertFalse(JdbcCodeGenerationUtil.startsSqlComment(sql, 2, SqlCommentStyle.NESTED_BLOCKS));
+            assertFalse(JdbcCodeGenerationUtil.startsSqlComment("a / b", 2, SqlCommentStyle.SNOWFLAKE));
+            assertFalse(JdbcCodeGenerationUtil.startsSqlComment("a /", 2, SqlCommentStyle.SNOWFLAKE));
+
+            assertEquals(sql.indexOf('\n'), JdbcCodeGenerationUtil.skipSqlComment(sql, 2, SqlCommentStyle.SNOWFLAKE, -1));
+            assertEquals(sql.indexOf('\r'), JdbcCodeGenerationUtil.skipSqlComment(sql, 2, SqlCommentStyle.H2, -1));
+            assertEquals(2, JdbcCodeGenerationUtil.skipSqlComment(sql, 2, SqlCommentStyle.FLAT_BLOCKS, -1));
+            assertEquals("a // b".length(), JdbcCodeGenerationUtil.skipSqlComment("a // b", 2, SqlCommentStyle.SNOWFLAKE, -1));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "DuckDB", "Snowflake" })
+        void structAndObjectLiteralsAreSingleValues(final String product) throws SQLException {
+            for (final String literal : new String[] { "{'x': 1, 'y': 2}", "{'x': {'y': [1, 2], 'z': '}, ('}, 'w': (1)}", "{'a': '{', 'b': $$ }, $$}",
+                    "{'k': 1 /* }, */, 'm': 2}" }) {
+                assertEquals("UPDATE records SET s = " + literal + ", b = 3 WHERE id = 1",
+                        convert(product, "INSERT INTO records(s, b) VALUES (" + literal + ", 3)", "id = 1"), literal);
+            }
+        }
+
+        @Test
+        void duckDbMapLiteralsAreSingleValues() throws SQLException {
+            assertEquals("UPDATE records SET m = MAP {'k1': 1, 'k2': 2}, b = 3",
+                    convert("DuckDB", "INSERT INTO records(m, b) VALUES (MAP {'k1': 1, 'k2': 2}, 3)", null));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "DuckDB", "Snowflake" })
+        void bracesDoNotDisturbNamedParametersOrJdbcEscapes(final String product) throws SQLException {
+            assertEquals("UPDATE records SET a = #{amount, jdbcType=BIGINT}, b = {fn CONCAT('x', 'y')}, c = {d '2024-01-02'}",
+                    convert(product, "INSERT INTO records(a, b, c) VALUES (#{amount, jdbcType=BIGINT}, {fn CONCAT('x', 'y')}, {d '2024-01-02'})", null));
+            assertEquals("UPDATE records SET a = }, b = 2", convert(product, "INSERT INTO records(a, b) VALUES (}, 2)", null));
+            assertThrows(IllegalArgumentException.class, () -> convert(product, "INSERT INTO records(a, b) VALUES ({'x': 1, 2)", null));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "PostgreSQL", "H2", "MySQL" })
+        void otherDatabasesStillSplitAtCommasInsideBraces(final String product) throws SQLException {
+            assertThrows(IllegalArgumentException.class, () -> convert(product, "INSERT INTO records(s, b) VALUES ({'x': 1, 'y': 2}, 3)", null));
+            assertEquals("UPDATE records SET a = {fn CONCAT('x', 'y')}, b = 2",
+                    convert(product, "INSERT INTO records(a, b) VALUES ({fn CONCAT('x', 'y')}, 2)", null));
+        }
     }
 }

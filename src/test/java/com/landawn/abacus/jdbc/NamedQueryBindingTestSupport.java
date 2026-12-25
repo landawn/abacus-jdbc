@@ -2,6 +2,7 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -38,9 +39,11 @@ abstract class NamedQueryBindingTestSupport extends NamedQueryTestSupport {
         if (layout.indexes.length == 0) {
             final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> binding.bind(query, "missing_parameter"));
             assertTrue(failure.getMessage().contains("missing_parameter"));
+            assertTrue(query.isClosed);
             verify(mockPreparedStatement).close();
         } else {
             assertSame(query, binding.bind(query, "p"));
+            assertFalse(query.isClosed);
             final InOrder order = inOrder(mockPreparedStatement);
             for (final int index : layout.indexes) {
                 verification.bind(order.verify(mockPreparedStatement), index);

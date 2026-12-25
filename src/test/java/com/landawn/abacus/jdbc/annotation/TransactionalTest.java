@@ -47,7 +47,7 @@ public class TransactionalTest extends TestBase {
     }
 
     @Test
-    public void testDefaultValueIsolation() throws Exception {
+    public void testDefaultValueIsolationLevel() throws Exception {
         Method m = Transactional.class.getDeclaredMethod("isolationLevel");
         Object defaultValue = m.getDefaultValue();
         assertEquals(IsolationLevel.DEFAULT, defaultValue);

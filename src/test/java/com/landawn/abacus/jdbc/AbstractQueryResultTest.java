@@ -8,18 +8,41 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.sql.Array;
+import java.sql.Blob;
+import java.sql.CallableStatement;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.SQLXML;
 import java.sql.Statement;
+import java.sql.Types;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+
+import javax.sql.DataSource;
+import javax.sql.rowset.serial.SerialBlob;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -28,12 +51,21 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.InOrder;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.exception.DuplicateResultException;
+import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.jdbc.Jdbc.BiRowMapper;
+import com.landawn.abacus.jdbc.Jdbc.ColumnGetter;
+import com.landawn.abacus.jdbc.Jdbc.Columns.ColumnOne;
+import com.landawn.abacus.jdbc.Jdbc.RowMapper;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Dataset;
+import com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray;
 import com.landawn.abacus.util.Throwables;
+import com.landawn.abacus.util.stream.ObjIteratorEx;
+import com.landawn.abacus.util.stream.Stream;
 import com.landawn.abacus.util.u.Nullable;
 import com.landawn.abacus.util.u.OptionalBoolean;
 import com.landawn.abacus.util.u.OptionalByte;
@@ -584,6 +616,36 @@ class AbstractQueryResultTest extends AbstractQueryTestSupport {
     }
 
     @Test
+    void queryThenApplyAcceptAndForeach_validateNullCallbackBeforePrimitiveClassMetadata() throws SQLException {
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final PreparedQuery pq = new PreparedQuery(ps);
+            final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                    () -> pq.queryThenApply(int.class, (Throwables.Function<? super Dataset, Object, RuntimeException>) null));
+            assertTrue(ex.getMessage().contains("func"));
+            assertTrue(pq.isClosed);
+            verify(ps).close();
+        }
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final PreparedQuery pq = new PreparedQuery(ps);
+            final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                    () -> pq.queryThenAccept(int.class, (Throwables.Consumer<? super Dataset, RuntimeException>) null));
+            assertTrue(ex.getMessage().contains("consumer"));
+            assertTrue(pq.isClosed);
+            verify(ps).close();
+        }
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final PreparedQuery pq = new PreparedQuery(ps);
+            final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> pq.foreach(int.class, (Consumer<DisposableObjArray>) null));
+            assertTrue(ex.getMessage().contains("rowConsumer"));
+            assertTrue(pq.isClosed);
+            verify(ps).close();
+        }
+    }
+
+    @Test
     public void testFindOnlyOneOrNull_Class_NoResult_ReturnsNull() throws SQLException {
         final ResultSet rs = Mockito.mock(ResultSet.class);
         when(preparedStatement.executeQuery()).thenReturn(rs);
@@ -865,6 +927,81 @@ class AbstractQueryResultTest extends AbstractQueryTestSupport {
         assertTrue(result.get(0).isEmpty());
     }
 
+    @Test
+    void listAllResultSets_class_reusesBiRowMapperAcrossDifferentColumnOrders() throws SQLException {
+        final PreparedStatement ps = mock(PreparedStatement.class);
+        final ResultSet rs1 = mockSimpleRowResultSet(false, 1, "Alice");
+        final ResultSet rs2 = mockSimpleRowResultSet(true, 2, "Bob");
+
+        when(ps.execute()).thenReturn(true);
+        when(ps.getResultSet()).thenReturn(rs1, rs2);
+        when(ps.getMoreResults()).thenReturn(true, false);
+        when(ps.getUpdateCount()).thenReturn(-1);
+
+        final List<List<SimpleRow>> all = new PreparedQuery(ps).listAllResultSets(SimpleRow.class);
+        assertEquals(2, all.size());
+        assertEquals(1, all.get(0).size());
+        assertEquals(1, all.get(0).get(0).getId());
+        assertEquals("Alice", all.get(0).get(0).getName());
+        assertEquals(1, all.get(1).size());
+        assertEquals(2, all.get(1).get(0).getId());
+        assertEquals("Bob", all.get(1).get(0).getName());
+    }
+
+    private static ResultSet mockSimpleRowResultSet(final boolean reverseColumns, final int id, final String name) throws SQLException {
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData md = mock(ResultSetMetaData.class);
+        final AtomicBoolean closed = new AtomicBoolean();
+        doAnswer(inv -> {
+            closed.set(true);
+            return null;
+        }).when(rs).close();
+        when(rs.isClosed()).thenAnswer(inv -> closed.get());
+        when(rs.getMetaData()).thenReturn(md);
+        when(md.getColumnCount()).thenReturn(2);
+        if (reverseColumns) {
+            when(md.getColumnLabel(1)).thenReturn("name");
+            when(md.getColumnLabel(2)).thenReturn("id");
+            when(rs.getString(1)).thenReturn(name);
+            when(rs.getInt(2)).thenReturn(id);
+            when(rs.getObject(1)).thenReturn(name);
+            when(rs.getObject(2)).thenReturn(id);
+        } else {
+            when(md.getColumnLabel(1)).thenReturn("id");
+            when(md.getColumnLabel(2)).thenReturn("name");
+            when(rs.getInt(1)).thenReturn(id);
+            when(rs.getString(2)).thenReturn(name);
+            when(rs.getObject(1)).thenReturn(id);
+            when(rs.getObject(2)).thenReturn(name);
+        }
+        when(rs.next()).thenReturn(true, false);
+        return rs;
+    }
+
+    public static class SimpleRow {
+        private int id;
+        private String name;
+
+        public SimpleRow() {
+        }
+
+        public int getId() {
+            return id;
+        }
+
+        public void setId(final int id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
     // listAllResultSets(Class): no result sets → returns empty list (L6685-6709)
     @Test
     public void testListAllResultSets_Class_ReturnsEmptyList() throws SQLException {
@@ -1021,6 +1158,1335 @@ class AbstractQueryResultTest extends AbstractQueryTestSupport {
             verify(rs).close();
             verify(preparedStatement, never()).getMoreResults();
             verify(preparedStatement).close();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Bean / value type validation & empty result metadata optimizations
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testFindFirstAndFindOnlyOneValidateBeanMetadataBeforeExecutingQuery() throws SQLException {
+        for (final int mode : new int[] { 0, 1, 2, 3 }) {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            final TestQuery q = new TestQuery(stmt).closeAfterExecution(false);
+
+            assertThrows(IllegalArgumentException.class, () -> {
+                switch (mode) {
+                    case 0 -> q.findOnlyOne(AbstractQueryStreamTest.BlankPaddedColumnBean.class);
+                    case 1 -> q.findOnlyOneOrNull(AbstractQueryStreamTest.BlankPaddedColumnBean.class);
+                    case 2 -> q.findFirst(AbstractQueryStreamTest.BlankPaddedColumnBean.class);
+                    default -> q.findFirstOrNull(AbstractQueryStreamTest.BlankPaddedColumnBean.class);
+                }
+            });
+
+            assertTrue(q.isClosed);
+            verify(stmt).close();
+            verify(stmt, never()).executeQuery();
+        }
+    }
+
+    @Test
+    public void testEmptyResultSetSkipsMetadataLookupInBiRowOperationsAndNullGeneratedKeysAreHandled() throws SQLException {
+        final ResultSet emptyRs = mock(ResultSet.class);
+        when(emptyRs.next()).thenReturn(false);
+        when(preparedStatement.executeQuery()).thenReturn(emptyRs);
+        query.closeAfterExecution(false);
+
+        assertNull(query.findFirstOrNull((rs, labels) -> true, (rs, labels) -> "x"));
+        assertEquals(List.of(), query.list((rs, labels) -> true, (rs, labels) -> "x", 5));
+        assertEquals(0, query.count((rs, labels) -> true));
+        assertFalse(query.anyMatch((rs, labels) -> true));
+        assertTrue(query.allMatch((rs, labels) -> true));
+        query.forEach((rs, labels) -> {
+        });
+        query.forEach((rs, labels) -> true, (rs, labels) -> {
+        });
+
+        verify(emptyRs, never()).getMetaData();
+
+        when(preparedStatement.getGeneratedKeys()).thenReturn(null);
+        when(preparedStatement.executeUpdate()).thenReturn(1);
+        when(preparedStatement.executeBatch()).thenReturn(new int[] { 1 });
+
+        assertFalse(query.insert().isPresent());
+        assertFalse(query.insert((rs, labels) -> rs.getLong(1)).isPresent());
+        assertEquals(List.of(), query.batchInsert());
+        assertEquals(List.of(), query.batchInsert((rs, labels) -> rs.getLong(1)));
+        assertEquals(List.of(), query.updateAndReturnGeneratedKeys(rs -> rs.getLong(1))._2);
+        assertEquals(List.of(), query.updateAndReturnGeneratedKeys((rs, labels) -> rs.getLong(1))._2);
+        assertEquals(List.of(), query.batchUpdateAndReturnGeneratedKeys(rs -> rs.getLong(1))._2);
+        assertEquals(List.of(), query.batchUpdateAndReturnGeneratedKeys((rs, labels) -> rs.getLong(1))._2);
+    }
+
+    public static final class TypeOrCloseValue {
+    }
+
+    @Test
+    public void testTargetValueTypeResolutionFailureClosesQueryAndStaysPrimary() throws SQLException {
+        final IllegalArgumentException runtimeFailure = new IllegalArgumentException("malformed type handler");
+        final java.io.IOException undeclaredFailure = new java.io.IOException("undeclared");
+
+        for (final Throwable failure : new Throwable[] { runtimeFailure, undeclaredFailure }) {
+            for (int method = 0; method < 4; method++) {
+                final PreparedStatement stmt = mock(PreparedStatement.class);
+                final LinkageError closeFailure = new LinkageError("close failed " + method);
+                doThrow(closeFailure).when(stmt).close();
+                final TestQuery q = new TestQuery(stmt);
+                final int m = method;
+
+                try (org.mockito.MockedStatic<Type> types = Mockito.mockStatic(Type.class, Mockito.CALLS_REAL_METHODS)) {
+                    types.when(() -> Type.of(TypeOrCloseValue.class)).thenAnswer(inv -> {
+                        throw failure;
+                    });
+
+                    final Throwable thrown = assertThrows(Throwable.class, () -> {
+                        switch (m) {
+                            case 0 -> q.queryForSingleValue(TypeOrCloseValue.class);
+                            case 1 -> q.queryForSingleNonNull(TypeOrCloseValue.class);
+                            case 2 -> q.queryForUniqueValue(TypeOrCloseValue.class);
+                            default -> q.queryForUniqueNonNull(TypeOrCloseValue.class);
+                        }
+                    });
+
+                    assertSame(failure, thrown, "method " + m);
+                }
+
+                assertTrue(q.isClosed, "method " + method);
+                verify(stmt).close();
+                verify(stmt, never()).executeQuery();
+                assertTrue(Arrays.asList(failure.getSuppressed()).contains(closeFailure), "method " + method);
+            }
+        }
+    }
+
+    @Test
+    void query2ResultSetsFreesHandlesBeforeClosingStatementAndConnectionOnDrainFailure() throws SQLException {
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final DatabaseMetaData dbMeta = mock(DatabaseMetaData.class);
+        final Array array = mock(Array.class);
+
+        final ResultSet rs1 = mock(ResultSet.class);
+        final ResultSetMetaData m1 = mock(ResultSetMetaData.class);
+        when(rs1.getMetaData()).thenReturn(m1);
+        when(m1.getColumnCount()).thenReturn(1);
+        when(m1.getColumnLabel(1)).thenReturn("arr");
+        when(rs1.next()).thenReturn(true, false);
+        when(rs1.getObject(1)).thenReturn(array);
+
+        final ResultSet rs2 = mock(ResultSet.class);
+        final ResultSetMetaData m2 = mock(ResultSetMetaData.class);
+        when(rs2.getMetaData()).thenReturn(m2);
+        when(m2.getColumnCount()).thenReturn(1);
+        when(m2.getColumnLabel(1)).thenReturn("val");
+        when(rs2.next()).thenReturn(true, false);
+        when(rs2.getObject(1)).thenReturn("ok");
+
+        when(ds.getConnection()).thenReturn(conn);
+        when(conn.prepareStatement(anyString())).thenReturn(stmt);
+        when(stmt.getConnection()).thenReturn(conn);
+        when(conn.getMetaData()).thenReturn(dbMeta);
+        when(dbMeta.getDriverName()).thenReturn("MySQL Connector/J");
+        when(dbMeta.getDatabaseProductName()).thenReturn("MySQL");
+        when(stmt.getFetchSize()).thenReturn(Integer.MIN_VALUE);
+        when(stmt.getResultSetType()).thenReturn(ResultSet.TYPE_FORWARD_ONLY);
+        when(stmt.getResultSetConcurrency()).thenReturn(ResultSet.CONCUR_READ_ONLY);
+        when(stmt.execute()).thenReturn(true);
+        when(stmt.getResultSet()).thenReturn(rs1, rs2);
+        when(stmt.getUpdateCount()).thenReturn(-1);
+        when(stmt.getMoreResults()).thenReturn(true).thenThrow(new SQLException("SIGNAL from trailing result"));
+
+        final PreparedQuery pq = JdbcUtil.prepareQuery(ds, "SELECT 1");
+        assertThrows(SQLException.class, () -> pq.query2ResultSets(Jdbc.BiResultExtractor.TO_DATASET, Jdbc.BiResultExtractor.TO_DATASET));
+
+        final InOrder order = inOrder(array, stmt, conn);
+        order.verify(array).free();
+        order.verify(stmt).close();
+        order.verify(conn).close();
+    }
+
+    @Test
+    void callableQueryFreesOutParamHandleBeforeClosingStatementAndConnectionOnDrainFailure() throws SQLException {
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        final CallableStatement stmt = mock(CallableStatement.class);
+        final DatabaseMetaData dbMeta = mock(DatabaseMetaData.class);
+        final SQLXML xml = mock(SQLXML.class);
+
+        final ResultSet rs1 = mock(ResultSet.class);
+        final ResultSetMetaData m1 = mock(ResultSetMetaData.class);
+        when(rs1.getMetaData()).thenReturn(m1);
+        when(m1.getColumnCount()).thenReturn(1);
+        when(m1.getColumnLabel(1)).thenReturn("val");
+        when(rs1.next()).thenReturn(true, false);
+        when(rs1.getObject(1)).thenReturn("ok");
+
+        when(ds.getConnection()).thenReturn(conn);
+        when(conn.prepareCall(anyString())).thenReturn(stmt);
+        when(stmt.getConnection()).thenReturn(conn);
+        when(conn.getMetaData()).thenReturn(dbMeta);
+        when(dbMeta.getDriverName()).thenReturn("MySQL Connector/J");
+        when(dbMeta.getDatabaseProductName()).thenReturn("MySQL");
+        when(stmt.getFetchSize()).thenReturn(Integer.MIN_VALUE);
+        when(stmt.getResultSetType()).thenReturn(ResultSet.TYPE_FORWARD_ONLY);
+        when(stmt.getResultSetConcurrency()).thenReturn(ResultSet.CONCUR_READ_ONLY);
+        when(stmt.execute()).thenReturn(true);
+        when(stmt.getResultSet()).thenReturn(rs1);
+        when(stmt.getUpdateCount()).thenReturn(-1);
+        when(stmt.getMoreResults()).thenThrow(new SQLException("SIGNAL on trailing result"));
+
+        final CallableQuery cq = JdbcUtil.prepareCallableQuery(ds, "{call proc(?)}");
+        final ObjIteratorEx<ResultSet> failingIter = new ObjIteratorEx<>() {
+            @Override
+            public boolean hasNext() {
+                return false;
+            }
+
+            @Override
+            public ResultSet next() {
+                throw new NoSuchElementException();
+            }
+
+            @Override
+            public void closeResource() {
+                throw new UncheckedSQLException(new SQLException("SIGNAL on trailing result"));
+            }
+        };
+
+        assertThrows(SQLException.class, () -> cq.closeAfterExtraction(failingIter, Map.of(1, xml), null, null, Jdbc.ResultShape.OTHER));
+
+        final InOrder order = inOrder(xml, stmt, conn);
+        order.verify(xml).free();
+        order.verify(stmt).close();
+        order.verify(conn).close();
+    }
+
+    // -------------------------------------------------------------------------
+    // Adapted readers & single-read close failure handle release
+    // -------------------------------------------------------------------------
+
+    @Nested
+    class AdaptedReader {
+        private final PreparedStatement statement = mock(PreparedStatement.class);
+        private final PreparedQuery pq = new PreparedQuery(statement);
+        private final ResultSet rows = mock(ResultSet.class);
+        private final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+
+        @BeforeEach
+        void configureCursor() throws SQLException {
+            when(statement.executeQuery()).thenReturn(rows);
+            when(rows.getMetaData()).thenReturn(metadata);
+            when(metadata.getColumnCount()).thenReturn(2);
+            when(metadata.getColumnLabel(1)).thenReturn("a");
+            when(metadata.getColumnLabel(2)).thenReturn("b");
+        }
+
+        @Test
+        void emptyLongQueryDoesNotReadAPrimitiveOrConfuseNoRowsWithZero() throws SQLException {
+            assertFalse(pq.queryForLong().isPresent());
+            verify(rows, never()).getLong(1);
+            verify(rows).close();
+            verify(statement).close();
+        }
+
+        @Test
+        void labeledConsumerReusesMetadataWhileAdvancingTheCursor() throws SQLException {
+            when(rows.next()).thenReturn(true, true, false);
+            when(rows.getInt(1)).thenReturn(5, 8);
+            final List<Integer> seen = new ArrayList<>();
+            pq.forEach((rs, labels) -> {
+                assertEquals(List.of("a", "b"), labels);
+                seen.add(rs.getInt(1));
+            });
+            assertEquals(List.of(5, 8), seen);
+            verify(rows).getMetaData();
+            verify(rows).close();
+        }
+
+        @Test
+        void emptyGeneratedKeyCursorNeedsNoMetadataForALabeledCollector() throws SQLException {
+            when(statement.getGeneratedKeys()).thenReturn(rows);
+            when(statement.executeBatch()).thenReturn(new int[] { 1 });
+            assertTrue(pq.batchInsert(BiRowMapper.TO_MAP).isEmpty());
+            verify(rows, never()).getMetaData();
+            verify(rows).close();
+        }
+
+        @Test
+        void filteredDatasetExtractorRetainsItsOwnershipThroughBothAdapters() throws SQLException {
+            final Array array = mock(Array.class);
+            final SQLException failure = new SQLException("cursor close");
+            when(rows.next()).thenReturn(true, true, false);
+            when(rows.getBoolean(1)).thenReturn(false, true);
+            when(rows.getObject(1)).thenReturn("accepted");
+            when(rows.getObject(2)).thenReturn(array);
+            doThrow(failure).when(rows).close();
+            final var reader = Jdbc.ResultExtractor.toDataset(rs -> rs.getBoolean(1), Jdbc.RowExtractor.builder().build()).toBiResultExtractor();
+
+            assertSame(failure, assertThrows(SQLException.class, () -> pq.query(reader)));
+            verify(rows).getObject(2);
+            verify(array).free();
+            verify(statement).close();
+        }
+
+        @Test
+        void directDatasetAdapterReturnsAnEmptyDatasetForAMissingCursor() throws SQLException {
+            assertEquals(0, Jdbc.BiResultExtractor.TO_DATASET.apply(null, List.of()).size());
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "index", "label", "unfiltered" })
+        void streamTransfersBothOwnedAndBorrowedCellsToTheReader(final String mode) throws SQLException {
+            final Blob owned = mock(Blob.class);
+            final Array loan = mock(Array.class);
+            when(rows.next()).thenReturn(true, false);
+            when(rows.getBlob(1)).thenReturn(owned);
+            final var mapper = BiRowMapper.builder().get("a", ColumnGetter.GET_BLOB).get("b", (rs, index) -> loan).to(Object[].class);
+            try (var stream = switch (mode) {
+                case "index" -> pq.stream(rs -> true, mapper.toRowMapper());
+                case "label" -> pq.stream((rs, labels) -> labels.contains("a"), mapper);
+                default -> pq.stream(mapper);
+            }) {
+                final List<Object[]> result = stream.toList();
+                assertEquals(1, result.size());
+                assertSame(owned, result.getFirst()[0]);
+                assertSame(loan, result.getFirst()[1]);
+            }
+            verify(rows).close();
+            verify(owned, never()).free();
+            verify(loan, never()).free();
+        }
+
+        @Test
+        void failedCursorCloseStillClosesTheStatementIfFreeRaisesAVmError() throws SQLException {
+            final Blob key = mock(Blob.class);
+            final SQLException cursorFailure = new SQLException("close");
+            final InternalError releaseFailure = new InternalError("release");
+            when(rows.next()).thenReturn(true, false);
+            when(rows.getBlob(1)).thenReturn(key);
+            doThrow(cursorFailure).when(rows).close();
+            doThrow(releaseFailure).when(key).free();
+
+            assertSame(releaseFailure, assertThrows(InternalError.class, () -> pq.findFirst(ColumnOne.GET_BLOB)));
+            assertSame(cursorFailure, releaseFailure.getSuppressed()[0]);
+            final var order = inOrder(rows, key, statement);
+            order.verify(rows).close();
+            order.verify(key).free();
+            order.verify(statement).close();
+        }
+    }
+
+    @Nested
+    class SingleReadCloseFailureRelease {
+        private PreparedStatement statement;
+        private ResultSet rows;
+        private Blob blob;
+        private SQLException drain;
+
+        @BeforeEach
+        void prepare() throws SQLException {
+            statement = mock(PreparedStatement.class);
+            rows = mock(ResultSet.class);
+            blob = mock(Blob.class);
+            drain = new SQLException("drain");
+            when(statement.executeQuery()).thenReturn(rows);
+            when(rows.next()).thenReturn(true, false);
+            when(rows.getBlob(1)).thenReturn(blob);
+            when(rows.getObject(1)).thenReturn(blob);
+            doThrow(drain).when(rows).close();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "singleValue", "singleNonNull", "uniqueValue", "uniqueNonNull", "findFirst", "findOnlyOne" })
+        void ownedHandleIsFreedBeforeTheStatementCloses(final String mode) throws SQLException {
+            final PreparedQuery pq = new PreparedQuery(statement);
+
+            assertSame(drain, assertThrows(SQLException.class, () -> {
+                switch (mode) {
+                    case "singleValue" -> pq.queryForSingleValue(Blob.class);
+                    case "singleNonNull" -> pq.queryForSingleNonNull(Blob.class);
+                    case "uniqueValue" -> pq.queryForUniqueValue(Blob.class);
+                    case "uniqueNonNull" -> pq.queryForUniqueNonNull(Blob.class);
+                    case "findFirst" -> pq.findFirst(ColumnOne.GET_BLOB);
+                    default -> pq.findOnlyOne(ColumnOne.get(Blob.class));
+                }
+            }));
+
+            final InOrder order = inOrder(rows, blob, statement);
+            order.verify(rows).close();
+            order.verify(blob).free();
+            order.verify(statement).close();
+            verify(blob, times(1)).free();
+        }
+
+        @Test
+        void explicitTypeHandlerKeepsItsHandle() throws SQLException {
+            final PreparedQuery pq = new PreparedQuery(statement);
+
+            assertSame(drain, assertThrows(SQLException.class, () -> pq.queryForSingleValue(Type.of(Blob.class))));
+
+            verify(blob, never()).free();
+            verify(statement).close();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // ColumnOne handle ownership
+    // -------------------------------------------------------------------------
+
+    @Nested
+    @SuppressWarnings("deprecation")
+    class ColumnOneHandleOwnership {
+        private static final RowMapper<Object> USER_MAPPER = rs -> rs.getObject(1);
+
+        private PreparedStatement mockStmt;
+        private PreparedStatement mockPreparedStatement;
+        private ResultSet mockResultSet;
+        private ResultSetMetaData mockResultSetMetaData;
+        private PreparedQuery pq;
+
+        @BeforeEach
+        void setUpMocks() throws SQLException {
+            mockStmt = mock(PreparedStatement.class);
+            mockPreparedStatement = mock(PreparedStatement.class);
+            mockResultSet = mock(ResultSet.class);
+            mockResultSetMetaData = mock(ResultSetMetaData.class);
+            when(mockStmt.executeQuery()).thenReturn(mockResultSet, mockResultSet, mockResultSet);
+            when(mockStmt.getResultSet()).thenReturn(mockResultSet, mockResultSet, mockResultSet);
+            when(mockResultSet.getMetaData()).thenReturn(mockResultSetMetaData, mockResultSetMetaData, mockResultSetMetaData);
+            when(mockResultSetMetaData.getColumnCount()).thenReturn(1, 1, 1, 1, 1, 1);
+            when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("name", "name", "name", "name", "name");
+            pq = new PreparedQuery(mockStmt);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "findOnlyOne", "findFirstFiltered", "list", "filteredLimited", "stream" })
+        void explicitHandlersKeepTheirHandlesAndClassReadersReleaseThem(final String mode) throws SQLException {
+            final RowMapper<Blob> explicit = ColumnOne.get(Type.of(Blob.class));
+            final RowMapper<Blob> owned = ColumnOne.get(Blob.class);
+            for (final RowMapper<Blob> mapper : List.of(explicit, owned)) {
+                final Blob handle = mock(Blob.class);
+                final IllegalStateException failure = new IllegalStateException("close");
+                final PreparedQuery read = new PreparedQuery(mockPreparedStatement).onClose(() -> {
+                    throw failure;
+                });
+                when(mockPreparedStatement.executeQuery()).thenReturn(mockResultSet);
+                when(mockResultSet.next()).thenReturn(true, false);
+                when(mockResultSet.getBlob(1)).thenReturn(handle);
+                if (mode.equals("stream")) {
+                    try (Stream<Blob> rows = read.stream(rs -> true, mapper)) {
+                        when(mockResultSet.getBlob(1)).thenAnswer(invocation -> {
+                            rows.close();
+                            return handle;
+                        });
+                        assertSame(failure, assertThrows(IllegalStateException.class, rows::toList));
+                    }
+                } else {
+                    assertSame(failure, assertThrows(IllegalStateException.class, () -> {
+                        switch (mode) {
+                            case "findOnlyOne" -> read.findOnlyOne(mapper);
+                            case "findFirstFiltered" -> read.findFirst(rs -> true, mapper);
+                            case "list" -> read.list(mapper);
+                            default -> read.list(rs -> true, mapper, 1);
+                        }
+                    }));
+                }
+                verify(handle, mapper == explicit ? never() : times(1)).free();
+            }
+        }
+
+        @Test
+        @SuppressWarnings("unchecked")
+        void aCustomTypeCanLendAHandleToAColumnMapper() throws SQLException {
+            final Type<Blob> type = mock(Type.class);
+            final Blob borrowed = mock(Blob.class);
+            when(mockResultSet.next()).thenReturn(true, true);
+            when(type.get(any(ResultSet.class), eq(1))).thenReturn(borrowed);
+            assertThrows(DuplicateResultException.class, () -> pq.findOnlyOne(ColumnOne.get(type)));
+            verify(type).get(any(ResultSet.class), eq(1));
+            verify(borrowed, never()).free();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "list", "limited", "filtered", "filteredLimited", "listThenApply", "listThenAccept" })
+        void aLaterRowFailureReleasesHandlesReadByColumnOneGetObject(final String mode) throws SQLException {
+            final Array first = mock(Array.class);
+            final SQLException failure = new SQLException("second row");
+            when(mockResultSet.next()).thenReturn(true, true);
+            when(mockResultSet.getObject(1)).thenReturn(first).thenThrow(failure);
+
+            assertSame(failure, assertThrows(SQLException.class, () -> list(mode, ColumnOne.GET_OBJECT)));
+            verify(first).free();
+            verify(mockResultSet).close();
+        }
+
+        @Test
+        void aFailedCloseReleasesTheListOfBlobsReadByColumnOneGetBlob() throws SQLException {
+            final Blob blob = mock(Blob.class);
+            final SQLException failure = new SQLException("close");
+            when(mockResultSet.next()).thenReturn(true, false);
+            when(mockResultSet.getBlob(1)).thenReturn(blob);
+            doThrow(failure).when(mockResultSet).close();
+
+            assertSame(failure, assertThrows(SQLException.class, () -> pq.list(ColumnOne.GET_BLOB)));
+            verify(blob).free();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "list", "limited", "filtered" })
+        void aUserRowMapperKeepsItsHandlesOnALaterRowFailure(final String mode) throws SQLException {
+            final Array first = mock(Array.class);
+            final SQLException failure = new SQLException("second row");
+            when(mockResultSet.next()).thenReturn(true, true);
+            when(mockResultSet.getObject(1)).thenReturn(first).thenThrow(failure);
+
+            assertSame(failure, assertThrows(SQLException.class, () -> list(mode, USER_MAPPER)));
+            verify(first, never()).free();
+        }
+
+        @Test
+        void aLimitedQueryChecksDeclinedBlobsAgainstAllDeliveredRows() throws SQLException {
+            final SerialBlob shared = new SerialBlob(new byte[] { 1 });
+            final SerialBlob equal = new SerialBlob(new byte[] { 1 });
+            when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+            when(mockResultSet.next()).thenReturn(true, true, true);
+            when(mockResultSet.getBlob(1)).thenReturn(shared, equal);
+            when(mockResultSet.getBlob(2)).thenReturn(shared, shared);
+
+            final var rows = pq.list(RowMapper.toCollection(ColumnGetter.GET_BLOB, size -> new HashSet<>()), 2);
+            assertSame(shared, rows.get(0).iterator().next());
+            assertSame(equal, rows.get(1).iterator().next());
+            assertEquals(1, shared.length());
+            verify(mockResultSet, times(2)).next();
+        }
+
+        @Test
+        void columnOneListsStillDeliverEveryMatchingRowUpToTheLimit() throws SQLException {
+            when(mockResultSet.next()).thenReturn(true, true, true, false);
+            when(mockResultSet.getString(2)).thenReturn("keep", "skip", "keep");
+            when(mockResultSet.getObject(1)).thenReturn("a", "c");
+
+            assertEquals(List.of("a", "c"), pq.closeAfterExecution(false).list(rs -> "keep".equals(rs.getString(2)), ColumnOne.GET_OBJECT));
+
+            when(mockResultSet.next()).thenReturn(true, true, true, false);
+            when(mockResultSet.getObject(1)).thenReturn("x", "y", "z");
+            assertEquals(List.of("x", "y"), pq.list(ColumnOne.GET_OBJECT, 2));
+            assertEquals(List.of(), pq.list(ColumnOne.GET_OBJECT, 0));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "findOnlyOne", "findOnlyOneOrNull" })
+        void aDuplicateRowReleasesTheBlobReadByColumnOneGetBlob(final String mode) throws SQLException {
+            final Blob blob = mock(Blob.class);
+            when(mockResultSet.next()).thenReturn(true, true);
+            when(mockResultSet.getBlob(1)).thenReturn(blob);
+
+            assertThrows(DuplicateResultException.class, () -> {
+                if (mode.equals("findOnlyOne")) {
+                    pq.findOnlyOne(ColumnOne.GET_BLOB);
+                } else {
+                    pq.findOnlyOneOrNull(ColumnOne.GET_BLOB);
+                }
+            });
+            verify(blob).free();
+            verify(mockResultSet).close();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "findFirst", "findFirstOrNull", "findFirstFiltered", "findFirstOrNullFiltered", "findOnlyOne" })
+        void aFailedCloseReleasesTheSingleHandleReadByColumnOneGetObject(final String mode) throws SQLException {
+            final Array handle = mock(Array.class);
+            final SQLException failure = new SQLException("close");
+            when(mockResultSet.next()).thenReturn(true, false);
+            when(mockResultSet.getObject(1)).thenReturn(handle);
+            doThrow(failure).when(mockResultSet).close();
+
+            assertSame(failure, assertThrows(SQLException.class, () -> findSingle(mode, ColumnOne.GET_OBJECT)));
+            verify(handle).free();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "findFirst", "findFirstOrNullFiltered", "findOnlyOne" })
+        void aUserRowMapperKeepsItsSingleHandleOnAFailedClose(final String mode) throws SQLException {
+            final Array handle = mock(Array.class);
+            final SQLException failure = new SQLException("close");
+            when(mockResultSet.next()).thenReturn(true, false);
+            when(mockResultSet.getObject(1)).thenReturn(handle);
+            doThrow(failure).when(mockResultSet).close();
+
+            assertSame(failure, assertThrows(SQLException.class, () -> findSingle(mode, USER_MAPPER)));
+            verify(handle, never()).free();
+        }
+
+        @Test
+        void singleRowReadsStillDeliverTheValueAndSkipFilteredRows() throws SQLException {
+            pq.closeAfterExecution(false);
+            when(mockResultSet.next()).thenReturn(true, true, false);
+            when(mockResultSet.getString(2)).thenReturn("skip", "keep");
+            when(mockResultSet.getObject(1)).thenReturn("second");
+            assertEquals("second", pq.findFirstOrNull(rs -> "keep".equals(rs.getString(2)), ColumnOne.GET_OBJECT));
+
+            when(mockResultSet.next()).thenReturn(true, false);
+            when(mockResultSet.getObject(1)).thenReturn("only");
+            assertEquals("only", pq.findOnlyOne(ColumnOne.GET_OBJECT).get());
+
+            when(mockResultSet.next()).thenReturn(false);
+            assertNull(pq.findFirstOrNull(ColumnOne.GET_OBJECT));
+            assertNull(pq.findOnlyOneOrNull(USER_MAPPER));
+
+            when(mockResultSet.next()).thenReturn(true, false);
+            when(mockResultSet.getObject(1)).thenReturn(null);
+            assertThrows(NullPointerException.class, () -> pq.findFirstOrNull(ColumnOne.GET_OBJECT));
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = { false, true })
+        void aDeferredQueryCloseFailureReleasesTheStreamedHandleReadByColumnOneGetObject(final boolean filtered) throws SQLException {
+            final Array handle = mock(Array.class);
+            final IllegalStateException failure = new IllegalStateException("query close");
+            when(mockResultSet.next()).thenReturn(true, false);
+            final PreparedQuery streamed = new PreparedQuery(mockPreparedStatement).onClose(() -> {
+                throw failure;
+            });
+            when(mockPreparedStatement.executeQuery()).thenReturn(mockResultSet);
+
+            try (Stream<Object> rows = filtered ? streamed.stream(rs -> true, ColumnOne.GET_OBJECT) : streamed.stream(ColumnOne.GET_OBJECT)) {
+                when(mockResultSet.getObject(1)).thenAnswer(invocation -> {
+                    rows.close();
+                    return handle;
+                });
+                assertSame(failure, assertThrows(IllegalStateException.class, rows::toList));
+            }
+            verify(mockResultSet).close();
+            verify(handle).free();
+        }
+
+        @Test
+        void streamingDatasetsThroughTheBiExtractorReadsTheColumnLabelsOnce() throws SQLException {
+            when(mockStmt.execute()).thenReturn(true);
+            when(mockStmt.getMoreResults()).thenReturn(false);
+            when(mockStmt.getUpdateCount()).thenReturn(-1);
+            when(mockResultSet.next()).thenReturn(true, false);
+            when(mockResultSet.getObject(1)).thenReturn("v");
+
+            try (Stream<Dataset> datasets = pq.streamAllResultSets(Jdbc.BiResultExtractor.TO_DATASET)) {
+                final List<Dataset> all = datasets.toList();
+                assertEquals(1, all.size());
+                assertEquals(List.of("name"), all.get(0).columnNames());
+            }
+            verify(mockResultSet, times(1)).getMetaData();
+        }
+
+        private List<?> list(final String mode, final RowMapper<Object> mapper) throws SQLException {
+            return switch (mode) {
+                case "list" -> pq.list(mapper);
+                case "limited" -> pq.list(mapper, 10);
+                case "filtered" -> pq.list(rs -> true, mapper);
+                case "filteredLimited" -> pq.list(rs -> true, mapper, 10);
+                case "listThenApply" -> pq.listThenApply(mapper, rows -> rows);
+                case "listThenAccept" -> {
+                    pq.listThenAccept(mapper, rows -> {
+                    });
+                    yield null;
+                }
+                default -> throw new AssertionError(mode);
+            };
+        }
+
+        private Object findSingle(final String mode, final RowMapper<Object> mapper) throws SQLException {
+            return switch (mode) {
+                case "findFirst" -> pq.findFirst(mapper);
+                case "findFirstOrNull" -> pq.findFirstOrNull(mapper);
+                case "findFirstFiltered" -> pq.findFirst(rs -> true, mapper);
+                case "findFirstOrNullFiltered" -> pq.findFirstOrNull(rs -> true, mapper);
+                case "findOnlyOne" -> pq.findOnlyOne(mapper);
+                default -> throw new AssertionError(mode);
+            };
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Getter-based row handle ownership
+    // -------------------------------------------------------------------------
+
+    @Nested
+    class GetterRowOwnership {
+        private PreparedStatement mockStmt;
+        private PreparedStatement mockPreparedStatement;
+        private ResultSet mockResultSet;
+        private ResultSetMetaData mockResultSetMetaData;
+        private PreparedQuery pq;
+
+        @BeforeEach
+        void setUpMocks() throws SQLException {
+            mockStmt = mock(PreparedStatement.class);
+            mockPreparedStatement = mock(PreparedStatement.class);
+            mockResultSet = mock(ResultSet.class);
+            mockResultSetMetaData = mock(ResultSetMetaData.class);
+            when(mockStmt.executeQuery()).thenReturn(mockResultSet, mockResultSet, mockResultSet);
+            when(mockStmt.getResultSet()).thenReturn(mockResultSet, mockResultSet, mockResultSet);
+            when(mockResultSet.getMetaData()).thenReturn(mockResultSetMetaData, mockResultSetMetaData, mockResultSetMetaData);
+            when(mockResultSetMetaData.getColumnCount()).thenReturn(1, 1, 1, 1, 1, 1);
+            when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("name", "name", "name", "name", "name");
+            pq = new PreparedQuery(mockStmt);
+        }
+
+        private static RowMapper<?> rowMapper(final String kind) {
+            return switch (kind) {
+                case "toArray" -> RowMapper.toArray(ColumnGetter.GET_BLOB);
+                case "toList" -> RowMapper.toList(ColumnGetter.GET_BLOB);
+                case "builderToArray" -> RowMapper.builder().get(1, ColumnGetter.GET_BLOB).toArray();
+                case "builderToList" -> RowMapper.builder().get(1, ColumnGetter.GET_BLOB).toList();
+                default -> RowMapper.toCollection(ColumnGetter.GET_BLOB, size -> new ArrayList<>());
+            };
+        }
+
+        private static BiRowMapper<?> biRowMapper(final String kind) {
+            return switch (kind) {
+                case "toArray" -> BiRowMapper.toArray(ColumnGetter.GET_BLOB);
+                case "toList" -> BiRowMapper.toList(ColumnGetter.GET_BLOB);
+                default -> BiRowMapper.toCollection(ColumnGetter.GET_BLOB, size -> new ArrayList<>());
+            };
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "toArray", "toList", "builderToArray", "builderToList", "toCollection" })
+        void aDuplicateRowReleasesTheCompletedRowOfAMapperCreatedContainer(final String kind) throws SQLException {
+            final Blob handle = mock(Blob.class);
+            when(mockResultSet.next()).thenReturn(true, true);
+            when(mockResultSet.getBlob(1)).thenReturn(handle);
+
+            assertThrows(DuplicateResultException.class, () -> pq.findOnlyOne(rowMapper(kind)));
+            verify(handle, kind.equals("toCollection") ? never() : times(1)).free();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "findFirst", "findOnlyOne", "list", "stream" })
+        void aFailedCloseReleasesTheCompletedRow(final String mode) throws SQLException {
+            final Blob handle = mock(Blob.class);
+            final IllegalStateException failure = new IllegalStateException("close");
+            final PreparedQuery read = new PreparedQuery(mockPreparedStatement).onClose(() -> {
+                throw failure;
+            });
+            when(mockPreparedStatement.executeQuery()).thenReturn(mockResultSet);
+            when(mockResultSet.next()).thenReturn(true, false);
+            when(mockResultSet.getBlob(1)).thenReturn(handle);
+            final RowMapper<?> mapper = RowMapper.toList(ColumnGetter.GET_BLOB);
+
+            if (mode.equals("stream")) {
+                try (Stream<?> rows = read.stream(mapper)) {
+                    when(mockResultSet.getBlob(1)).thenAnswer(invocation -> {
+                        rows.close();
+                        return handle;
+                    });
+                    assertSame(failure, assertThrows(IllegalStateException.class, rows::toList));
+                }
+            } else {
+                assertSame(failure, assertThrows(IllegalStateException.class, () -> {
+                    switch (mode) {
+                        case "findFirst" -> read.findFirst(mapper);
+                        case "findOnlyOne" -> read.findOnlyOne(mapper);
+                        default -> read.list(mapper);
+                    }
+                }));
+            }
+            verify(handle).free();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "toArray", "toList", "toCollection" })
+        void aDuplicateRowReleasesTheCompletedRowOfABiMapperCreatedContainer(final String kind) throws SQLException {
+            final Blob handle = mock(Blob.class);
+            when(mockResultSet.next()).thenReturn(true, true);
+            when(mockResultSet.getBlob(1)).thenReturn(handle);
+
+            assertThrows(DuplicateResultException.class, () -> pq.findOnlyOne(biRowMapper(kind)));
+            verify(handle, kind.equals("toCollection") ? never() : times(1)).free();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "default", "named", "owned", "class", "borrowedDefault", "borrowed", "exactOwned", "exactBorrowed" })
+        void scalarOwnershipFollowsTheGetterForTheActualLabel(final String kind) throws SQLException {
+            final Blob handle = mock(Blob.class);
+            when(mockResultSet.next()).thenReturn(true, true);
+            when(mockResultSet.getBlob(1)).thenReturn(handle);
+            final ColumnGetter<Blob> borrowed = (rs, index) -> handle;
+            final BiRowMapper<Blob> mapper = switch (kind) {
+                case "default" -> BiRowMapper.builder(ColumnGetter.GET_BLOB).to(Blob.class);
+                case "named" -> BiRowMapper.builder().get("name", ColumnGetter.GET_BLOB).to(Blob.class);
+                case "owned" -> BiRowMapper.builder().get("name", ColumnGetter.owned(ResultSet::getBlob)).to(Blob.class);
+                case "class" -> BiRowMapper.builder().getObject("name", Blob.class).to(Blob.class);
+                case "borrowedDefault" -> BiRowMapper.builder(borrowed).get("NAME", ColumnGetter.GET_BLOB).to(Blob.class);
+                case "exactOwned" -> BiRowMapper.builder().get("name", ColumnGetter.GET_BLOB).get("NAME", borrowed).to(Blob.class);
+                case "exactBorrowed" -> BiRowMapper.builder().get("name", borrowed).get("NAME", ColumnGetter.GET_BLOB).to(Blob.class);
+                default -> BiRowMapper.builder().get("name", borrowed).to(Blob.class);
+            };
+            assertThrows(DuplicateResultException.class, () -> pq.findOnlyOne(mapper));
+            verify(handle, kind.equals("borrowed") || kind.equals("exactBorrowed") ? never() : times(1)).free();
+        }
+
+        @SuppressWarnings("deprecation")
+        @ParameterizedTest
+        @ValueSource(strings = { "list", "adapter", "delivered" })
+        void aScalarBuilderTransfersItsHandleOnlyOnDelivery(final String kind) throws SQLException {
+            final Blob handle = mock(Blob.class);
+            when(mockResultSet.getBlob(1)).thenReturn(handle);
+            final BiRowMapper<Blob> mapper = BiRowMapper.builder().get("name", ColumnGetter.GET_BLOB).to(Blob.class);
+            if (kind.equals("delivered")) {
+                when(mockResultSet.next()).thenReturn(true, false);
+                assertSame(handle, pq.list(mapper).getFirst());
+                verify(handle, never()).free();
+            } else {
+                final SQLException failure = new SQLException("advance");
+                when(mockResultSet.next()).thenReturn(true).thenThrow(failure);
+                if (kind.equals("adapter")) {
+                    assertSame(failure, assertThrows(SQLException.class, () -> pq.list(mapper.toRowMapper())));
+                } else {
+                    assertSame(failure, assertThrows(SQLException.class, () -> pq.list(mapper)));
+                }
+                verify(handle).free();
+            }
+        }
+
+        @Test
+        void aFailedListKeepsAHandleLentByAMixedScalarBuilderGetter() throws SQLException {
+            final Blob external = mock(Blob.class);
+            final SQLException failure = new SQLException("next");
+            when(mockResultSet.next()).thenReturn(true, true).thenThrow(failure);
+            when(mockResultSet.getBlob(1)).thenReturn(mock(Blob.class));
+            final ColumnGetter<Blob> borrowed = (rs, columnIndex) -> external;
+            final BiRowMapper<Blob> mapper = BiRowMapper.builder().get("name", borrowed).to(Blob.class);
+
+            assertSame(failure, assertThrows(SQLException.class, () -> pq.list(mapper)));
+            verify(external, never()).free();
+        }
+
+        @Test
+        void aMixedScalarValueThatIsACollectionIsNotTraversedOnFailure() throws SQLException {
+            final Blob external = mock(Blob.class);
+            final List<Blob> value = List.of(external);
+            when(mockResultSet.next()).thenReturn(true, true);
+            final ColumnGetter<Object> borrowed = (rs, columnIndex) -> value;
+            final BiRowMapper<Object> mapper = BiRowMapper.builder().get("name", borrowed).to(Object.class);
+
+            assertThrows(DuplicateResultException.class, () -> pq.findOnlyOne(mapper));
+            verify(external, never()).free();
+        }
+
+        @Test
+        void aMixedScalarBuilderReleasesAHandleFromAResolvedGetObjectGetter() throws SQLException {
+            final Blob owned = mock(Blob.class);
+            final Blob external = mock(Blob.class);
+            when(mockResultSet.next()).thenReturn(true, true);
+            when(mockResultSet.getBlob(1)).thenReturn(owned);
+            final ColumnGetter<Blob> borrowedDefault = (rs, columnIndex) -> external;
+            final BiRowMapper<Blob> mapper = BiRowMapper.builder(borrowedDefault).get("name", ColumnGetter.GET_OBJECT).to(Blob.class);
+
+            assertThrows(DuplicateResultException.class, () -> pq.findOnlyOne(mapper));
+            verify(owned).free();
+            verify(external, never()).free();
+        }
+
+        @Test
+        void onlyBuildersThatMayBorrowHandlesNeedMixedCleanup() {
+            for (final Class<?> type : List.of(Object[].class, List.class, Map.class)) {
+                assertFalse(BiRowMapper.builder().getInt("id").to(type) instanceof Jdbc.MixedColumns);
+                assertFalse(BiRowMapper.builder(ColumnGetter.GET_BLOB).to(type) instanceof Jdbc.MixedColumns);
+                assertFalse(BiRowMapper.builder().get("name", ColumnGetter.owned(ResultSet::getBlob)).to(type) instanceof Jdbc.MixedColumns);
+                assertTrue(BiRowMapper.builder().get("name", ResultSet::getBlob).to(type) instanceof Jdbc.MixedColumns);
+                assertTrue(BiRowMapper.builder(ResultSet::getBlob).getInt("id").to(type) instanceof Jdbc.MixedColumns);
+            }
+        }
+
+        private static ColumnGetter<Blob> lending(final Blob external) {
+            return (rs, columnIndex) -> rs.getBlob(columnIndex) == null ? null : external;
+        }
+
+        private static RowMapper<?> customGetterRowMapper(final String kind, final ColumnGetter<?> getter) {
+            return switch (kind) {
+                case "toArray" -> RowMapper.toArray(getter);
+                case "toList" -> RowMapper.toList(getter);
+                case "builderToArray" -> RowMapper.builder().get(1, getter).toArray();
+                case "builderToList" -> RowMapper.builder().get(1, getter).toList();
+                case "builderDefaultToArray" -> RowMapper.builder(getter).toArray();
+                case "builderDefaultToList" -> RowMapper.builder(getter).toList();
+                case "biToArrayAdapter" -> BiRowMapper.toArray(getter).toRowMapper();
+                default -> BiRowMapper.toList(getter).toRowMapper();
+            };
+        }
+
+        private static BiRowMapper<?> customGetterBiRowMapper(final String kind, final ColumnGetter<?> getter) {
+            return switch (kind) {
+                case "toArray" -> BiRowMapper.toArray(getter);
+                case "toList" -> BiRowMapper.toList(getter);
+                case "builderToArray" -> BiRowMapper.builder().get("name", getter).to(Object[].class);
+                case "builderToList" -> BiRowMapper.builder().get("name", getter).to(List.class);
+                case "rowToArrayAdapter" -> RowMapper.toArray(getter).toBiRowMapper();
+                default -> RowMapper.toList(getter).toBiRowMapper();
+            };
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "toArray", "toList", "builderToArray", "builderToList", "builderDefaultToArray", "builderDefaultToList", "biToArrayAdapter",
+                "biToListAdapter" })
+        void aDuplicateRowKeepsAHandleSuppliedByACustomGetter(final String kind) throws SQLException {
+            final Blob external = mock(Blob.class);
+            when(mockResultSet.next()).thenReturn(true, true);
+            when(mockResultSet.getBlob(1)).thenReturn(mock(Blob.class));
+
+            assertThrows(DuplicateResultException.class, () -> pq.findOnlyOne(customGetterRowMapper(kind, lending(external))));
+            verify(external, never()).free();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "toArray", "toList", "builderToArray", "builderToList", "rowToArrayAdapter", "rowToListAdapter" })
+        void aDuplicateRowKeepsAHandleSuppliedByACustomGetterOfABiMapper(final String kind) throws SQLException {
+            final Blob external = mock(Blob.class);
+            when(mockResultSet.next()).thenReturn(true, true);
+            when(mockResultSet.getBlob(1)).thenReturn(mock(Blob.class));
+
+            assertThrows(DuplicateResultException.class, () -> pq.findOnlyOne(customGetterBiRowMapper(kind, lending(external))));
+            verify(external, never()).free();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "toArray", "toList", "builderToArray", "builderToList" })
+        void mixedRowsReleaseOnlyTheBuiltInGettersHandles(final String kind) throws SQLException {
+            final Blob owned = mock(Blob.class);
+            final Blob external = mock(Blob.class);
+            when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+            when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("data");
+            when(mockResultSet.next()).thenReturn(true, true);
+            when(mockResultSet.getBlob(1)).thenReturn(owned);
+            when(mockResultSet.getBlob(2)).thenReturn(mock(Blob.class));
+            final ColumnGetter<Blob> custom = lending(external);
+            final RowMapper<?> mapper = switch (kind) {
+                case "builderToArray" -> RowMapper.builder(ColumnGetter.GET_BLOB).get(2, custom).toArray();
+                case "builderToList" -> RowMapper.builder(ColumnGetter.GET_BLOB).get(2, custom).toList();
+                case "toArray" -> RowMapper.toArray((rs, columnIndex) -> columnIndex == 1 ? rs.getBlob(1) : custom.get(rs, columnIndex));
+                default -> RowMapper.toList((rs, columnIndex) -> columnIndex == 1 ? rs.getBlob(1) : custom.get(rs, columnIndex));
+            };
+
+            assertThrows(DuplicateResultException.class, () -> pq.findOnlyOne(mapper));
+            verify(owned, kind.startsWith("builder") ? times(1) : never()).free();
+            verify(external, never()).free();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "findFirst", "findOnlyOne", "list", "stream" })
+        void aFailedCloseKeepsAHandleSuppliedByACustomGetter(final String mode) throws SQLException {
+            final Blob external = mock(Blob.class);
+            final IllegalStateException failure = new IllegalStateException("close");
+            final PreparedQuery read = new PreparedQuery(mockPreparedStatement).onClose(() -> {
+                throw failure;
+            });
+            when(mockPreparedStatement.executeQuery()).thenReturn(mockResultSet);
+            when(mockResultSet.next()).thenReturn(true, false);
+            when(mockResultSet.getBlob(1)).thenReturn(mock(Blob.class));
+            final RowMapper<?> mapper = RowMapper.toList(lending(external));
+
+            if (mode.equals("stream")) {
+                try (Stream<?> rows = read.stream(mapper)) {
+                    when(mockResultSet.getBlob(1)).thenAnswer(invocation -> {
+                        rows.close();
+                        return mock(Blob.class);
+                    });
+                    assertSame(failure, assertThrows(IllegalStateException.class, rows::toList));
+                }
+            } else {
+                assertSame(failure, assertThrows(IllegalStateException.class, () -> {
+                    switch (mode) {
+                        case "findFirst" -> read.findFirst(mapper);
+                        case "findOnlyOne" -> read.findOnlyOne(mapper);
+                        default -> read.list(mapper);
+                    }
+                }));
+            }
+            verify(external, never()).free();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "findFirst", "findOnlyOne", "list", "stream", "adapter", "labelledMap", "map" })
+        void aFailedCloseOfMixedRowsReleasesOnlyOwnedHandles(final String mode) throws SQLException {
+            final Blob owned = mock(Blob.class);
+            final Blob external = mock(Blob.class);
+            final IllegalStateException failure = new IllegalStateException("close");
+            final PreparedQuery read = new PreparedQuery(mockPreparedStatement).onClose(() -> {
+                throw failure;
+            });
+            when(mockPreparedStatement.executeQuery()).thenReturn(mockResultSet);
+            when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+            when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("data");
+            when(mockResultSet.next()).thenReturn(true, false);
+            when(mockResultSet.getBlob(1)).thenReturn(owned);
+            final ColumnGetter<Blob> borrowed = (rs, index) -> external;
+            final RowMapper<?> mapper = RowMapper.builder().get(1, ColumnGetter.GET_BLOB).get(2, borrowed).toArray();
+
+            assertSame(failure, assertThrows(IllegalStateException.class, () -> {
+                switch (mode) {
+                    case "findFirst" -> read.findFirst(mapper);
+                    case "findOnlyOne" -> read.findOnlyOne(mapper);
+                    case "adapter" -> read.list(mapper.toBiRowMapper().toRowMapper());
+                    case "map" -> read.list(RowMapper.builder().get(1, ColumnGetter.GET_BLOB).get(2, borrowed).toMap());
+                    case "labelledMap" -> read.list(BiRowMapper.builder(ColumnGetter.GET_BLOB).get("data", borrowed).to(Map.class));
+                    case "stream" -> {
+                        try (Stream<?> rows = read.stream(mapper)) {
+                            when(mockResultSet.getBlob(1)).thenAnswer(invocation -> {
+                                rows.close();
+                                return owned;
+                            });
+                            rows.toList();
+                        }
+                    }
+                    default -> read.list(mapper);
+                }
+            }));
+            verify(owned).free();
+            verify(external, never()).free();
+        }
+
+        @Test
+        void duplicateRowsDoNotReleaseDisplacedMapHandlesTwice() throws SQLException {
+            final Blob displaced = mock(Blob.class);
+            final Blob retained = mock(Blob.class);
+            final Blob external = mock(Blob.class);
+            when(mockResultSetMetaData.getColumnCount()).thenReturn(3);
+            when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("name");
+            when(mockResultSetMetaData.getColumnLabel(3)).thenReturn("extra");
+            when(mockResultSet.next()).thenReturn(true, true);
+            when(mockResultSet.getBlob(1)).thenReturn(displaced);
+            when(mockResultSet.getBlob(2)).thenReturn(retained);
+            final RowMapper<?> mapper = RowMapper.builder(ColumnGetter.GET_BLOB).get(3, (rs, i) -> external).toMap();
+
+            assertThrows(DuplicateResultException.class, () -> pq.findOnlyOne(mapper));
+            verify(displaced).free();
+            verify(retained).free();
+            verify(external, never()).free();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "duplicate", "advance", "partial", "borrowedOnly", "overriddenDefault" })
+        void mixedRowsProtectBorrowedIdentitiesAndReleaseOtherColumns(final String mode) throws SQLException {
+            final Blob external = mock(Blob.class);
+            final Blob owned = mock(Blob.class);
+            final SQLException failure = new SQLException("read");
+            when(mockResultSetMetaData.getColumnCount()).thenReturn(3);
+            when(mockResultSet.next()).thenReturn(true, true);
+            when(mockResultSet.getBlob(1)).thenReturn(owned);
+            when(mockResultSet.getBlob(2)).thenReturn(external);
+            final ColumnGetter<Blob> borrowed = (rs, index) -> external;
+            final RowMapper.RowMapperBuilder builder = RowMapper.builder(borrowed).get(1, ColumnGetter.GET_BLOB).get(2, ColumnGetter.GET_BLOB);
+            switch (mode) {
+                case "partial" -> {
+                    when(mockResultSet.getBlob(2)).thenThrow(failure);
+                    assertSame(failure, assertThrows(SQLException.class, () -> pq.list(builder.get(1, borrowed).toList())));
+                }
+                case "advance", "borrowedOnly" -> {
+                    when(mockResultSet.next()).thenReturn(true).thenThrow(failure);
+                    final RowMapper<?> mapper = mode.equals("advance") ? builder.toArray() : RowMapper.toList(borrowed);
+                    assertSame(failure, assertThrows(SQLException.class, () -> pq.list(mapper)));
+                }
+                case "overriddenDefault" -> {
+                    when(mockResultSet.getBlob(2)).thenReturn(owned);
+                    assertThrows(DuplicateResultException.class, () -> pq.findOnlyOne(builder.getString(3).toArray()));
+                }
+                default -> assertThrows(DuplicateResultException.class, () -> pq.findOnlyOne(builder.toList()));
+            }
+            verify(external, never()).free();
+            verify(owned, mode.equals("partial") || mode.equals("borrowedOnly") ? never() : times(1)).free();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "toArray", "toList", "builderToArray", "builderToList", "biToArrayAdapter" })
+        void anExplicitTypeGetterMayLendItsHandle(final String kind) throws SQLException {
+            final Blob handle = mock(Blob.class);
+            when(mockResultSet.next()).thenReturn(true, true);
+            when(mockResultSet.getBlob(1)).thenReturn(handle);
+
+            assertThrows(DuplicateResultException.class, () -> pq.findOnlyOne(customGetterRowMapper(kind, ColumnGetter.forType(Type.<Blob> of(Blob.class)))));
+            verify(handle, never()).free();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "toArray", "toList", "builderToArray", "builderToList", "builderDefaultToArray", "biToArrayAdapter", "biToListAdapter",
+                "builderGetObject" })
+        void aDuplicateRowReleasesTheRowOfAClassBasedGetter(final String kind) throws SQLException {
+            final Blob handle = mock(Blob.class);
+            when(mockResultSet.next()).thenReturn(true, true);
+            when(mockResultSet.getBlob(1)).thenReturn(handle);
+
+            final RowMapper<?> mapper = kind.equals("builderGetObject") ? RowMapper.builder().getObject(1, Blob.class).toList()
+                    : customGetterRowMapper(kind, ColumnGetter.forType(Blob.class));
+            assertThrows(DuplicateResultException.class, () -> pq.findOnlyOne(mapper));
+            verify(handle, times(1)).free();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "toArray", "toList", "rowToArrayAdapter", "rowToListAdapter" })
+        void aDuplicateRowReleasesTheRowOfABuiltInGetterOfABiMapper(final String kind) throws SQLException {
+            final Blob handle = mock(Blob.class);
+            when(mockResultSet.next()).thenReturn(true, true);
+            when(mockResultSet.getBlob(1)).thenReturn(handle);
+
+            assertThrows(DuplicateResultException.class, () -> pq.findOnlyOne(customGetterBiRowMapper(kind, ColumnGetter.GET_BLOB)));
+            verify(handle, times(1)).free();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "toArray", "toList" })
+        void aDeliveredRowIsNotReleased(final String kind) throws SQLException {
+            final Blob handle = mock(Blob.class);
+            when(mockResultSet.next()).thenReturn(true, false);
+            when(mockResultSet.getBlob(1)).thenReturn(handle);
+
+            final List<?> rows = pq.list(rowMapper(kind));
+            assertEquals(1, rows.size());
+            verify(handle, never()).free();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Undelivered handle release order (before statement/connection close)
+    // -------------------------------------------------------------------------
+
+    @Nested
+    class UndeliveredHandleReleaseOrder {
+        private Connection connection;
+        private CallableStatement statement;
+        private CallableQuery cq;
+
+        @BeforeEach
+        void prepareDataSourceQuery() throws SQLException {
+            final DataSource dataSource = mock(DataSource.class);
+            connection = mock(Connection.class);
+            statement = mock(CallableStatement.class);
+            final DatabaseMetaData metadata = mock(DatabaseMetaData.class);
+            when(dataSource.getConnection()).thenReturn(connection);
+            when(connection.prepareCall("{call sample(?, ?)}")).thenReturn(statement);
+            when(connection.getMetaData()).thenReturn(metadata);
+            when(statement.getConnection()).thenReturn(connection);
+            when(metadata.getDatabaseProductName()).thenReturn("H2");
+            when(metadata.supportsMultipleOpenResults()).thenReturn(false);
+            cq = JdbcUtil.prepareCallableQuery(dataSource, "{call sample(?, ?)}");
+        }
+
+        private void stubNoResults() throws SQLException {
+            when(statement.execute()).thenReturn(false);
+            when(statement.getUpdateCount()).thenReturn(-1);
+        }
+
+        private void stubResults(final ResultSet first, final ResultSet... rest) throws SQLException {
+            when(statement.execute()).thenReturn(true);
+            when(statement.getResultSet()).thenReturn(first, rest);
+            when(statement.getMoreResults()).thenReturn(rest.length > 0, rest.length > 1, false);
+            when(statement.getUpdateCount()).thenReturn(-1);
+        }
+
+        private static ResultSet resultWithHandle(final Object handle) throws SQLException {
+            final ResultSet rs = mock(ResultSet.class);
+            final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+            when(rs.getMetaData()).thenReturn(metadata);
+            when(metadata.getColumnCount()).thenReturn(2);
+            when(metadata.getColumnLabel(1)).thenReturn("item");
+            when(metadata.getColumnLabel(2)).thenReturn("note");
+            when(rs.next()).thenReturn(true, false);
+            when(rs.getObject(1)).thenReturn(handle);
+            return rs;
+        }
+
+        private Object readOutputs(final String mode) throws SQLException {
+            final Jdbc.BiResultExtractor<String> extractor = (rs, labels) -> "row";
+            return switch (mode) {
+                case "execute" -> cq.executeAndGetOutParameters();
+                case "first" -> cq.queryAndGetOutParameters();
+                case "all" -> cq.queryAllResultSetsAndGetOutParameters();
+                case "two" -> cq.query2ResultSetsAndGetOutParameters(extractor, extractor);
+                case "three" -> cq.query3ResultSetsAndGetOutParameters(extractor, extractor, extractor);
+                case "list" -> cq.listAndGetOutParameters(String.class);
+                case "listAll" -> cq.listAllResultSetsAndGetOutParameters(String.class);
+                default -> throw new AssertionError(mode);
+            };
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "execute", "first", "all", "two", "three", "list", "listAll" })
+        void failedOutGetterFreesEarlierOutputsBeforeClosingStatementAndConnection(final String mode) throws SQLException {
+            final Array array = mock(Array.class);
+            final SQLException read = new SQLException("getInt");
+            stubNoResults();
+            when(statement.getArray(1)).thenReturn(array);
+            when(statement.getInt(2)).thenThrow(read);
+            cq.registerOutParameter(1, Types.ARRAY).registerOutParameter(2, Types.INTEGER);
+
+            assertSame(read, assertThrows(SQLException.class, () -> readOutputs(mode)));
+
+            final InOrder order = inOrder(array, statement, connection);
+            order.verify(array).free();
+            order.verify(statement).close();
+            order.verify(connection).close();
+            assertEquals(List.of(), List.of(read.getSuppressed()));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "first", "all" })
+        void failedOutGetterFreesResultRowsBeforeClosingStatementAndConnection(final String mode) throws SQLException {
+            final Array array = mock(Array.class);
+            final ResultSet rows = resultWithHandle(array);
+            final SQLException read = new SQLException("getInt");
+            stubResults(rows);
+            when(statement.getInt(1)).thenThrow(read);
+            cq.registerOutParameter(1, Types.INTEGER);
+
+            assertSame(read, assertThrows(SQLException.class, () -> readOutputs(mode)));
+
+            final InOrder order = inOrder(array, statement, connection);
+            order.verify(array).free();
+            order.verify(statement).close();
+            order.verify(connection).close();
+            verify(rows).close();
+        }
+
+        @Test
+        void failedLaterResultFreesEarlierDatasetsBeforeClosingStatementAndConnection() throws SQLException {
+            final Array array = mock(Array.class);
+            final SQLXML xml = mock(SQLXML.class);
+            final ResultSet first = resultWithHandle(array);
+            final ResultSet second = resultWithHandle(xml);
+            final SQLException read = new SQLException("second column");
+            stubResults(first, second);
+            when(second.getObject(2)).thenThrow(read);
+
+            assertSame(read, assertThrows(SQLException.class, cq::queryAllResultSets));
+
+            final InOrder order = inOrder(array, statement, connection);
+            order.verify(array).free();
+            order.verify(statement).close();
+            order.verify(connection).close();
+            verify(xml).free();
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = { false, true })
+        void duplicateSingleValueIsFreedBeforeClosingStatementAndConnection(final boolean nonNull) throws SQLException {
+            final Array array = mock(Array.class);
+            final ResultSet rows = resultWithHandle(array);
+            when(rows.next()).thenReturn(true, true, false);
+            stubResults(rows);
+
+            assertThrows(DuplicateResultException.class, () -> {
+                if (nonNull) {
+                    cq.queryForUniqueNonNull(Object.class);
+                } else {
+                    cq.queryForUniqueValue(Object.class);
+                }
+            });
+
+            final InOrder order = inOrder(array, rows, statement, connection);
+            order.verify(array).free();
+            order.verify(rows).close();
+            order.verify(statement).close();
+            order.verify(connection).close();
+        }
+
+        @Test
+        void fatalFreeBeforeCloseStillClosesStatementAndConnection() throws SQLException {
+            final Array array = mock(Array.class);
+            final SQLException read = new SQLException("getInt");
+            final InternalError fatal = new InternalError("free");
+            final IllegalStateException close = new IllegalStateException("close handler");
+            stubNoResults();
+            when(statement.getArray(1)).thenReturn(array);
+            when(statement.getInt(2)).thenThrow(read);
+            doThrow(fatal).when(array).free();
+            cq.registerOutParameter(1, Types.ARRAY).registerOutParameter(2, Types.INTEGER).onClose(() -> {
+                throw close;
+            });
+
+            assertSame(fatal, assertThrows(InternalError.class, cq::executeAndGetOutParameters));
+
+            final InOrder order = inOrder(array, statement, connection);
+            order.verify(array).free();
+            order.verify(statement).close();
+            order.verify(connection).close();
+            assertEquals(List.of(read, close), List.of(fatal.getSuppressed()));
+        }
+
+        @Test
+        void ordinaryFreeFailureBeforeCloseIsSuppressedAndClosesStillRun() throws SQLException {
+            final Array array = mock(Array.class);
+            final SQLXML xml = mock(SQLXML.class);
+            final SQLException read = new SQLException("getInt");
+            final SQLException free = new SQLException("free");
+            stubNoResults();
+            when(statement.getArray(1)).thenReturn(array);
+            when(statement.getSQLXML(2)).thenReturn(xml);
+            when(statement.getInt(3)).thenThrow(read);
+            doThrow(free).when(array).free();
+            cq.registerOutParameter(1, Types.ARRAY).registerOutParameter(2, Types.SQLXML).registerOutParameter(3, Types.INTEGER);
+
+            assertSame(read, assertThrows(SQLException.class, cq::executeAndGetOutParameters));
+
+            final InOrder order = inOrder(array, xml, statement, connection);
+            order.verify(array).free();
+            order.verify(xml).free();
+            order.verify(statement).close();
+            order.verify(connection).close();
+            assertEquals(List.of(free), List.of(read.getSuppressed()));
+        }
+
+        @Test
+        void handleSharedByResultRowAndOutValueIsFreedOnceBeforeClose() throws SQLException {
+            final Array shared = mock(Array.class);
+            final SQLException read = new SQLException("getInt");
+            stubResults(resultWithHandle(shared));
+            when(statement.getArray(1)).thenReturn(shared);
+            when(statement.getInt(2)).thenThrow(read);
+            cq.registerOutParameter(1, Types.ARRAY).registerOutParameter(2, Types.INTEGER);
+
+            assertSame(read, assertThrows(SQLException.class, cq::queryAndGetOutParameters));
+
+            verify(shared, times(1)).free();
+            final InOrder order = inOrder(shared, statement, connection);
+            order.verify(shared).free();
+            order.verify(statement).close();
+            order.verify(connection).close();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "execute", "first", "list" })
+        void closeFailureStillReleasesOutputsAfterTheClose(final String mode) throws SQLException {
+            final Array array = mock(Array.class);
+            final IllegalStateException close = new IllegalStateException("close handler");
+            stubNoResults();
+            when(statement.getArray(1)).thenReturn(array);
+            cq.registerOutParameter(1, Types.ARRAY).onClose(() -> {
+                throw close;
+            });
+
+            assertSame(close, assertThrows(IllegalStateException.class, () -> readOutputs(mode)));
+
+            final InOrder order = inOrder(array, statement);
+            order.verify(statement).close();
+            order.verify(array).free();
+            verify(connection).close();
+        }
+
+        @Test
+        void closeFailureStillReleasesSingleValueAfterTheClose() throws SQLException {
+            final SQLXML xml = mock(SQLXML.class);
+            final IllegalStateException close = new IllegalStateException("close handler");
+            stubResults(resultWithHandle(xml));
+            cq.onClose(() -> {
+                throw close;
+            });
+
+            assertSame(close, assertThrows(IllegalStateException.class, () -> cq.queryForSingleValue(Object.class)));
+
+            final InOrder order = inOrder(xml, statement);
+            order.verify(statement).close();
+            order.verify(xml).free();
         }
     }
 }

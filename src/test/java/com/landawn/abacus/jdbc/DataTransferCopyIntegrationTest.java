@@ -4,14 +4,25 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 
+import javax.sql.DataSource;
+
+import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
@@ -144,6 +155,165 @@ public class DataTransferCopyIntegrationTest extends TestBase {
                 assertEquals("exact value", rows.getString(4));
                 assertFalse(rows.next());
             }
+        }
+    }
+
+    @Test
+    void testCopy_AlignsInsertColumnOrderToSourceForAllColumnOverloads() throws Exception {
+        // Two in-memory H2 datasources with the same table but different column declaration orders.
+        final DataSource srcDs = JdbcUtil.createHikariDataSource("jdbc:h2:mem:copy_src_order;DB_CLOSE_DELAY=-1", "sa", "");
+        final DataSource tgtDs = JdbcUtil.createHikariDataSource("jdbc:h2:mem:copy_tgt_order;DB_CLOSE_DELAY=-1", "sa", "");
+
+        try {
+            try (Connection conn = srcDs.getConnection();
+                 Statement st = conn.createStatement()) {
+                st.execute("CREATE TABLE T_ORDER (a INT, b INT, c INT)");
+                st.execute("INSERT INTO T_ORDER (a, b, c) VALUES (10, 20, 30)");
+            }
+            // Target has the SAME columns in REVERSE order: c, b, a
+            try (Connection conn = tgtDs.getConnection();
+                 Statement st = conn.createStatement()) {
+                st.execute("CREATE TABLE T_ORDER (c INT, b INT, a INT)");
+            }
+
+            // Exercise the direct all-column overload and the selected-column overload's documented
+            // null/empty aliases. All three must derive one shared order from the source metadata.
+            for (int mode = 0; mode < 3; mode++) {
+                try (Connection conn = tgtDs.getConnection();
+                     Statement st = conn.createStatement()) {
+                    st.executeUpdate("DELETE FROM T_ORDER");
+                }
+
+                try (Connection srcConn = srcDs.getConnection();
+                     Connection tgtConn = tgtDs.getConnection()) {
+                    final long copied = mode == 0 ? DataTransferUtil.copy(srcConn, tgtConn, "T_ORDER", "T_ORDER", 10)
+                            : DataTransferUtil.copy(srcConn, tgtConn, "T_ORDER", "T_ORDER", mode == 1 ? null : List.of(), 10);
+                    assertEquals(1L, copied);
+                }
+
+                // The target row must hold (a=10, b=20, c=30) matching the source.
+                try (Connection conn = tgtDs.getConnection();
+                     Statement st = conn.createStatement();
+                     ResultSet rs = st.executeQuery("SELECT a, b, c FROM T_ORDER")) {
+                    assertTrue(rs.next());
+                    assertEquals(10, rs.getInt("a"), "column 'a' must hold the source value 10, not the swapped 30");
+                    assertEquals(20, rs.getInt("b"));
+                    assertEquals(30, rs.getInt("c"), "column 'c' must hold the source value 30, not the swapped 10");
+                }
+            }
+        } finally {
+            ((com.zaxxer.hikari.HikariDataSource) srcDs).close();
+            ((com.zaxxer.hikari.HikariDataSource) tgtDs).close();
+        }
+    }
+
+    @Test
+    void tableCopyBorrowsEachConnectionOnceForMetadataAndRows() throws Exception {
+        for (final boolean selectedColumns : List.of(false, true)) {
+            final JdbcDataSource source = new JdbcDataSource();
+            source.setURL("jdbc:h2:mem:copy_source_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1");
+            final JdbcDataSource target = new JdbcDataSource();
+            target.setURL("jdbc:h2:mem:copy_target_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1");
+            try (Connection connection = source.getConnection();
+                 Statement statement = connection.createStatement()) {
+                statement.execute("CREATE TABLE source_rows (id INT, note VARCHAR(20))");
+                statement.execute("INSERT INTO source_rows VALUES (1, 'one'), (2, 'two')");
+            }
+            try (Connection connection = target.getConnection();
+                 Statement statement = connection.createStatement()) {
+                statement.execute("CREATE TABLE target_rows (note VARCHAR(20), id INT)");
+            }
+
+            final JdbcDataSource countingSource = spy(source);
+            final JdbcDataSource countingTarget = spy(target);
+            final DataTransferUtil.CopyTableFromDataSource copy = DataTransferUtil.copyTable(countingSource, "source_rows");
+            if (selectedColumns) {
+                copy.columns(List.of("id", "note"));
+            }
+            assertEquals(2, copy.to(countingTarget, "target_rows"));
+            verify(countingSource).getConnection();
+            verify(countingTarget).getConnection();
+
+            try (Connection connection = target.getConnection();
+                 Statement statement = connection.createStatement();
+                 ResultSet rows = statement.executeQuery("SELECT id, note FROM target_rows ORDER BY id")) {
+                assertTrue(rows.next());
+                assertEquals(1, rows.getInt(1));
+                assertEquals("one", rows.getString(2));
+                assertTrue(rows.next());
+                assertEquals(2, rows.getInt(1));
+                assertEquals("two", rows.getString(2));
+                assertFalse(rows.next());
+            }
+        }
+    }
+
+    @Test
+    void copyTableBuilders_endToEndH2WithFetchSizeAndBatchIntervalAndColumnsSnapshot() throws Exception {
+        final JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:copy_table_opts_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+
+        try (Connection conn = ds.getConnection();
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE src_t (id INT PRIMARY KEY, name VARCHAR(32))");
+            stmt.execute("CREATE TABLE dst_t (name VARCHAR(32), id INT PRIMARY KEY)");
+            stmt.execute("INSERT INTO src_t VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+
+            final List<String> mutableColumns = new ArrayList<>(List.of("id", "name"));
+            final DataTransferUtil.CopyTableFromDataSource dsBuilder = DataTransferUtil.copyTable(ds, "src_t")
+                    .columns(mutableColumns)
+                    .fetchSize(2)
+                    .batchSize(2)
+                    .batchInterval(Duration.ofMillis(1));
+            // Mutate caller's list after columns() — builder snapshot must be unaffected.
+            mutableColumns.add("nonexistent");
+
+            assertEquals(3L, dsBuilder.to(ds, "dst_t"));
+
+            stmt.execute("DELETE FROM dst_t");
+
+            try (Connection srcConn = ds.getConnection();
+                 Connection tgtConn = ds.getConnection()) {
+                final long copied = DataTransferUtil.copyTable(srcConn, "src_t")
+                        .fetchSize(2)
+                        .batchSize(1)
+                        .batchInterval(Duration.ofMillis(1))
+                        .to(tgtConn, "dst_t");
+                assertEquals(3L, copied);
+            }
+
+            try (ResultSet rs = stmt.executeQuery("SELECT id, name FROM dst_t ORDER BY id")) {
+                assertTrue(rs.next());
+                assertEquals(1, rs.getInt(1));
+                assertEquals("a", rs.getString(2));
+                assertTrue(rs.next());
+                assertEquals(2, rs.getInt(1));
+                assertEquals("b", rs.getString(2));
+                assertTrue(rs.next());
+                assertEquals(3, rs.getInt(1));
+                assertEquals("c", rs.getString(2));
+                assertFalse(rs.next());
+            }
+        }
+    }
+
+    @Test
+    void sameConnectionTableCopyReadsUnquotedIdentifierCaseOnce() throws SQLException {
+        try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:same_conn_table_copy;DB_CLOSE_DELAY=-1")) {
+            final Connection spyConn = spy(conn);
+            final DatabaseMetaData spyMeta = spy(conn.getMetaData());
+            when(spyConn.getMetaData()).thenReturn(spyMeta);
+
+            try (Statement st = conn.createStatement()) {
+                st.execute("DROP TABLE IF EXISTS same_conn_copy_src");
+                st.execute("DROP TABLE IF EXISTS same_conn_copy_dst");
+                st.execute("CREATE TABLE same_conn_copy_src (ID INT, NAME VARCHAR(20))");
+                st.execute("CREATE TABLE same_conn_copy_dst (ID INT, NAME VARCHAR(20))");
+                st.execute("INSERT INTO same_conn_copy_src VALUES (1, 'a')");
+            }
+
+            assertEquals(1, DataTransferUtil.copy(spyConn, spyConn, "same_conn_copy_src", "same_conn_copy_dst"));
+            verify(spyMeta, times(1)).storesUpperCaseIdentifiers();
         }
     }
 

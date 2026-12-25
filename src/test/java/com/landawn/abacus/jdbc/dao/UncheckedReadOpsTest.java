@@ -9,15 +9,25 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.UUID;
 import java.util.function.Consumer;
 
+import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatchers;
@@ -25,6 +35,7 @@ import org.mockito.Mockito;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.jdbc.Jdbc;
+import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray;
 
@@ -35,6 +46,9 @@ import com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray;
 public class UncheckedReadOpsTest extends TestBase {
 
     interface TestUncheckedDao extends UncheckedDao<TestEntity, TestUncheckedDao> {
+    }
+
+    interface UncheckedStringDao extends UncheckedDao<String, UncheckedStringDao> {
     }
 
     static final class TestEntity {
@@ -62,6 +76,12 @@ public class UncheckedReadOpsTest extends TestBase {
         final TestUncheckedDao dao = Mockito.mock(TestUncheckedDao.class, Mockito.CALLS_REAL_METHODS);
         when(dao.targetEntityClass()).thenReturn(TestEntity.class);
         return dao;
+    }
+
+    @Test
+    public void testCount_DeclaresArithmeticException() throws NoSuchMethodException {
+        assertTrue(Arrays.asList(UncheckedReadOps.class.getDeclaredMethod("count", Condition.class).getExceptionTypes()).contains(ArithmeticException.class),
+                "UncheckedReadOps.count(Condition) must declare ArithmeticException");
     }
 
     @Test
@@ -153,5 +173,54 @@ public class UncheckedReadOpsTest extends TestBase {
         dao.foreach(null, cond, consumer);
 
         verify(dao).forEach(ArgumentMatchers.<List<String>> isNull(), same(cond), any(Jdbc.RowConsumer.class));
+    }
+
+    @Test
+    public void testForeach_NullTargetEntityClassFallsBackCleanly() {
+        final TestUncheckedDao uncheckedDao = mock(TestUncheckedDao.class, CALLS_REAL_METHODS);
+        doReturn(null).when(uncheckedDao).targetEntityClass();
+
+        final Condition cond = Filters.eq("id", 1L);
+        uncheckedDao.foreach(cond, row -> {
+        });
+        uncheckedDao.foreach(List.of("name"), cond, row -> {
+        });
+        verify(uncheckedDao).forEach(eq(cond), any(Jdbc.RowConsumer.class));
+        verify(uncheckedDao).forEach(eq(List.of("name")), eq(cond), any(Jdbc.RowConsumer.class));
+    }
+
+    @Test
+    public void testForeachAgainstResultSetForNonBeanTargetEntityClass() throws SQLException {
+        final UncheckedStringDao uncheckedStringDao = mock(UncheckedStringDao.class, CALLS_REAL_METHODS);
+        doReturn(String.class).when(uncheckedStringDao).targetEntityClass();
+
+        final JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:unchecked_non_bean_foreach_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+
+        try (Connection conn = ds.getConnection();
+             PreparedStatement ps = conn.prepareStatement("SELECT 'hello' AS val")) {
+            final Condition cond = Filters.alwaysTrue();
+            final List<Object> uncheckedCaptured = new ArrayList<>();
+            doAnswer(inv -> {
+                final Jdbc.RowConsumer rc = inv.getArgument(1);
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertTrue(rs.next());
+                    rc.accept(rs);
+                }
+                return null;
+            }).when(uncheckedStringDao).forEach(eq(cond), any(Jdbc.RowConsumer.class));
+            doAnswer(inv -> {
+                final Jdbc.RowConsumer rc = inv.getArgument(2);
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertTrue(rs.next());
+                    rc.accept(rs);
+                }
+                return null;
+            }).when(uncheckedStringDao).forEach(eq(List.of("val")), eq(cond), any(Jdbc.RowConsumer.class));
+
+            uncheckedStringDao.foreach(cond, row -> uncheckedCaptured.add(row.get(0)));
+            uncheckedStringDao.foreach(List.of("val"), cond, row -> uncheckedCaptured.add(row.get(0)));
+            assertEquals(List.of("hello", "hello"), uncheckedCaptured);
+        }
     }
 }

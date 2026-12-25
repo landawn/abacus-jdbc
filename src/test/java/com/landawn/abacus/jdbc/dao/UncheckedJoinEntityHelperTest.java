@@ -1,15 +1,22 @@
 package com.landawn.abacus.jdbc.dao;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.sql.SQLException;
@@ -17,25 +24,35 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executor;
+import java.util.function.Consumer;
+import java.util.stream.Stream;
 
 import javax.sql.DataSource;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentMatchers;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.annotation.JoinedBy;
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.jdbc.JoinInfo;
 import com.landawn.abacus.jdbc.SqlTransaction;
+import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.u.Optional;
+
+import lombok.Data;
 
 public class UncheckedJoinEntityHelperTest extends TestBase {
 
@@ -1209,9 +1226,8 @@ public class UncheckedJoinEntityHelperTest extends TestBase {
         }
     }
 
-    // BUG FIX: the multi-prop deleteJoinEntities overloads wrap per-prop deletes in a transaction. The
-    // unguarded rollbackIfNotCommitted() in finally used to replace the primary delete failure with the
-    // rollback failure; the primary failure must propagate with the rollback failure attached via addSuppressed.
+    // Multi-property deleteJoinEntities preserves the primary delete failure when transaction rollback also fails,
+    // attaching the rollback failure as a suppressed exception.
     @Test
     @Tag("2025")
     public void testDeleteJoinEntities_MultiProp_PreservesPrimaryFailureWhenRollbackFails() {
@@ -1557,10 +1573,8 @@ public class UncheckedJoinEntityHelperTest extends TestBase {
         Mockito.verifyNoInteractions(cond);
     }
 
-    // Round 15 review: inside a transaction, the executor overloads ran their deletes on the calling thread as futures: a failed
-    // delete was held by its future and the others ran on, and none marked the transaction rollback-only, so a caller that caught
-    // the failure committed the other deletes. They run as the sequential overload does now: in one scope, stopping at the first
-    // failure, which marks the transaction rollback-only.
+    // Inside a transaction, executor delete overloads run sequentially in one scope, stopping at the first failure
+    // and marking the transaction rollback-only.
     @SuppressWarnings("deprecation")
     @Test
     public void testDeleteJoinEntities_WithExecutor_InATransaction_StopsAtTheFirstFailure() throws Exception {
@@ -1676,6 +1690,262 @@ public class UncheckedJoinEntityHelperTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> dao.loadJoinEntitiesIfAbsent(loaded, List.of("ORDERS"), Runnable::run));
         assertThrows(IllegalArgumentException.class, () -> dao.loadJoinEntitiesIfAbsent(List.of(loaded), List.of("ORDERS")));
         assertThrows(IllegalArgumentException.class, () -> dao.loadJoinEntitiesIfAbsent(List.of(loaded), List.of("ORDERS"), Runnable::run));
+    }
+
+    // ---- Checked SQLException wrapping & routing cleanup on unchecked join helpers ----
+
+    interface UncheckedParentDao extends UncheckedDao<JoinedParent, UncheckedParentDao>, UncheckedJoinEntityHelper<JoinedParent, UncheckedParentDao> {
+    }
+
+    interface UncheckedCrudParentDao
+            extends UncheckedCrudDao<JoinedParent, Long, UncheckedCrudParentDao>, UncheckedCrudJoinEntityHelper<JoinedParent, Long, UncheckedCrudParentDao> {
+    }
+
+    @Data
+    public static class JoinedParent {
+        @Id
+        private long id = 7;
+        private String label;
+        @JoinedBy("id=parentId")
+        private List<JoinedChild> children;
+    }
+
+    @Data
+    public static class JoinedChild {
+        @Id
+        private long id;
+        private long parentId;
+    }
+
+    private static UncheckedParentDao uncheckedParentDao() {
+        final UncheckedParentDao dao = mock(UncheckedParentDao.class, CALLS_REAL_METHODS);
+        doReturn(JoinedParent.class).when(dao).targetEntityClass();
+        doReturn(UncheckedParentDao.class).when(dao).targetDaoInterface();
+        doReturn("parent").when(dao).targetTableName();
+        return dao;
+    }
+
+    private static UncheckedCrudParentDao uncheckedCrudParentDao() {
+        final UncheckedCrudParentDao dao = mock(UncheckedCrudParentDao.class, CALLS_REAL_METHODS);
+        doReturn(JoinedParent.class).when(dao).targetEntityClass();
+        doReturn(UncheckedCrudParentDao.class).when(dao).targetDaoInterface();
+        doReturn("parent").when(dao).targetTableName();
+        return dao;
+    }
+
+    @SuppressWarnings("deprecation")
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("uncheckedDelegations")
+    void checkedFailureFromDelegate_isWrappedExactlyOnce(final String description, final Consumer<UncheckedParentDao> operation,
+            final Consumer<UncheckedParentDao> delegate) {
+        final UncheckedParentDao dao = uncheckedParentDao();
+        final SQLException failure = new SQLException("join failed", "40001");
+        // Model a DAO extension that propagates a checked exception through a narrowed throws clause.
+        delegate.accept(doAnswer(invocation -> {
+            throw failure;
+        }).when(dao));
+
+        assertSame(failure, assertThrows(UncheckedSQLException.class, () -> operation.accept(dao)).getCause());
+        delegate.accept(verify(dao));
+    }
+
+    @Test
+    void loadJoinEntitiesIfAbsent_duplicateNames_loadsOneMissingPropertyOnceWithoutDataSourceLookup() {
+        final UncheckedParentDao dao = uncheckedParentDao();
+        final JoinedParent parent = new JoinedParent();
+        final List<JoinedParent> parents = List.of(parent);
+        final List<String> duplicate = List.of("children", "children");
+        doNothing().when(dao).loadJoinEntitiesIfAbsent(parent, "children");
+        doNothing().when(dao).loadJoinEntitiesIfAbsent(parents, "children");
+
+        dao.loadJoinEntitiesIfAbsent(parent, duplicate);
+        dao.loadJoinEntitiesIfAbsent(parents, duplicate);
+
+        verify(dao).loadJoinEntitiesIfAbsent(parent, "children");
+        verify(dao).loadJoinEntitiesIfAbsent(parents, "children");
+        verify(dao, never()).dataSource();
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test
+    void loadJoinEntitiesIfAbsent_existingEmptyCollection_skipsLookupAndSubmission() {
+        final UncheckedParentDao dao = uncheckedParentDao();
+        final JoinedParent parent = new JoinedParent();
+        parent.setChildren(List.of());
+        final Executor executor = mock(Executor.class);
+        dao.loadJoinEntitiesIfAbsent(parent, List.of("children"), executor);
+        dao.loadJoinEntitiesIfAbsent(Set.of(parent), "children", null);
+
+        verify(dao, never()).dataSource();
+        verify(dao, never()).loadJoinEntitiesIfAbsent(parent, "children");
+        verify(dao, never()).loadJoinEntities(Set.of(parent), "children", null);
+        verifyNoInteractions(executor);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("uncheckedQueries")
+    void checkedFailureFromParentReadReleasesTheRouteAndRestoresTheOuterRead(final String name, final Consumer<UncheckedCrudParentDao> query,
+            final Consumer<UncheckedCrudParentDao> parentRead) throws SQLException {
+        final UncheckedCrudParentDao outer = mock(UncheckedCrudParentDao.class, CALLS_REAL_METHODS);
+        final UncheckedCrudParentDao dao = uncheckedCrudParentDao();
+        final DataSource source = mock(DataSource.class);
+        final SQLException failure = new SQLException("parent read failed", "40001");
+        doReturn(source).when(dao).dataSource();
+
+        // A custom delegate can throw a checked failure despite the narrower unchecked DAO signature.
+        parentRead.accept(doAnswer(invocation -> {
+            assertSame(source, DaoUtil.pinnedDataSource(dao));
+            assertTrue(JoinTasks.isReadingParent(dao));
+            assertFalse(JoinTasks.isReadingParent(outer));
+            throw failure;
+        }).when(dao));
+
+        JoinTasks.callPinned(outer, () -> {
+            assertSame(failure, assertThrows(UncheckedSQLException.class, () -> query.accept(dao)).getCause());
+            assertTrue(JoinTasks.isReadingParent(outer));
+            assertFalse(JoinTasks.isReadingParent(dao));
+            assertNull(DaoUtil.pinnedDataSource(dao));
+            return null;
+        });
+
+        assertFalse(JoinTasks.isReadingParent(outer));
+        verify(dao).dataSource();
+        parentRead.accept(verify(dao));
+    }
+
+    @SuppressWarnings("deprecation")
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("uncheckedJoinOperations")
+    void checkedJoinFailureKeepsItsCauseAndDoesNotRetryOnTheExecutor(final String name, final Consumer<UncheckedCrudParentDao> operation,
+            final Consumer<UncheckedCrudParentDao> delegate) {
+        final UncheckedCrudParentDao dao = uncheckedCrudParentDao();
+        final SQLException failure = new SQLException("join failed", "40001");
+        delegate.accept(doAnswer(invocation -> {
+            throw failure;
+        }).when(dao));
+
+        assertSame(failure, assertThrows(UncheckedSQLException.class, () -> operation.accept(dao)).getCause());
+        delegate.accept(verify(dao));
+        verify(dao, never()).executor();
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test
+    void emptyParallelSelectionSkipsExecutorAndSourceResolution() {
+        final UncheckedCrudParentDao dao = uncheckedCrudParentDao();
+        final JoinedParent parent = new JoinedParent();
+        dao.loadJoinEntities(parent, List.of(), true);
+        dao.loadJoinEntitiesIfAbsent(parent, List.of(), true);
+
+        verify(dao, never()).executor();
+        verify(dao, never()).dataSource();
+    }
+
+    @SuppressWarnings("deprecation")
+    private static Stream<Arguments> uncheckedDelegations() {
+        final JoinedParent parent = new JoinedParent();
+        final List<JoinedParent> parents = List.of(parent);
+        final Set<String> names = Set.of("children");
+        final List<String> selection = List.of("id");
+        final Executor executor = Runnable::run;
+        return Stream.of(delegation("load all", d -> d.loadAllJoinEntities(parent), d -> d.loadJoinEntities(parent, names)),
+                delegation("load all with executor", d -> d.loadAllJoinEntities(parent, executor), d -> d.loadJoinEntities(parent, names, executor)),
+                delegation("batch load all", d -> d.loadAllJoinEntities(parents), d -> d.loadJoinEntities(parents, names)),
+                delegation("batch load all with executor", d -> d.loadAllJoinEntities(parents, executor), d -> d.loadJoinEntities(parents, names, executor)),
+                delegation("load missing by type", d -> d.loadJoinEntitiesIfAbsent(parent, JoinedChild.class, selection),
+                        d -> d.loadJoinEntitiesIfAbsent(parent, "children", selection)),
+                delegation("batch load missing by type", d -> d.loadJoinEntitiesIfAbsent(parents, JoinedChild.class, selection),
+                        d -> d.loadJoinEntitiesIfAbsent(parents, "children", selection)),
+                delegation("load missing by name", d -> d.loadJoinEntitiesIfAbsent(parent, names), d -> d.loadJoinEntitiesIfAbsent(parent, "children")),
+                delegation("batch load missing by name", d -> d.loadJoinEntitiesIfAbsent(parents, names), d -> d.loadJoinEntitiesIfAbsent(parents, "children")),
+                delegation("resolve route before submission", d -> d.loadJoinEntitiesIfAbsent(parent, names, executor), UncheckedParentDao::dataSource),
+                delegation("resolve batch route before submission", d -> d.loadJoinEntitiesIfAbsent(parents, names, executor), UncheckedParentDao::dataSource),
+                delegation("load all missing", d -> d.loadAllJoinEntitiesIfAbsent(parent), d -> d.loadJoinEntitiesIfAbsent(parent, names)),
+                delegation("load all missing with executor", d -> d.loadAllJoinEntitiesIfAbsent(parent, executor),
+                        d -> d.loadJoinEntitiesIfAbsent(parent, names, executor)),
+                delegation("batch load all missing", d -> d.loadAllJoinEntitiesIfAbsent(parents), d -> d.loadJoinEntitiesIfAbsent(parents, names)),
+                delegation("batch load all missing with executor", d -> d.loadAllJoinEntitiesIfAbsent(parents, executor),
+                        d -> d.loadJoinEntitiesIfAbsent(parents, names, executor)),
+                delegation("delete all", d -> d.deleteAllJoinEntities(parent), d -> d.deleteJoinEntities(parent, names)),
+                delegation("delete all with executor", d -> d.deleteAllJoinEntities(parent, executor), d -> d.deleteJoinEntities(parent, names, executor)),
+                delegation("batch delete all", d -> d.deleteAllJoinEntities(parents), d -> d.deleteJoinEntities(parents, names)),
+                delegation("batch delete all with executor", d -> d.deleteAllJoinEntities(parents, executor),
+                        d -> d.deleteJoinEntities(parents, names, executor)));
+    }
+
+    @SuppressWarnings("deprecation")
+    private static Stream<Arguments> uncheckedJoinOperations() {
+        final JoinedParent parent = new JoinedParent();
+        parent.setId(3L);
+        final JoinedParent loaded = new JoinedParent();
+        loaded.setChildren(List.of());
+        final List<JoinedParent> parents = List.of(parent);
+        final List<String> selection = List.of("id");
+        final List<String> names = List.of("children");
+
+        return Stream.of(
+                crudOp("load by type", d -> d.loadJoinEntities(parent, JoinedChild.class, selection), d -> d.loadJoinEntities(parent, "children", selection)),
+                crudOp("batch load by type", d -> d.loadJoinEntities(parents, JoinedChild.class, selection),
+                        d -> d.loadJoinEntities(parents, "children", selection)),
+                crudOp("load by name", d -> d.loadJoinEntities(parent, names), d -> d.loadJoinEntities(parent, "children")),
+                crudOp("batch load by name", d -> d.loadJoinEntities(parents, names), d -> d.loadJoinEntities(parents, "children")),
+                crudOp("load missing", d -> d.loadJoinEntitiesIfAbsent(parent, "children", selection), d -> d.loadJoinEntities(parent, "children", selection)),
+                crudOp("load missing owners only", d -> d.loadJoinEntitiesIfAbsent(List.of(loaded, parent), "children", selection),
+                        d -> d.loadJoinEntities(parents, "children", selection)),
+                crudOp("sequential load", d -> d.loadJoinEntities(parent, names, false), d -> d.loadJoinEntities(parent, names)),
+                crudOp("sequential batch load", d -> d.loadJoinEntities(parents, names, false), d -> d.loadJoinEntities(parents, names)),
+                crudOp("sequential load all", d -> d.loadAllJoinEntities(parent, false), d -> d.loadAllJoinEntities(parent)),
+                crudOp("sequential batch load all", d -> d.loadAllJoinEntities(parents, false), d -> d.loadAllJoinEntities(parents)),
+                crudOp("sequential load missing", d -> d.loadJoinEntitiesIfAbsent(parent, names, false), d -> d.loadJoinEntitiesIfAbsent(parent, names)),
+                crudOp("sequential batch load missing", d -> d.loadJoinEntitiesIfAbsent(parents, names, false),
+                        d -> d.loadJoinEntitiesIfAbsent(parents, names)),
+                crudOp("sequential load all missing", d -> d.loadAllJoinEntitiesIfAbsent(parent, false), d -> d.loadAllJoinEntitiesIfAbsent(parent)),
+                crudOp("sequential batch load all missing", d -> d.loadAllJoinEntitiesIfAbsent(parents, false), d -> d.loadAllJoinEntitiesIfAbsent(parents)),
+                crudOp("delete by type", d -> d.deleteJoinEntities(parent, JoinedChild.class), d -> d.deleteJoinEntities(parent, "children")),
+                crudOp("batch delete by type", d -> d.deleteJoinEntities(parents, JoinedChild.class), d -> d.deleteJoinEntities(parents, "children")),
+                crudOp("delete by name", d -> d.deleteJoinEntities(parent, names), d -> d.deleteJoinEntities(parent, "children")),
+                crudOp("batch delete by name", d -> d.deleteJoinEntities(parents, names), d -> d.deleteJoinEntities(parents, "children")));
+    }
+
+    private static Stream<Arguments> uncheckedQueries() {
+        final Condition filter = Filters.eq("id", 3L);
+        final List<Long> ids = List.of(3L, 7L);
+        final List<Class<?>> classes = List.of(JoinedChild.class, JoinedChild.class);
+        final List<String> selection = List.of("label");
+        // The requested label alone cannot identify a parent for the child lookup.
+        final List<String> columns = List.of("label", "id");
+        final Consumer<UncheckedCrudParentDao> first = d -> d.findFirst(columns, filter);
+        final Consumer<UncheckedCrudParentDao> only = d -> d.findOnlyOne(columns, filter);
+        final Consumer<UncheckedCrudParentDao> list = d -> d.list(columns, filter);
+        final Consumer<UncheckedCrudParentDao> byId = d -> d.getOrNull(3L, columns);
+        final Consumer<UncheckedCrudParentDao> batch = d -> d.batchGet(ids, columns, 1);
+
+        return Stream.of(crudOp("findFirst by type", d -> d.findFirst(selection, JoinedChild.class, filter), first),
+                crudOp("findFirst by types", d -> d.findFirst(selection, classes, filter), first),
+                crudOp("findFirst with all joins", d -> d.findFirst(selection, true, filter), first),
+                crudOp("findOnlyOne by type", d -> d.findOnlyOne(selection, JoinedChild.class, filter), only),
+                crudOp("findOnlyOne by types", d -> d.findOnlyOne(selection, classes, filter), only),
+                crudOp("findOnlyOne with all joins", d -> d.findOnlyOne(selection, true, filter), only),
+                crudOp("list by type", d -> d.list(selection, JoinedChild.class, filter), list),
+                crudOp("list by types", d -> d.list(selection, classes, filter), list),
+                crudOp("list with all joins", d -> d.list(selection, true, filter), list),
+                crudOp("get by type", d -> d.get(3L, JoinedChild.class), d -> d.getOrNull(3L)),
+                crudOp("get with all joins", d -> d.get(3L, true), d -> d.getOrNull(3L)),
+                crudOp("projected get by type", d -> d.get(3L, selection, JoinedChild.class), byId),
+                crudOp("projected get by types", d -> d.get(3L, selection, classes), byId),
+                crudOp("projected get with all joins", d -> d.get(3L, selection, true), byId),
+                crudOp("batchGet by type", d -> d.batchGet(ids, selection, JoinedChild.class, 1), batch),
+                crudOp("batchGet by types", d -> d.batchGet(ids, selection, classes, 1), batch),
+                crudOp("batchGet with all joins", d -> d.batchGet(ids, selection, true, 1), batch));
+    }
+
+    private static Arguments delegation(final String description, final Consumer<UncheckedParentDao> operation, final Consumer<UncheckedParentDao> delegate) {
+        return Arguments.of(description, operation, delegate);
+    }
+
+    private static Arguments crudOp(final String description, final Consumer<UncheckedCrudParentDao> operation,
+            final Consumer<UncheckedCrudParentDao> delegate) {
+        return Arguments.of(description, operation, delegate);
     }
 
 }

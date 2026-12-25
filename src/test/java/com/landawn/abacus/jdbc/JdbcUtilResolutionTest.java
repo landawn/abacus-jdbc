@@ -11,6 +11,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.lang.reflect.Field;
+import java.sql.Connection;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -22,8 +23,19 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 
+import com.landawn.abacus.exception.UncheckedSQLException;
+
 @Tag("base-test")
 class JdbcUtilResolutionTest {
+
+    @Test
+    void getDBProductInfo_throwsUncheckedSqlExceptionOnNullMetaData() throws Exception {
+        final Connection conn = mock(Connection.class);
+        when(conn.getMetaData()).thenReturn(null);
+
+        assertThrows(UncheckedSQLException.class, () -> JdbcUtil.getDBProductInfo(conn));
+    }
+
     @Test
     void qualifiedIdentifierHonorsEscapedDelimitersAndWhitespaceBetweenParts() {
         final String name = " catalog . " + "\u2003".repeat(4096) + "[a.b]]c] . \"d\"\"e\" ";

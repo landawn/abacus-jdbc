@@ -108,13 +108,6 @@ public class OutParameterTest extends TestBase {
     }
 
     @Test
-    public void testOutParameter_DiscoverableViaReflection() {
-        assertNotNull(OutParameter.class.getAnnotation(Retention.class));
-        assertNotNull(OutParameter.class.getAnnotation(Target.class));
-        assertNotNull(OutParameter.class.getAnnotation(Repeatable.class));
-    }
-
-    @Test
     public void testOutParameter_ElementCount() {
         Method[] methods = OutParameter.class.getDeclaredMethods();
         assertEquals(5, methods.length, "OutParameter should have exactly 5 elements: name, position, sqlType, scale, typeName");

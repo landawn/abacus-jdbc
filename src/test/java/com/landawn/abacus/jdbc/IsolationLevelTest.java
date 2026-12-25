@@ -5,82 +5,30 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.sql.Connection;
+import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
 
+@SuppressWarnings("deprecation")
 public class IsolationLevelTest extends TestBase {
 
-    @Test
-    public void testIntValue() {
-        assertEquals(-1, IsolationLevel.DEFAULT.intValue());
-    }
-
-    @Test
-    public void testIntValue_None() {
-        assertEquals(Connection.TRANSACTION_NONE, IsolationLevel.NONE.intValue());
-    }
-
-    @Test
-    public void testIntValue_ReadUncommitted() {
-        assertEquals(Connection.TRANSACTION_READ_UNCOMMITTED, IsolationLevel.READ_UNCOMMITTED.intValue());
-    }
-
-    @Test
-    public void testIntValue_ReadCommitted() {
-        assertEquals(Connection.TRANSACTION_READ_COMMITTED, IsolationLevel.READ_COMMITTED.intValue());
-    }
-
-    @Test
-    public void testIntValue_RepeatableRead() {
-        assertEquals(Connection.TRANSACTION_REPEATABLE_READ, IsolationLevel.REPEATABLE_READ.intValue());
-    }
-
-    @Test
-    public void testIntValue_Serializable() {
-        assertEquals(Connection.TRANSACTION_SERIALIZABLE, IsolationLevel.SERIALIZABLE.intValue());
-    }
-
-    @Test
-    public void testValueOf() {
-        assertEquals(IsolationLevel.DEFAULT, IsolationLevel.valueOf(-1));
-    }
-
-    @Test
-    public void testValueOf_None() {
-        assertEquals(IsolationLevel.NONE, IsolationLevel.valueOf(Connection.TRANSACTION_NONE));
-    }
-
-    @Test
-    public void testValueOf_ReadUncommitted() {
-        assertEquals(IsolationLevel.READ_UNCOMMITTED, IsolationLevel.valueOf(Connection.TRANSACTION_READ_UNCOMMITTED));
-    }
-
-    @Test
-    public void testValueOf_ReadCommitted() {
-        assertEquals(IsolationLevel.READ_COMMITTED, IsolationLevel.valueOf(Connection.TRANSACTION_READ_COMMITTED));
-    }
-
-    @Test
-    public void testValueOf_RepeatableRead() {
-        assertEquals(IsolationLevel.REPEATABLE_READ, IsolationLevel.valueOf(Connection.TRANSACTION_REPEATABLE_READ));
-    }
-
-    @Test
-    public void testValueOf_Serializable() {
-        assertEquals(IsolationLevel.SERIALIZABLE, IsolationLevel.valueOf(Connection.TRANSACTION_SERIALIZABLE));
-    }
-
-    @Test
-    public void testValueOf_InvalidValue() {
-        assertThrows(IllegalArgumentException.class, () -> IsolationLevel.valueOf(999));
-        assertThrows(IllegalArgumentException.class, () -> IsolationLevel.valueOf(-999));
+    private static Stream<Arguments> isolationMappings() {
+        return Stream.of(Arguments.of(IsolationLevel.DEFAULT, -1), Arguments.of(IsolationLevel.NONE, Connection.TRANSACTION_NONE),
+                Arguments.of(IsolationLevel.READ_UNCOMMITTED, Connection.TRANSACTION_READ_UNCOMMITTED),
+                Arguments.of(IsolationLevel.READ_COMMITTED, Connection.TRANSACTION_READ_COMMITTED),
+                Arguments.of(IsolationLevel.REPEATABLE_READ, Connection.TRANSACTION_REPEATABLE_READ),
+                Arguments.of(IsolationLevel.SERIALIZABLE, Connection.TRANSACTION_SERIALIZABLE));
     }
 
     @Test
     public void testAllEnumValues() {
-        IsolationLevel[] values = IsolationLevel.values();
+        final IsolationLevel[] values = IsolationLevel.values();
         assertEquals(6, values.length);
 
         assertTrue(contains(values, IsolationLevel.DEFAULT));
@@ -89,6 +37,24 @@ public class IsolationLevelTest extends TestBase {
         assertTrue(contains(values, IsolationLevel.READ_COMMITTED));
         assertTrue(contains(values, IsolationLevel.REPEATABLE_READ));
         assertTrue(contains(values, IsolationLevel.SERIALIZABLE));
+    }
+
+    @ParameterizedTest
+    @MethodSource("isolationMappings")
+    public void testIntValue(final IsolationLevel level, final int expectedJdbcValue) {
+        assertEquals(expectedJdbcValue, level.intValue());
+    }
+
+    @ParameterizedTest
+    @MethodSource("isolationMappings")
+    public void testValueOf_Int(final IsolationLevel expected, final int jdbcValue) {
+        assertEquals(expected, IsolationLevel.valueOf(jdbcValue));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 999, -999 })
+    public void testValueOf_InvalidValue(final int invalidValue) {
+        assertThrows(IllegalArgumentException.class, () -> IsolationLevel.valueOf(invalidValue));
     }
 
     @Test
@@ -145,20 +111,20 @@ public class IsolationLevelTest extends TestBase {
 
     @Test
     public void testRoundTripIntValue() {
-        for (IsolationLevel level : IsolationLevel.values()) {
+        for (final IsolationLevel level : IsolationLevel.values()) {
             assertEquals(level, IsolationLevel.valueOf(level.intValue()));
         }
     }
 
     @Test
     public void testRoundTripName() {
-        for (IsolationLevel level : IsolationLevel.values()) {
+        for (final IsolationLevel level : IsolationLevel.values()) {
             assertEquals(level, IsolationLevel.valueOf(level.name()));
         }
     }
 
-    private boolean contains(IsolationLevel[] values, IsolationLevel level) {
-        for (IsolationLevel value : values) {
+    private boolean contains(final IsolationLevel[] values, final IsolationLevel level) {
+        for (final IsolationLevel value : values) {
             if (value == level) {
                 return true;
             }

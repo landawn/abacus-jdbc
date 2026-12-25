@@ -1,12 +1,15 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -14,18 +17,69 @@ import static org.mockito.Mockito.when;
 import java.math.BigDecimal;
 import java.sql.Date;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import com.landawn.abacus.jdbc.Jdbc.BiRowConsumer;
+import com.landawn.abacus.jdbc.Jdbc.RowConsumer;
+import com.landawn.abacus.jdbc.Jdbc.RowExtractor;
 
 class JdbcRowCallbacksTest extends JdbcTestSupport {
+
+    public static class ChildBean {
+        private Long id;
+        private String name;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    public static class ParentBean {
+        private ChildBean child;
+
+        public ChildBean getChild() {
+            return child;
+        }
+
+        public void setChild(final ChildBean child) {
+            this.child = child;
+        }
+    }
 
     // RowConsumer Tests
     @Test
@@ -657,5 +711,227 @@ class JdbcRowCallbacksTest extends JdbcTestSupport {
     @Test
     public void testBiRowFilterAlwaysFalse() throws SQLException {
         assertFalse(Jdbc.BiRowFilter.ALWAYS_FALSE.test(mockResultSet, Arrays.asList("col1")));
+    }
+
+    @Test
+    public void testRowConsumerAndBiRowConsumerNullValidationAndNullLabels() throws SQLException {
+        final AtomicReference<List<Object>> seen = new AtomicReference<>();
+        final Jdbc.BiRowConsumer biConsumer = Jdbc.BiRowConsumer.forDisposableObjArray(TestEntity.class, (labels, arr) -> seen.set(arr.toList()));
+
+        assertThrows(IllegalArgumentException.class, () -> biConsumer.accept(null, List.of("id")));
+        assertThrows(IllegalArgumentException.class, () -> biConsumer.accept(mockResultSet, null));
+
+        final ResultSet rsWithNullLabel = mock(ResultSet.class);
+        final ResultSetMetaData rsmd = mock(ResultSetMetaData.class);
+        when(rsWithNullLabel.getMetaData()).thenReturn(rsmd);
+        when(rsmd.getColumnCount()).thenReturn(2);
+        when(rsWithNullLabel.getLong(1)).thenReturn(9L);
+        when(rsWithNullLabel.getObject(1)).thenReturn(9L);
+        when(rsWithNullLabel.getObject(2)).thenReturn("raw");
+
+        biConsumer.accept(rsWithNullLabel, Arrays.asList("id", null));
+        assertEquals(Arrays.asList(9L, "raw"), seen.get());
+
+        final Jdbc.RowConsumer rowConsumer = Jdbc.RowConsumer.forDisposableObjArray(TestEntity.class, arr -> seen.set(arr.toList()));
+
+        assertThrows(IllegalArgumentException.class, () -> rowConsumer.accept(null));
+
+        final ResultSet rsWithoutLabel = mock(ResultSet.class);
+        final ResultSetMetaData metaDataWithoutLabel = mock(ResultSetMetaData.class);
+        when(rsWithoutLabel.getMetaData()).thenReturn(metaDataWithoutLabel);
+        when(metaDataWithoutLabel.getColumnCount()).thenReturn(2);
+        when(metaDataWithoutLabel.getColumnLabel(1)).thenReturn(null);
+        when(metaDataWithoutLabel.getColumnName(1)).thenReturn(null);
+        when(metaDataWithoutLabel.getColumnLabel(2)).thenReturn("id");
+        when(rsWithoutLabel.getObject(1)).thenReturn("raw");
+        when(rsWithoutLabel.getLong(2)).thenReturn(9L);
+        when(rsWithoutLabel.getObject(2)).thenReturn(9L);
+
+        rowConsumer.accept(rsWithoutLabel);
+        assertEquals(Arrays.asList("raw", 9L), seen.get());
+    }
+
+    @Test
+    void disposableObjArrayConsumersAcceptSupertypeConsumers() throws SQLException {
+        final AtomicInteger count = new AtomicInteger();
+        final Consumer<Object> objConsumer = o -> count.incrementAndGet();
+        final BiConsumer<Collection<String>, Object> biSuperConsumer = (c, o) -> count.incrementAndGet();
+
+        final ResultSetMetaData md = mock(ResultSetMetaData.class);
+        when(md.getColumnCount()).thenReturn(1);
+        when(md.getColumnLabel(1)).thenReturn("id");
+        when(md.getColumnName(1)).thenReturn("id");
+        final ResultSet rs = mock(ResultSet.class);
+        when(rs.getMetaData()).thenReturn(md);
+        when(rs.getObject(1)).thenReturn(1);
+        when(rs.getLong(1)).thenReturn(1L);
+
+        RowConsumer.forDisposableObjArray(objConsumer).accept(rs);
+        RowConsumer.forDisposableObjArray(TestEntity.class, objConsumer).accept(rs);
+        BiRowConsumer.forDisposableObjArray(biSuperConsumer).accept(rs, List.of("id"));
+        BiRowConsumer.forDisposableObjArray(TestEntity.class, biSuperConsumer).accept(rs, List.of("id"));
+        assertEquals(4, count.get());
+    }
+
+    @Test
+    public void testRowExtractorBuilderDoesNotCacheMetadataAfterOutputValidationFails() throws SQLException {
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(3, 1);
+        when(mockResultSet.getObject(1)).thenReturn("value");
+        final Jdbc.RowExtractor extractor = Jdbc.RowExtractor.builder().build();
+
+        assertThrows(IllegalArgumentException.class, () -> extractor.accept(mockResultSet, new Object[1]));
+        final Object[] output = new Object[1];
+        extractor.accept(mockResultSet, output);
+
+        assertEquals("value", output[0]);
+        verify(mockResultSetMetaData, times(2)).getColumnCount();
+    }
+
+    @Test
+    public void testRowExtractorForTypeReadsNullLabelColumnAsUnmatched() throws SQLException {
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData md = mock(ResultSetMetaData.class);
+        when(rs.getMetaData()).thenReturn(md);
+        when(md.getColumnCount()).thenReturn(2);
+        when(md.getColumnLabel(1)).thenReturn(null);
+        when(md.getColumnName(1)).thenReturn(null);
+        when(md.getColumnLabel(2)).thenReturn("name");
+        when(rs.getObject(1)).thenReturn("raw");
+        when(rs.getString(2)).thenReturn("John");
+
+        final Object[] row = new Object[2];
+        Jdbc.RowExtractor.forType(TestEntity.class).accept(rs, row);
+        assertEquals("raw", row[0]);
+        assertEquals("John", row[1]);
+
+        final Object[] configuredRow = new Object[2];
+        Jdbc.RowExtractor.forType(TestEntity.class, Arrays.asList(null, "name"), Map.of("t", "child")).accept(rs, configuredRow);
+        assertEquals("raw", configuredRow[0]);
+        assertEquals("John", configuredRow[1]);
+    }
+
+    @Test
+    void eagerStatelessRowExtractorForTypeValidatesArguments() throws SQLException {
+        final RowExtractor extractor = RowExtractor.forType(ParentBean.class, List.of("c.id", "c.name"), Map.of("c", "child"));
+
+        assertThrows(IllegalArgumentException.class, () -> extractor.accept(null, new Object[2]));
+
+        final ResultSet rs = mock(ResultSet.class);
+        assertThrows(IllegalArgumentException.class, () -> extractor.accept(rs, null));
+        final IllegalArgumentException undersized = assertThrows(IllegalArgumentException.class, () -> extractor.accept(rs, new Object[1]));
+        assertTrue(undersized.getMessage().contains("output array length"), undersized.getMessage());
+        verifyNoInteractions(rs);
+
+        when(rs.getObject(1)).thenReturn("12");
+        when(rs.getString(2)).thenReturn("alice");
+        final Object[] row = new Object[] { null, null, "keep" };
+        extractor.accept(rs, row);
+        assertArrayEquals(new Object[] { 12L, "alice", "keep" }, row);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void explicitRowExtractorUsesTheLabelsReadWhenTheViewChangesWidth(final boolean grow) throws SQLException {
+        final List<String> current = grow ? List.of("id", "name") : List.of("id");
+        final List<String> labels = new AbstractList<>() {
+            private boolean iterating;
+
+            @Override
+            public int size() {
+                return iterating ? current.size() : (grow ? 1 : 2);
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                iterating = true;
+                return current.iterator();
+            }
+
+            @Override
+            public String get(final int index) {
+                return current.get(index);
+            }
+        };
+
+        final RowExtractor extractor = RowExtractor.forType(ChildBean.class, labels);
+        final ResultSet rs = mock(ResultSet.class);
+        when(rs.getObject(1)).thenReturn("42");
+        when(rs.getString(2)).thenReturn("alice");
+        final Object[] row = new Object[current.size()];
+        extractor.accept(rs, row);
+
+        assertArrayEquals(grow ? new Object[] { 42L, "alice" } : new Object[] { 42L }, row);
+        verify(rs, never()).getMetaData();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void emptyRowExtractorSnapshotUsesMetadataAndCopiesPrefixes(final boolean initiallyNonempty) throws SQLException {
+        final List<String> labels = new AbstractList<>() {
+            private boolean nonempty = initiallyNonempty;
+
+            @Override
+            public int size() {
+                final int previousSize = nonempty ? 1 : 0;
+                nonempty = false;
+                return previousSize;
+            }
+
+            @Override
+            public String get(final int index) {
+                throw new IndexOutOfBoundsException(index);
+            }
+        };
+        final Map<String, String> prefixes = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        prefixes.put("c", "child");
+        final RowExtractor extractor = RowExtractor.forType(ParentBean.class, labels, prefixes);
+        prefixes.clear();
+
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        when(rs.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnLabel(1)).thenReturn("C.id");
+        when(rs.getObject(1)).thenReturn("42");
+        final Object[] row = new Object[1];
+        extractor.accept(rs, row);
+
+        assertEquals(42L, row[0]);
+        verify(rs).getMetaData();
+    }
+
+    @Test
+    void rowExtractorForTypeValidatesClassBeforeCopyingLabelsOrPrefixes() {
+        final AtomicBoolean listTouched = new AtomicBoolean();
+        final List<String> spyList = new ArrayList<>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public <T> T[] toArray(final T[] a) {
+                listTouched.set(true);
+                throw new AssertionError("toArray should not be called");
+            }
+        };
+        final AtomicBoolean armed = new AtomicBoolean();
+        final AtomicBoolean mapTouched = new AtomicBoolean();
+        final TreeMap<String, String> spyMap = new TreeMap<>((a, b) -> {
+            if (armed.get()) {
+                mapTouched.set(true);
+                throw new AssertionError("comparator should not be called");
+            }
+            return a.compareTo(b);
+        });
+        spyMap.put("a", "b");
+        armed.set(true);
+
+        final IllegalArgumentException nullEx = assertThrows(IllegalArgumentException.class, () -> RowExtractor.forType(null, spyList, spyMap));
+        assertNotNull(nullEx.getMessage());
+        assertTrue(nullEx.getMessage().toLowerCase().contains("null"));
+        assertFalse(listTouched.get());
+        assertFalse(mapTouched.get());
+
+        assertThrows(IllegalArgumentException.class, () -> RowExtractor.forType(String.class, spyList, spyMap));
+        assertFalse(listTouched.get());
+        assertFalse(mapTouched.get());
     }
 }

@@ -3,15 +3,18 @@ package com.landawn.abacus.jdbc.dao;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
+import java.util.UUID;
 
 import javax.sql.DataSource;
 
+import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -232,5 +235,104 @@ public class ReadOnlyJoinEntityHelperIntegrationTest extends TestBase {
         final Optional<RoUser> found = roUserDao.findFirst(List.of("name"), RoOrder.class, Filters.eq("name", "FindMe"));
         assertTrue(found.isPresent());
         assertEquals(2, found.get().getOrders().size());
+    }
+
+    // ==================== ReadOnly*JoinEntityHelper on NonUpdate* and Full Daos ====================
+
+    @Table(name = "ro_parent")
+    public static class RoParentEntity {
+        @Id
+        public Long id;
+        public String name;
+        @JoinedBy("id=parentId")
+        public List<RoChildEntity> children;
+
+        public RoParentEntity() {
+        }
+
+        public RoParentEntity(final Long id, final String name) {
+            this.id = id;
+            this.name = name;
+        }
+    }
+
+    @Table(name = "ro_child")
+    public static class RoChildEntity {
+        @Id
+        public Long id;
+        public Long parentId;
+        public String label;
+
+        public RoChildEntity() {
+        }
+
+        public RoChildEntity(final Long id, final Long parentId, final String label) {
+            this.id = id;
+            this.parentId = parentId;
+            this.label = label;
+        }
+    }
+
+    public interface NonUpdateParentDao extends NonUpdateDao<RoParentEntity, NonUpdateParentDao>, ReadOnlyJoinEntityHelper<RoParentEntity, NonUpdateParentDao> {
+    }
+
+    public interface NonUpdateCrudParentDao
+            extends NonUpdateCrudDao<RoParentEntity, Long, NonUpdateCrudParentDao>, ReadOnlyCrudJoinEntityHelper<RoParentEntity, Long, NonUpdateCrudParentDao> {
+    }
+
+    public interface UncheckedNonUpdateParentDao extends UncheckedNonUpdateDao<RoParentEntity, UncheckedNonUpdateParentDao>,
+            UncheckedReadOnlyJoinEntityHelper<RoParentEntity, UncheckedNonUpdateParentDao> {
+    }
+
+    public interface UncheckedNonUpdateCrudParentDao extends UncheckedNonUpdateCrudDao<RoParentEntity, Long, UncheckedNonUpdateCrudParentDao>,
+            UncheckedReadOnlyCrudJoinEntityHelper<RoParentEntity, Long, UncheckedNonUpdateCrudParentDao> {
+    }
+
+    public interface FullDaoReadOnlyJoin extends Dao<RoParentEntity, FullDaoReadOnlyJoin>, ReadOnlyJoinEntityHelper<RoParentEntity, FullDaoReadOnlyJoin> {
+    }
+
+    public interface InvalidNonUpdateWithCrudJoin extends NonUpdateDao<RoParentEntity, InvalidNonUpdateWithCrudJoin>,
+            ReadOnlyCrudJoinEntityHelper<RoParentEntity, Long, InvalidNonUpdateWithCrudJoin> {
+    }
+
+    @Test
+    public void testReadOnlyJoinEntityHelpers_AllowedOnNonUpdateAndFullDaos() throws SQLException {
+        final JdbcDataSource localDs = new JdbcDataSource();
+        localDs.setURL("jdbc:h2:mem:ro_join_non_update_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+        try (Connection conn = localDs.getConnection();
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE ro_parent (id BIGINT PRIMARY KEY, name VARCHAR(64))");
+            stmt.execute("CREATE TABLE ro_child (id BIGINT PRIMARY KEY, parent_id BIGINT, label VARCHAR(64))");
+            stmt.execute("INSERT INTO ro_child VALUES (10, 1, 'c1'), (11, 2, 'c2')");
+        }
+
+        final NonUpdateParentDao appendDao = JdbcUtil.createDao(NonUpdateParentDao.class, localDs);
+        final RoParentEntity p1 = new RoParentEntity(1L, "p1");
+        appendDao.save(p1);
+        appendDao.loadJoinEntities(p1, RoChildEntity.class);
+        assertEquals(1, p1.children.size());
+
+        final NonUpdateCrudParentDao appendCrudDao = JdbcUtil.createDao(NonUpdateCrudParentDao.class, localDs);
+        final RoParentEntity p2 = new RoParentEntity(2L, "p2");
+        appendCrudDao.insert(p2);
+        final RoParentEntity loaded2 = appendCrudDao.get(2L, RoChildEntity.class).orElseThrow();
+        assertEquals(1, loaded2.children.size());
+
+        final UncheckedNonUpdateParentDao uncheckedAppend = JdbcUtil.createDao(UncheckedNonUpdateParentDao.class, localDs);
+        final RoParentEntity p3 = new RoParentEntity(3L, "p3");
+        uncheckedAppend.save(p3);
+        uncheckedAppend.loadJoinEntities(p3, RoChildEntity.class);
+        assertEquals(0, p3.children.size());
+
+        final UncheckedNonUpdateCrudParentDao uncheckedAppendCrud = JdbcUtil.createDao(UncheckedNonUpdateCrudParentDao.class, localDs);
+        final RoParentEntity loaded1 = uncheckedAppendCrud.get(1L, RoChildEntity.class).orElseThrow();
+        assertEquals(1, loaded1.children.size());
+
+        final FullDaoReadOnlyJoin fullDao = JdbcUtil.createDao(FullDaoReadOnlyJoin.class, localDs);
+        final RoParentEntity found = fullDao.findFirst(Filters.eq("id", 1L)).orElseThrow();
+        fullDao.loadJoinEntities(found, RoChildEntity.class);
+        assertEquals(1, found.children.size());
+
+        assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createDao(InvalidNonUpdateWithCrudJoin.class, localDs));
     }
 }

@@ -46,7 +46,7 @@ public class DaoConfigTest extends TestBase {
     }
 
     @Test
-    public void testDefaultAllowJoiningByNullOrDefaultValue() throws Exception {
+    public void testDefaultAllowNullOrDefaultJoinKeys() throws Exception {
         assertEquals(false, DaoConfig.class.getMethod("allowNullOrDefaultJoinKeys").getDefaultValue());
     }
 

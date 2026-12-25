@@ -7,46 +7,61 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
-import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.Reader;
 import java.io.StringReader;
 import java.io.StringWriter;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Duration;
 import java.util.AbstractCollection;
+import java.util.AbstractList;
+import java.util.AbstractMap;
+import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 
 import javax.sql.DataSource;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -408,7 +423,7 @@ class DataTransferImportTest extends DataTransferUtilTestSupport {
         final Connection unusedConnection = mock(Connection.class);
         final PreparedStatement unusedStatement = mock(PreparedStatement.class);
 
-        // Scalar/null/range arguments are validated before resolving dataset column names (F133).
+        // Scalar/null/range arguments are validated before resolving dataset column names.
         assertThrows(IllegalArgumentException.class,
                 () -> DataTransferUtil.importData(dataset, List.of("missing"), null, unusedConnection, "INSERT INTO users VALUES (?)", 0, 0));
         assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importData(dataset, List.of("missing"), null, unusedStatement, 0, 0));
@@ -1026,41 +1041,585 @@ class DataTransferImportTest extends DataTransferUtilTestSupport {
         assertTrue(failure.getMessage().contains("targetDataSource"), failure.getMessage());
     }
 
-    // Class doc: a caller-supplied Reader is never closed, whether the import wraps it in its own pooled buffer or uses a
-    // caller-supplied BufferedReader directly.
+    // ===== Column Types Snapshot & Diagnostics =====
+
     @Test
-    public void testImportCsv_CallerSuppliedReaderIsNotClosed() throws SQLException {
-        when(mockPreparedStatement.executeBatch()).thenReturn(new int[] { 2 });
-        final Throwables.BiConsumer<PreparedQuery, String[], SQLException> setter = (query, row) -> query.setString(1, row[0]);
+    void emptyMapClearsEarlierOverridesAndLeavesColumnsUsable() throws SQLException {
+        final Dataset dataset = Dataset.rows(List.of("id", "name"), new Object[][] { { 1, "a" } });
+        final PreparedStatement stmt = mock(PreparedStatement.class);
 
-        final ClosableStringReader plain = new ClosableStringReader("id\n1\n2");
-        assertEquals(2, DataTransferUtil.importCsv(plain, mockPreparedStatement, setter));
-        assertFalse(plain.closed);
+        // With the overrides still set, combining them with columns(...) is rejected.
+        assertEquals(1,
+                DataTransferUtil.importFrom(dataset)
+                        .columnTypes(Map.<String, Type<?>> of("id", Type.of(Integer.class)))
+                        .columnTypes(Map.<String, Type<?>> of())
+                        .columns(List.of("name"))
+                        .to(stmt));
 
-        final ClosableStringReader wrapped = new ClosableStringReader("id\n1\n2");
-        assertEquals(2, DataTransferUtil.importCsvFrom(new BufferedReader(wrapped)).parameterSetter(setter).to(mockPreparedStatement));
-        assertFalse(wrapped.closed);
-
-        final ClosableStringReader viaBuilder = new ClosableStringReader("id\n1\n2");
-        assertEquals(2, DataTransferUtil.importCsvFrom(viaBuilder).parameterSetter(setter).to(mockPreparedStatement));
-        assertFalse(viaBuilder.closed);
-
-        verify(mockPreparedStatement, times(6)).addBatch();
-        verify(mockPreparedStatement, times(3)).setString(1, "1");
-        verify(mockPreparedStatement, times(3)).setString(1, "2");
+        verify(stmt).setString(1, "a");
     }
 
-    private static final class ClosableStringReader extends StringReader {
-        boolean closed = false;
+    @Test
+    void emptyAndFilteredImportsDoNotBindAnything() throws SQLException {
+        final Dataset dataset = Dataset.rows(List.of("id", "name"), new Object[][] { { 1, "a" } });
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final Dataset empty = Dataset.rows(List.of("id", "name"), new Object[0][]);
+        assertEquals(0, DataTransferUtil.importFrom(empty).to(stmt));
+        assertEquals(0, DataTransferUtil.importFrom(dataset).filter(row -> false).to(stmt));
+        verifyNoInteractions(stmt);
+    }
 
-        ClosableStringReader(final String s) {
-            super(s);
+    @Test
+    void nullsBeforeTheFirstInferredTypeStillBindInOrder() throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final Dataset rows = Dataset.rows(List.of("id", "name"), new Object[][] { { null, null }, { 1, "a" } });
+        assertEquals(2, DataTransferUtil.importFrom(rows).to(stmt));
+        final var order = Mockito.inOrder(stmt);
+        order.verify(stmt).setObject(1, null);
+        order.verify(stmt).setObject(2, null);
+        order.verify(stmt).setInt(1, 1);
+        order.verify(stmt).setString(2, "a");
+    }
+
+    @Test
+    void fullyAndPartlyTypedImportsBindAllColumns() throws SQLException {
+        final Dataset dataset = Dataset.rows(List.of("id", "name"), new Object[][] { { 1, "a" } });
+        final Map<String, Type<?>> all = Map.of("id", Type.of(Integer.class), "name", Type.of(String.class));
+        for (final Map<String, Type<?>> types : List.of(all, Map.<String, Type<?>> of("id", Type.of(Integer.class)))) {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            assertEquals(1, DataTransferUtil.importFrom(dataset).columnTypes(types).to(stmt));
+            verify(stmt).setInt(1, 1);
+            verify(stmt).setString(2, "a");
+        }
+    }
+
+    @Test
+    void mapEmptiedWhileItIsCopiedIsRejected() {
+        final Dataset dataset = Dataset.rows(List.of("id", "name"), new Object[][] { { 1, "a" } });
+        final Map<String, Type<?>> emptied = new AbstractMap<>() {
+            @Override
+            public int size() {
+                return 1;
+            }
+
+            @Override
+            public Set<Entry<String, Type<?>>> entrySet() {
+                return Set.of();
+            }
+        };
+
+        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importFrom(dataset).columnTypes(emptied));
+
+        assertTrue(e.getMessage().contains("changed while it was copied"), e.getMessage());
+    }
+
+    @SuppressWarnings("rawtypes")
+    private IllegalArgumentException importColumnTypeFailure(final Map<String, Type> typeMap) {
+        return assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importData(mockDataset, mockPreparedStatement, typeMap));
+    }
+
+    @SuppressWarnings("rawtypes")
+    private IllegalArgumentException builderColumnTypeFailure(final Map<String, Type> typeMap) {
+        return assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importFrom(mockDataset).columnTypes(typeMap).to(mockPreparedStatement));
+    }
+
+    @SuppressWarnings("rawtypes")
+    @Test
+    void multiEntryMap_unknownKeyMappedToNull_isReportedAsNotAColumn() {
+        when(mockDataset.columnNames()).thenReturn(ImmutableList.wrap(List.of("id", "name")));
+        final Map<String, Type> typeMap = new LinkedHashMap<>();
+        typeMap.put("id", Type.of(Long.class));
+        typeMap.put("nmae", null);
+
+        final IllegalArgumentException direct = importColumnTypeFailure(typeMap);
+        assertTrue(direct.getMessage().startsWith("[nmae] are not columns of the dataset"), direct.getMessage());
+
+        final IllegalArgumentException builder = builderColumnTypeFailure(typeMap);
+        assertTrue(builder.getMessage().startsWith("[nmae] are not columns of the dataset"), builder.getMessage());
+
+        verifyNoInteractions(mockPreparedStatement);
+    }
+
+    @SuppressWarnings("rawtypes")
+    @Test
+    void multiEntryMap_unknownKeyAfterANullTypedColumn_isReportedAsNotAColumn() {
+        when(mockDataset.columnNames()).thenReturn(ImmutableList.wrap(List.of("id", "name")));
+        final Map<String, Type> typeMap = new LinkedHashMap<>();
+        typeMap.put("id", null);
+        typeMap.put("missing", Type.of(String.class));
+
+        final IllegalArgumentException ex = importColumnTypeFailure(typeMap);
+        assertTrue(ex.getMessage().startsWith("[missing] are not columns of the dataset"), ex.getMessage());
+        verifyNoInteractions(mockPreparedStatement);
+    }
+
+    @SuppressWarnings("rawtypes")
+    @Test
+    void singleEntryMap_unknownKeyMappedToNull_isReportedAsNotAColumn() {
+        when(mockDataset.columnNames()).thenReturn(ImmutableList.wrap(List.of("id", "name")));
+        final Map<String, Type> typeMap = Collections.singletonMap("nmae", null);
+
+        final IllegalArgumentException ex = importColumnTypeFailure(typeMap);
+        assertTrue(ex.getMessage().startsWith("[nmae] are not columns of the dataset"), ex.getMessage());
+        verifyNoInteractions(mockPreparedStatement);
+    }
+
+    @SuppressWarnings("rawtypes")
+    @Test
+    void multiEntryMap_knownColumnMappedToNull_isReportedAsMissingType() {
+        when(mockDataset.columnNames()).thenReturn(ImmutableList.wrap(List.of("id", "name")));
+        final Map<String, Type> typeMap = new LinkedHashMap<>();
+        typeMap.put("id", Type.of(Long.class));
+        typeMap.put("name", null);
+
+        final IllegalArgumentException direct = importColumnTypeFailure(typeMap);
+        assertEquals("No Type is specified for dataset column 'name'", direct.getMessage());
+
+        final IllegalArgumentException builder = builderColumnTypeFailure(typeMap);
+        assertEquals("No Type is specified for dataset column 'name'", builder.getMessage());
+
+        verifyNoInteractions(mockPreparedStatement);
+    }
+
+    @SuppressWarnings("rawtypes")
+    @Test
+    void multiEntryMap_severalNullTypes_reportsTheFirstInRequestOrder() {
+        when(mockDataset.columnNames()).thenReturn(ImmutableList.wrap(List.of("id", "name")));
+        final Map<String, Type> typeMap = new LinkedHashMap<>();
+        typeMap.put("name", null);
+        typeMap.put("id", null);
+
+        final IllegalArgumentException ex = importColumnTypeFailure(typeMap);
+        assertEquals("No Type is specified for dataset column 'name'", ex.getMessage());
+        verifyNoInteractions(mockPreparedStatement);
+    }
+
+    @SuppressWarnings("rawtypes")
+    @Test
+    void multiEntryMap_allKeysKnownAndTyped_bindsWithTheOverrides() throws Exception {
+        when(mockDataset.columnNames()).thenReturn(ImmutableList.wrap(List.of("id", "name")));
+        when(mockDataset.size()).thenReturn(1);
+        when(mockDataset.get(0, 0)).thenReturn(7L);
+        when(mockDataset.get(0, 1)).thenReturn("Alice");
+        when(mockPreparedStatement.executeBatch()).thenReturn(new int[] { 1 });
+
+        final Map<String, Type> typeMap = new LinkedHashMap<>();
+        typeMap.put("name", Type.of(String.class));
+        typeMap.put("id", Type.of(Long.class));
+
+        assertEquals(1, DataTransferUtil.importData(mockDataset, mockPreparedStatement, typeMap));
+        verify(mockPreparedStatement).setLong(1, 7L);
+        verify(mockPreparedStatement).setString(2, "Alice");
+    }
+
+    @Test
+    void resolveImportColumnTypesHandlesResizingMapAndNullColumnNames() throws SQLException {
+        final Dataset dataset = Dataset.rows(List.of("id", "name"), new Object[][] { { 1, "Alice" } });
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+
+        final Map<String, Type<?>> growingMap = new AbstractMap<>() {
+            @Override
+            public int size() {
+                return 1;
+            }
+
+            @Override
+            public Set<Entry<String, Type<?>>> entrySet() {
+                return new AbstractSet<>() {
+                    @Override
+                    public Iterator<Entry<String, Type<?>>> iterator() {
+                        return List.<Entry<String, Type<?>>> of(Map.entry("id", Type.of(Integer.class)), Map.entry("unknown_col", Type.of(String.class)))
+                                .iterator();
+                    }
+
+                    @Override
+                    public int size() {
+                        return 1;
+                    }
+                };
+            }
+        };
+        final IllegalArgumentException growingError = assertThrows(IllegalArgumentException.class,
+                () -> DataTransferUtil.importData(dataset, stmt, growingMap));
+        assertTrue(growingError.getMessage().contains("unknown_col"), growingError.getMessage());
+
+        final Map<String, Type<?>> shrinkingMap = new AbstractMap<>() {
+            @Override
+            public int size() {
+                return 1;
+            }
+
+            @Override
+            public Set<Entry<String, Type<?>>> entrySet() {
+                return Collections.emptySet();
+            }
+        };
+        assertEquals(1, DataTransferUtil.importData(dataset, stmt, shrinkingMap));
+
+        final Dataset nullColumnDataset = spy(Dataset.rows(List.of("col1", "name"), new Object[0][]));
+        when(nullColumnDataset.columnNames()).thenReturn(ImmutableList.wrap(Arrays.asList(null, "name")));
+        final Map<String, Type<?>> singleNullKey = Collections.singletonMap(null, Type.of(String.class));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importData(nullColumnDataset, stmt, singleNullKey));
+
+        final Map<String, Type<?>> twoEntryNullKey = new LinkedHashMap<>();
+        twoEntryNullKey.put(null, Type.of(String.class));
+        twoEntryNullKey.put("name", Type.of(String.class));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importData(nullColumnDataset, stmt, twoEntryNullKey));
+    }
+
+    @Test
+    void importDatasetRowsHandlesHeterogeneousRuntimeTypesPerSlotWithAndWithoutRepeats() throws Exception {
+        final InputStream streamValue = new ByteArrayInputStream("abc".getBytes(StandardCharsets.UTF_8));
+        final Dataset dataset = Dataset.rows(List.of("v", "tag"), new Object[][] { { 10, "a" }, { "hello", 20L }, { null, "b" }, { streamValue, null } });
+
+        final PreparedStatement stmtNoRepeat = mock(PreparedStatement.class);
+        assertEquals(4, DataTransferUtil.importData(dataset, stmtNoRepeat));
+        verify(stmtNoRepeat).setInt(1, 10);
+        verify(stmtNoRepeat).setString(2, "a");
+        verify(stmtNoRepeat).setString(1, "hello");
+        verify(stmtNoRepeat).setLong(2, 20L);
+        verify(stmtNoRepeat).setObject(1, null);
+        verify(stmtNoRepeat).setString(2, "b");
+        verify(stmtNoRepeat).setBinaryStream(1, streamValue);
+        verify(stmtNoRepeat).setObject(2, null);
+
+        final InputStream streamForRepeat = new ByteArrayInputStream("xyz".getBytes(StandardCharsets.UTF_8));
+        final Dataset repeatDataset = Dataset.rows(List.of("v"), new Object[][] { { 7 }, { "s" }, { null }, { streamForRepeat } });
+        final PreparedStatement stmtRepeat = mock(PreparedStatement.class);
+        when(stmtRepeat.isClosed()).thenReturn(false);
+        assertEquals(4, DataTransferUtil.importData(repeatDataset, List.of("v", "v"), stmtRepeat));
+        verify(stmtRepeat).setInt(1, 7);
+        verify(stmtRepeat).setInt(2, 7);
+        verify(stmtRepeat).setString(1, "s");
+        verify(stmtRepeat).setString(2, "s");
+        verify(stmtRepeat).setObject(1, null);
+        verify(stmtRepeat).setObject(2, null);
+        final ArgumentCaptor<InputStream> s1 = ArgumentCaptor.forClass(InputStream.class);
+        final ArgumentCaptor<InputStream> s2 = ArgumentCaptor.forClass(InputStream.class);
+        verify(stmtRepeat).setBinaryStream(eq(1), s1.capture());
+        verify(stmtRepeat).setBinaryStream(eq(2), s2.capture());
+        assertEquals("xyz", new String(s1.getValue().readAllBytes(), StandardCharsets.UTF_8));
+        assertEquals("xyz", new String(s2.getValue().readAllBytes(), StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void datasetImportBuilderColumnTypesReportsDuplicateNameAndRejectsConcurrentResize() {
+        final Dataset dataset = Dataset.rows(List.of("id"), new Object[0][]);
+        final IdentityHashMap<String, Type<?>> dupMap = new IdentityHashMap<>();
+        dupMap.put(new String("id"), Type.of(Integer.class));
+        dupMap.put(new String("id"), Type.of(Long.class));
+
+        final IllegalArgumentException dupError = assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importFrom(dataset).columnTypes(dupMap));
+        assertTrue(dupError.getMessage().contains("'id'"), dupError.getMessage());
+
+        final Map<String, Type<?>> resizingMap = new AbstractMap<>() {
+            @Override
+            public int size() {
+                return 0;
+            }
+
+            @Override
+            public Set<Entry<String, Type<?>>> entrySet() {
+                return Collections.singleton(Map.entry("id", Type.of(Integer.class)));
+            }
+        };
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importFrom(dataset).columnTypes(resizingMap));
+    }
+
+    @Test
+    void importData_singleNullSelectedColumnWithNullHostileColumnNamesThrowsIllegalArgumentException() {
+        when(mockDataset.columnNames()).thenReturn(ImmutableList.wrap(List.of("id", "name")));
+
+        final IllegalArgumentException positional = assertThrows(IllegalArgumentException.class,
+                () -> DataTransferUtil.importData(mockDataset, Collections.singletonList(null), mockPreparedStatement));
+        assertTrue(positional.getMessage().contains("Column 'null' is not found"), positional.getMessage());
+
+        final IllegalArgumentException builder = assertThrows(IllegalArgumentException.class,
+                () -> DataTransferUtil.importFrom(mockDataset).columns(Collections.singletonList(null)).to(mockPreparedStatement));
+        assertTrue(builder.getMessage().contains("Column 'null' is not found"), builder.getMessage());
+
+        verifyNoInteractions(mockPreparedStatement);
+    }
+
+    @SuppressWarnings("rawtypes")
+    @Test
+    void importData_singleNullColumnTypeKeyWithNullHostileColumnNamesThrowsIllegalArgumentException() {
+        when(mockDataset.columnNames()).thenReturn(ImmutableList.wrap(List.of("id", "name")));
+        final Map<String, Type> typeMap = new HashMap<>();
+        typeMap.put(null, Type.of(String.class));
+
+        final IllegalArgumentException positional = assertThrows(IllegalArgumentException.class,
+                () -> DataTransferUtil.importData(mockDataset, mockPreparedStatement, typeMap));
+        assertTrue(positional.getMessage().contains("[null] are not columns"), positional.getMessage());
+
+        final IllegalArgumentException builder = assertThrows(IllegalArgumentException.class,
+                () -> DataTransferUtil.importFrom(mockDataset).columnTypes(typeMap).to(mockPreparedStatement));
+        assertTrue(builder.getMessage().contains("[null] are not columns"), builder.getMessage());
+
+        verifyNoInteractions(mockPreparedStatement);
+    }
+
+    @SuppressWarnings("rawtypes")
+    @Test
+    void importData_singleEntryColumnTypeMapValidatesMissingAndNullTypeAndBindsValidEntry() throws Exception {
+        when(mockDataset.columnNames()).thenReturn(ImmutableList.wrap(List.of("id", "name")));
+        when(mockDataset.size()).thenReturn(1);
+        when(mockDataset.get(0, 0)).thenReturn(7L);
+        when(mockDataset.get(0, 1)).thenReturn("Alice");
+        when(mockPreparedStatement.executeBatch()).thenReturn(new int[] { 1 });
+
+        final Map<String, Type> missingKey = Collections.singletonMap("missing", Type.of(String.class));
+        final IllegalArgumentException missingEx = assertThrows(IllegalArgumentException.class,
+                () -> DataTransferUtil.importData(mockDataset, mockPreparedStatement, missingKey));
+        assertTrue(missingEx.getMessage().contains("[missing] are not columns"), missingEx.getMessage());
+
+        final Map<String, Type> nullType = new HashMap<>();
+        nullType.put("id", null);
+        final IllegalArgumentException nullTypeEx = assertThrows(IllegalArgumentException.class,
+                () -> DataTransferUtil.importData(mockDataset, mockPreparedStatement, nullType));
+        assertTrue(nullTypeEx.getMessage().contains("No Type is specified for dataset column 'id'"), nullTypeEx.getMessage());
+
+        final Map<String, Type> validType = Collections.singletonMap("id", Type.of(Long.class));
+        assertEquals(1, DataTransferUtil.importData(mockDataset, mockPreparedStatement, validType));
+        verify(mockPreparedStatement).setLong(1, 7L);
+        verify(mockPreparedStatement).setString(2, "Alice");
+    }
+
+    @SuppressWarnings("rawtypes")
+    @Test
+    void importData_columnTypeMapResolvesTypesOnceEagerlyAndHandlesEmptyMapDirectly() throws Exception {
+        final Dataset dataset = Dataset.rows(List.of("id", "name"), new Object[][] { { 1L, "Alice" }, { 2L, "Bob" }, { 3L, "Cara" }, { 4L, "Dan" } });
+        when(mockPreparedStatement.executeBatch()).thenReturn(new int[] { 1, 1, 1, 1 });
+
+        final Map<String, Type> backing = new LinkedHashMap<>();
+        backing.put("id", Type.of(Long.class));
+        final Map<String, Type> spyMap = spy(backing);
+
+        assertEquals(4, DataTransferUtil.importData(dataset, mockPreparedStatement, spyMap));
+
+        // Resolve the single entry once, without consulting the caller's key-comparison rules for each column.
+        verify(spyMap, times(1)).entrySet();
+        verify(spyMap, never()).get(any());
+        verify(spyMap, never()).containsKey(any());
+        verify(mockPreparedStatement, times(4)).setLong(anyInt(), anyLong());
+        verify(mockPreparedStatement, times(4)).setString(anyInt(), anyString());
+
+        // Empty map path binds all columns directly by runtime type without allocating Type[].
+        final PreparedStatement emptyMapStmt = mock(PreparedStatement.class);
+        when(emptyMapStmt.executeBatch()).thenReturn(new int[] { 1, 1, 1, 1 });
+        assertEquals(4, DataTransferUtil.importData(dataset, emptyMapStmt, Collections.emptyMap()));
+        verify(emptyMapStmt, times(4)).setLong(anyInt(), anyLong());
+        verify(emptyMapStmt, times(4)).setString(anyInt(), anyString());
+    }
+
+    @Test
+    void importDatasetClearsPendingBatchWhenSetterFails() throws Exception {
+        when(mockDataset.columnNames()).thenReturn(ImmutableList.of("id"));
+        when(mockDataset.size()).thenReturn(3);
+        when(mockDataset.get(anyInt(), eq(0))).thenReturn(1, 2, 3);
+        final IllegalStateException boom = new IllegalStateException("setter failed");
+        final AtomicInteger calls = new AtomicInteger();
+
+        final IllegalStateException thrown = assertThrows(IllegalStateException.class,
+                () -> DataTransferUtil.importData(mockDataset, mockPreparedStatement, (q, row) -> {
+                    if (calls.incrementAndGet() == 2) {
+                        throw boom;
+                    }
+                }));
+
+        assertSame(boom, thrown);
+        verify(mockPreparedStatement).clearBatch();
+        verify(mockPreparedStatement, never()).executeBatch();
+    }
+
+    // ===== RowImportBuilder & Iterator Fast Paths =====
+
+    @Test
+    void rowImportBuilder_validatesConfigurationOnceAndSupportsAllSourcesAndTerminals(@TempDir final Path dir) throws Exception {
+        final Path csvPath = Files.writeString(dir.resolve("rows.csv"), "id\n1\n2\n", StandardCharsets.UTF_8);
+        final AtomicInteger directoryChecks = new AtomicInteger();
+        final File countingFile = new File(csvPath.toString()) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public boolean isDirectory() {
+                directoryChecks.incrementAndGet();
+                return false;
+            }
+        };
+        when(mockPreparedStatement.executeBatch()).thenReturn(new int[] { 1, 1 });
+
+        final long fromDs = DataTransferUtil.importCsvFrom(countingFile)
+                .parameterSetter((q, row) -> q.setInt(1, Integer.parseInt(row[0])))
+                .to(mockDataSource, "INSERT INTO t VALUES (?)");
+        assertEquals(2L, fromDs);
+        assertEquals(1, directoryChecks.get(), "validateConfiguration must run once for to(DataSource, sql)");
+
+        directoryChecks.set(0);
+        final long fromConn = DataTransferUtil.importCsvFrom(countingFile)
+                .parameterSetter((q, row) -> q.setInt(1, Integer.parseInt(row[0])))
+                .to(mockConnection, "INSERT INTO t VALUES (?)");
+        assertEquals(2L, fromConn);
+        assertEquals(1, directoryChecks.get(), "validateConfiguration must run once for to(Connection, sql)");
+
+        directoryChecks.set(0);
+        final long fromStmt = DataTransferUtil.importCsvFrom(countingFile)
+                .parameterSetter((q, row) -> q.setInt(1, Integer.parseInt(row[0])))
+                .to(mockPreparedStatement);
+        assertEquals(2L, fromStmt);
+        assertEquals(1, directoryChecks.get(), "validateConfiguration must run once for to(PreparedStatement)");
+
+        // Reader and Iterator sources also work through DataSource, Connection, and PreparedStatement terminals.
+        assertEquals(1L,
+                DataTransferUtil.importCsvFrom(new StringReader("id\n7\n"))
+                        .parameterSetter((q, row) -> q.setInt(1, Integer.parseInt(row[0])))
+                        .to(mockDataSource, "INSERT INTO t VALUES (?)"));
+        assertEquals(1L,
+                DataTransferUtil.importCsvFrom(new StringReader("id\n8\n"))
+                        .parameterSetter((q, row) -> q.setInt(1, Integer.parseInt(row[0])))
+                        .to(mockConnection, "INSERT INTO t VALUES (?)"));
+        assertEquals(1L,
+                DataTransferUtil.importFrom(List.of(9).iterator()).parameterSetter((q, v) -> q.setInt(1, v)).to(mockConnection, "INSERT INTO t VALUES (?)"));
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test
+    void importData_iteratorOverloadAndBuilderUnfilteredWorkWithNullFilterFastPath() throws Exception {
+        when(mockPreparedStatement.executeBatch()).thenReturn(new int[] { 1, 1 });
+
+        assertEquals(2L, DataTransferUtil.importData(List.of("a", "b").iterator(), mockPreparedStatement, 10, 0L, (q, s) -> q.setString(1, s)));
+        assertEquals(2L,
+                DataTransferUtil.importFrom(List.of("c", "d").iterator())
+                        .parameterSetter((q, s) -> q.setString(1, s))
+                        .to(mockDataSource, "INSERT INTO t VALUES (?)"));
+
+        verify(mockPreparedStatement).setString(1, "a");
+        verify(mockPreparedStatement).setString(1, "b");
+        verify(mockPreparedStatement).setString(1, "c");
+        verify(mockPreparedStatement).setString(1, "d");
+        verify(mockPreparedStatement, atLeast(2)).executeBatch();
+    }
+
+    // ===== Projection & Filter Read-Count / Allocation Checks =====
+
+    @Test
+    void unfilteredImportsStopReadingTheRowOnTheFirstBindingFailure() throws Exception {
+        final Dataset dataset = mock(RowDataset.class);
+        when(dataset.columnNames()).thenReturn(ImmutableList.of("id", "payload"));
+        when(dataset.size()).thenReturn(2);
+        when(dataset.get(0, 0)).thenReturn(1);
+        when(dataset.get(1, 0)).thenReturn(2);
+        final SQLException failure = new SQLException("cannot bind id");
+
+        for (final String mapping : List.of("all", "columns", "types")) {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            doThrow(failure).when(stmt).setInt(1, 2);
+            assertSame(failure, assertThrows(SQLException.class, () -> {
+                switch (mapping) {
+                    case "columns" -> DataTransferUtil.importFrom(dataset).columns(List.of("id", "payload")).to(stmt);
+                    case "types" -> DataTransferUtil.importFrom(dataset).columnTypes(Map.of("id", Type.of(Integer.class))).to(stmt);
+                    default -> DataTransferUtil.importData(dataset, stmt);
+                }
+            }));
+            verify(stmt).addBatch();
+            verify(stmt).clearBatch();
+            verify(stmt, never()).executeBatch();
+            verify(stmt, never()).close();
         }
 
-        @Override
-        public void close() {
-            closed = true;
-            super.close();
+        verify(dataset, times(3)).get(0, 1);
+        verify(dataset, never()).get(1, 1);
+    }
+
+    @Test
+    void filteredProjectionBindsModifiedValuesInRequestedOrderIncludingRepeats() throws Exception {
+        final Dataset dataset = Dataset.rows(List.of("id", "label", "rank"), new Object[][] { { 1, "first", 10 }, { 2, "second", 20 } });
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        assertEquals(1, DataTransferUtil.importFrom(dataset).columns(List.of("rank", "id", "rank")).filter(row -> {
+            assertEquals(3, row.length);
+            row[2] = (Integer) row[2] + 1;
+            return "second".equals(row[1]);
+        }).to(stmt));
+
+        verify(stmt).setInt(1, 21);
+        verify(stmt).setInt(2, 2);
+        verify(stmt).setInt(3, 21);
+        verify(stmt).addBatch();
+    }
+
+    @Test
+    void unfilteredProjectionReadsOnlySelectedColumnsForBuilderAndLegacyOverload() throws Exception {
+        final int rows = 100;
+        final int columnCount = 500;
+        final AtomicInteger reads = new AtomicInteger();
+        final List<String> names = new ArrayList<>();
+        final List<List<Object>> columns = new ArrayList<>();
+        for (int column = 0; column < columnCount; column++) {
+            names.add("c" + column);
+            columns.add(new AbstractList<>() {
+                @Override
+                public Object get(final int row) {
+                    reads.incrementAndGet();
+                    return row;
+                }
+
+                @Override
+                public int size() {
+                    return rows;
+                }
+            });
         }
+        final Dataset dataset = RowDataset.fromOwnedColumns(names, columns);
+        reads.set(0);
+        final PreparedStatement builderStatement = mock(PreparedStatement.class);
+        assertEquals(rows, DataTransferUtil.importFrom(dataset).columns(List.of("c499")).batchSize(30).to(builderStatement));
+        assertEquals(rows, reads.get(), "Unselected Dataset values must not be visited");
+        verify(builderStatement, times(rows)).addBatch();
+        verify(builderStatement, times(4)).executeBatch();
+        verify(builderStatement, never()).close();
+
+        reads.set(0);
+        final PreparedStatement legacyStatement = mock(PreparedStatement.class);
+        assertEquals(rows, DataTransferUtil.importData(dataset, List.of("c499"), legacyStatement));
+        assertEquals(rows, reads.get());
+        verify(legacyStatement, never()).close();
+    }
+
+    @Test
+    void projectionPreservesDuplicatesOrderingAndFullRowCallbacks() throws Exception {
+        final Dataset dataset = Dataset.rows(List.of("id", "label", "rank"), new Object[][] { { 1, "first", 10 }, { 2, "second", 20 } });
+        try (Connection connection = DriverManager.getConnection("jdbc:h2:mem:transfer_projection_" + System.nanoTime());
+             Statement schema = connection.createStatement()) {
+            schema.execute("CREATE TABLE copied_rows (first_value INT, second_value INT, third_value INT)");
+            try (PreparedStatement statement = connection.prepareStatement("INSERT INTO copied_rows VALUES (?, ?, ?)")) {
+                assertEquals(2, DataTransferUtil.importFrom(dataset).columns(List.of("rank", "id", "rank")).to(statement));
+                assertFalse(statement.isClosed());
+            }
+            try (ResultSet result = schema.executeQuery("SELECT * FROM copied_rows ORDER BY second_value")) {
+                assertTrue(result.next());
+                assertArrayEquals(new int[] { 10, 1, 10 }, new int[] { result.getInt(1), result.getInt(2), result.getInt(3) });
+                assertTrue(result.next());
+                assertArrayEquals(new int[] { 20, 2, 20 }, new int[] { result.getInt(1), result.getInt(2), result.getInt(3) });
+                assertFalse(result.next());
+            }
+        }
+
+        final AtomicInteger filtered = new AtomicInteger();
+        final PreparedStatement filteredStatement = mock(PreparedStatement.class);
+        assertEquals(1, DataTransferUtil.importFrom(dataset).columns(List.of("id")).filter(row -> {
+            assertEquals(3, row.length);
+            filtered.incrementAndGet();
+            return "second".equals(row[1]);
+        }).to(filteredStatement));
+        assertEquals(2, filtered.get());
+        verify(filteredStatement).setInt(1, 2);
+
+        final AtomicInteger customRows = new AtomicInteger();
+        assertEquals(2, DataTransferUtil.importFrom(dataset).parameterSetter((query, row) -> {
+            assertEquals(3, row.length);
+            assertTrue(row[1] instanceof String);
+            customRows.incrementAndGet();
+        }).to(mock(PreparedStatement.class)));
+        assertEquals(2, customRows.get());
     }
 }

@@ -14,7 +14,10 @@ import java.io.File;
 import java.io.IOException;
 import java.lang.annotation.Annotation;
 import java.lang.annotation.ElementType;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -25,23 +28,41 @@ import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import javax.sql.DataSource;
 
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.jdbc.JdbcCodeGenerationUtil.EntityCodeConfig;
 import com.landawn.abacus.jdbc.JdbcCodeGenerationUtil.EntityCodeConfig.FieldMapping;
 import com.landawn.abacus.util.NamingPolicy;
 import com.landawn.abacus.util.Tuple;
+import com.landawn.abacus.util.Tuple.Tuple2;
+import com.landawn.abacus.util.function.QuadFunction;
 
 public class JdbcCodeGenerationEntityTest extends JdbcCodeGenerationUtilTestSupport {
 
@@ -3067,6 +3088,1359 @@ public class JdbcCodeGenerationEntityTest extends JdbcCodeGenerationUtilTestSupp
             final String unnamedPackage = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
                     JdbcCodeGenerationUtil.EntityCodeConfig.builder().customFieldMappings(List.of(mapping)).build());
             assertTrue(unnamedPackage.contains(fieldType.getCanonicalName() + " status;"), unnamedPackage);
+        }
+    }
+
+    @Test
+    public void testGenerateEntityClass_WithFieldTypeConverter() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        final QuadFunction<String, String, String, String, String> converter = (entity, field, col, cls) -> "java.lang.Object";
+        final EntityCodeConfig config = EntityCodeConfig.builder().fieldTypeConverter(converter).build();
+        final String result = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", "SELECT * FROM order_history WHERE 1 > 2", config);
+        assertNotNull(result);
+        assertTrue(result.contains("Object id") || result.contains("Object created_at"));
+    }
+
+    @Test
+    public void testGenerateEntityClass_FieldTypeConverterReturnsEmptyString() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        final QuadFunction<String, String, String, String, String> converter = (entity, field, col, cls) -> "";
+        final EntityCodeConfig config = EntityCodeConfig.builder().fieldTypeConverter(converter).build();
+        final String result = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", "SELECT * FROM order_history WHERE 1 > 2", config);
+        assertNotNull(result);
+        assertTrue(result.contains("Object "));
+    }
+
+    // ---- TYPE_USE table / column annotations ----
+
+    @Retention(RetentionPolicy.RUNTIME)
+    @Target(ElementType.TYPE_USE)
+    public @interface TypeUseTable {
+        String name();
+    }
+
+    @Retention(RetentionPolicy.RUNTIME)
+    @Target(ElementType.TYPE_USE)
+    public @interface TypeUseColumn {
+        String name();
+    }
+
+    @Test
+    void aTypeUseAnnotationIsAcceptedAsTheTableAnnotation(@TempDir final Path directory) throws SQLException, IOException {
+        setupFullGenerateEntityClassMock();
+
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                EntityCodeConfig.builder().className("OrderHistory").tableAnnotationClass(TypeUseTable.class).build());
+
+        assertTrue(code.contains("@" + TypeUseTable.class.getCanonicalName() + "(name = \"order_history\")\npublic class OrderHistory"), code);
+        assertEquals("", compileWithLombok(directory, "OrderHistory", code), code);
+    }
+
+    @Test
+    void aTypeUseOnlyAnnotationIsStillRejectedAsTheColumnAnnotation() throws SQLException {
+        setupFullGenerateEntityClassMock();
+
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClass("order_history",
+                resultSet, EntityCodeConfig.builder().className("OrderHistory").columnAnnotationClass(TypeUseColumn.class).build()));
+        assertTrue(failure.getMessage().contains("cannot target FIELD"), failure.getMessage());
+    }
+
+    // ---- Field & column selector fallback rules ----
+
+    @Nested
+    class SelectorFallback {
+
+        private static final Map<String, String> FIELD_NAMES = Map.of("id", "id", "full_name", "fullName", "FULLNAME", "fullname", "Other", "other");
+
+        private static final Pattern FIELD_PATTERN = Pattern.compile("((?:    @\\S.*\\n)+)    private \\S+ (\\w+);");
+
+        @BeforeEach
+        void setUpColumns() throws SQLException {
+            when(resultSetMetaData.getColumnCount()).thenReturn(4);
+            when(resultSetMetaData.getColumnLabel(2)).thenReturn("full_name");
+            when(resultSetMetaData.getColumnLabel(3)).thenReturn("FULLNAME");
+            when(resultSetMetaData.getColumnLabel(4)).thenReturn("Other");
+
+            for (int i = 1; i <= 4; i++) {
+                when(resultSetMetaData.getColumnClassName(i)).thenReturn("java.lang.String");
+            }
+        }
+
+        private EntityCodeConfig.EntityCodeConfigBuilder config() {
+            return EntityCodeConfig.builder().className("People").fieldNameConverter((table, column) -> FIELD_NAMES.get(column));
+        }
+
+        private String generate(final EntityCodeConfig config) {
+            return JdbcCodeGenerationUtil.generateEntityClass("people", resultSet, config);
+        }
+
+        private List<String> fieldsAnnotatedWith(final String code, final String annotationStart) {
+            final List<String> result = new ArrayList<>();
+            final Matcher matcher = FIELD_PATTERN.matcher(code);
+
+            while (matcher.find()) {
+                if (("\n" + matcher.group(1)).contains("\n    " + annotationStart)) {
+                    result.add(matcher.group(2));
+                }
+            }
+
+            return result;
+        }
+
+        private List<String> idFieldsOf(final Collection<String> idFields) {
+            return fieldsAnnotatedWith(generate(config().idFields(idFields).build()), "@Id\n");
+        }
+
+        @SafeVarargs
+        private String generateWithTypeArguments(final Tuple2<String, String>... arguments) {
+            return generate(config().fieldTypeAnnotationArguments(List.of(arguments)).build());
+        }
+
+        private Tuple2<String, String> argument(final String name, final String typeName) {
+            return Tuple.of(name, "name = \"" + typeName + "\"");
+        }
+
+        @Test
+        void exactExclusionDoesNotUseTheCallersCaseInsensitiveComparator() {
+            final Set<String> excluded = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            excluded.add("fullName");
+            final String code = generate(config().excludedFields(excluded).build());
+            assertEquals(List.of("id", "fullname", "other"), fieldsAnnotatedWith(code, "@Column("));
+            assertEquals(Set.of("fullName"), excluded);
+        }
+
+        @Test
+        void aConverterCannotChangeTheValidatedSelectionOrClassBodyMidGeneration() {
+            final List<String> excluded = new ArrayList<>(List.of("Other"));
+            final List<Tuple2<String, String>> typeArguments = new ArrayList<>(List.of(argument("FullName", "Original")));
+            final EntityCodeConfig config = config().excludedFields(excluded)
+                    .fieldTypeAnnotationArguments(typeArguments)
+                    .additionalClassBodySource("private long extra;")
+                    .generateCopyMethod(true)
+                    .build();
+            config.setFieldNameConverter((table, column) -> {
+                excluded.clear();
+                typeArguments.clear();
+                config.setAdditionalClassBodySource("private long replacement;");
+                return FIELD_NAMES.get(column);
+            });
+
+            final String first = generate(config);
+            assertEquals(List.of("id", "fullName", "fullname"), fieldsAnnotatedWith(first, "@Column("));
+            assertEquals(List.of("fullname"), fieldsAnnotatedWith(first, "@Type(name = \"Original\")"));
+            assertTrue(first.contains("private long extra;") && first.contains("copy.extra = this.extra;"), first);
+
+            final String next = generate(config);
+            assertEquals(List.of("id", "fullName", "fullname", "other"), fieldsAnnotatedWith(next, "@Column("));
+            assertTrue(next.contains("private long replacement;") && next.contains("copy.replacement = this.replacement;"), next);
+        }
+
+        @Test
+        void anIdSelectorExactlyNamingAFieldOrColumnSelectsOnlyThatOne() {
+            assertEquals(List.of("fullName"), idFieldsOf(List.of("fullName")));
+            assertEquals(List.of("fullname"), idFieldsOf(List.of("fullname")));
+            assertEquals(List.of("fullname"), idFieldsOf(List.of("FULLNAME")));
+            assertEquals(List.of("fullName"), idFieldsOf(List.of("full_name")));
+            assertEquals(List.of("fullName", "fullname"), idFieldsOf(Set.of("fullName", "FULLNAME")));
+        }
+
+        @Test
+        void anIdSelectorNamingNothingExactlyFallsBackToTheColumnNameIgnoringCase() {
+            assertEquals(List.of("fullname"), idFieldsOf(List.of("FullName")));
+            assertEquals(List.of("fullName"), idFieldsOf(List.of("FULL_NAME")));
+            assertEquals(List.of("other"), idFieldsOf(List.of("OTHER")));
+            assertEquals(List.of("id", "other"), idFieldsOf(List.of("ID", "oTHER")));
+            assertEquals(List.of(), idFieldsOf(List.of("full-name", "Fullname2")));
+        }
+
+        @Test
+        void anIdSelectorExactlyNamingAnExcludedColumnSelectsNothingSoPrimaryKeysAreDetected() throws SQLException {
+            final Statement stmt = Mockito.mock(Statement.class);
+            final ResultSet pkRs = Mockito.mock(ResultSet.class);
+            when(resultSet.getStatement()).thenReturn(stmt);
+            when(stmt.getConnection()).thenReturn(connection);
+            when(databaseMetaData.getPrimaryKeys(null, null, "people")).thenReturn(pkRs);
+            when(pkRs.next()).thenReturn(true, false, true, false);
+            when(pkRs.getString("COLUMN_NAME")).thenReturn("id");
+            when(resultSetMetaData.getColumnLabel(2)).thenReturn("name");
+            when(resultSetMetaData.getColumnLabel(3)).thenReturn("NAME");
+            final Map<String, String> fieldNames = Map.of("id", "id", "name", "lowerName", "NAME", "upperName", "Other", "other");
+            final EntityCodeConfig.EntityCodeConfigBuilder config = EntityCodeConfig.builder()
+                    .className("People")
+                    .fieldNameConverter((table, column) -> fieldNames.get(column));
+
+            String code = generate(config.excludedFields(List.of("NAME")).idFields(List.of("NAME")).build());
+            assertTrue(code.contains(" lowerName;") && !code.contains(" upperName;"), code);
+            assertEquals(List.of("id"), fieldsAnnotatedWith(code, "@Id\n"));
+
+            code = generate(config.excludedFields(List.of("NAME")).idFields(List.of("Name")).build());
+            assertEquals(List.of("lowerName"), fieldsAnnotatedWith(code, "@Id\n"));
+
+            code = generate(config.excludedFields(List.of("NAME")).idFields(List.of("nothing")).build());
+            assertEquals(List.of("id"), fieldsAnnotatedWith(code, "@Id\n"));
+        }
+
+        @Test
+        void aReadOnlyOrNonUpdatableSelectorExactlyNamingAFieldOrColumnSelectsOnlyThatOne() {
+            String code = generate(config().readOnlyFields(List.of("fullName")).nonUpdatableFields(List.of("fullname")).build());
+            assertEquals(List.of("fullName"), fieldsAnnotatedWith(code, "@ReadOnly\n"));
+            assertEquals(List.of("fullname"), fieldsAnnotatedWith(code, "@NonUpdatable\n"));
+
+            code = generate(config().readOnlyFields(List.of("FULLNAME")).nonUpdatableFields(List.of("full_name")).build());
+            assertEquals(List.of("fullname"), fieldsAnnotatedWith(code, "@ReadOnly\n"));
+            assertEquals(List.of("fullName"), fieldsAnnotatedWith(code, "@NonUpdatable\n"));
+        }
+
+        @Test
+        void aReadOnlyOrNonUpdatableSelectorNamingNothingExactlyFallsBackToTheColumnNameIgnoringCase() {
+            String code = generate(config().readOnlyFields(List.of("FullName", "OTHER")).nonUpdatableFields(List.of("Full_Name")).build());
+            assertEquals(List.of("fullname", "other"), fieldsAnnotatedWith(code, "@ReadOnly\n"));
+            assertEquals(List.of("fullName"), fieldsAnnotatedWith(code, "@NonUpdatable\n"));
+
+            code = generate(config().readOnlyFields(List.of("Full_Name")).nonUpdatableFields(List.of("FullName", "Id")).build());
+            assertEquals(List.of("fullName"), fieldsAnnotatedWith(code, "@ReadOnly\n"));
+            assertEquals(List.of("id", "fullname"), fieldsAnnotatedWith(code, "@NonUpdatable\n"));
+
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> generate(config().readOnlyFields(List.of("fullname")).nonUpdatableFields(List.of("FullName")).build()));
+            assertTrue(failure.getMessage().contains("Field 'fullname' (column 'FULLNAME') can't be read-only and non-updatable at the same time"),
+                    failure.getMessage());
+
+            code = generate(config().readOnlyFields(List.of("fullName")).nonUpdatableFields(List.of("FULLNAME")).build());
+            assertEquals(List.of("fullName"), fieldsAnnotatedWith(code, "@ReadOnly\n"));
+            assertEquals(List.of("fullname"), fieldsAnnotatedWith(code, "@NonUpdatable\n"));
+        }
+
+        @Test
+        void aFallbackSelectorSelectsEveryColumnItMatches() throws SQLException {
+            when(resultSetMetaData.getColumnLabel(2)).thenReturn("Name");
+            when(resultSetMetaData.getColumnLabel(3)).thenReturn("NAME");
+            final Map<String, String> fieldNames = Map.of("id", "id", "Name", "name1", "NAME", "name2", "Other", "other");
+            final EntityCodeConfig.EntityCodeConfigBuilder config = EntityCodeConfig.builder()
+                    .className("People")
+                    .fieldNameConverter((table, column) -> fieldNames.get(column));
+
+            String code = generate(config.idFields(List.of("name")).build());
+            assertEquals(List.of("name1", "name2"), fieldsAnnotatedWith(code, "@Id\n"));
+
+            code = generate(config.idFields(null).readOnlyFields(List.of("name")).build());
+            assertEquals(List.of("name1", "name2"), fieldsAnnotatedWith(code, "@ReadOnly\n"));
+
+            code = generate(config.readOnlyFields(null).nonUpdatableFields(List.of("name")).build());
+            assertEquals(List.of("name1", "name2"), fieldsAnnotatedWith(code, "@NonUpdatable\n"));
+
+            code = generate(config.nonUpdatableFields(null).fieldTypeAnnotationArguments(List.of(argument("name", "A"))).build());
+            assertEquals(List.of("name1", "name2"), fieldsAnnotatedWith(code, "@Type(name = \"A\")\n"));
+
+            code = generate(config.fieldTypeAnnotationArguments(null).excludedFields(List.of("name")).build());
+            assertTrue(!code.contains(" name1;") && !code.contains(" name2;") && code.contains(" other;"), code);
+
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> generate(config.excludedFields(null).readOnlyFields(List.of("name")).nonUpdatableFields(List.of("NAME")).build()));
+            assertTrue(failure.getMessage().contains("Field 'name2' (column 'NAME') can't be read-only and non-updatable at the same time"),
+                    failure.getMessage());
+        }
+
+        @Test
+        void anExactSelectorOfOneColumnsFieldNameAndAnotherColumnsColumnName() {
+            final Map<String, String> fieldNames = Map.of("id", "id", "full_name", "fullName", "FULLNAME", "fullname", "Other", "full_name");
+            final EntityCodeConfig.EntityCodeConfigBuilder config = EntityCodeConfig.builder()
+                    .className("People")
+                    .fieldNameConverter((table, column) -> fieldNames.get(column));
+            final List<String> selectors = List.of("fullName", "full_name");
+
+            assertEquals(List.of("fullName", "full_name"), fieldsAnnotatedWith(generate(config.idFields(selectors).build()), "@Id\n"));
+            assertEquals(List.of("fullName", "full_name"),
+                    fieldsAnnotatedWith(generate(config.idFields(null).readOnlyFields(selectors).build()), "@ReadOnly\n"));
+            assertEquals(List.of("fullName", "full_name"),
+                    fieldsAnnotatedWith(generate(config.readOnlyFields(null).nonUpdatableFields(selectors).build()), "@NonUpdatable\n"));
+
+            assertEquals(List.of("fullName"), fieldsAnnotatedWith(generate(config.nonUpdatableFields(null).idFields(List.of("full_name")).build()), "@Id\n"));
+            assertEquals(List.of("fullName"), fieldsAnnotatedWith(generate(config.idFields(null).readOnlyFields(List.of("full_name")).build()), "@ReadOnly\n"));
+        }
+
+        @Test
+        void aTypeArgumentSelectorExactlyNamingAFieldOrColumnSelectsOnlyThatOne() {
+            String code = generateWithTypeArguments(argument("fullName", "A"));
+            assertEquals(List.of("fullName"), fieldsAnnotatedWith(code, "@Type(name = \"A\")\n"));
+            assertEquals(List.of("fullName"), fieldsAnnotatedWith(code, "@Type("));
+
+            code = generateWithTypeArguments(argument("FULLNAME", "A"), argument("full_name", "B"));
+            assertEquals(List.of("fullname"), fieldsAnnotatedWith(code, "@Type(name = \"A\")\n"));
+            assertEquals(List.of("fullName"), fieldsAnnotatedWith(code, "@Type(name = \"B\")\n"));
+        }
+
+        @Test
+        void aTypeArgumentSelectorNamingNothingExactlyFallsBackToTheColumnNameIgnoringCase() {
+            String code = generateWithTypeArguments(argument("FullName", "A"), argument("OTHER", "B"));
+            assertEquals(List.of("fullname"), fieldsAnnotatedWith(code, "@Type(name = \"A\")\n"));
+            assertEquals(List.of("other"), fieldsAnnotatedWith(code, "@Type(name = \"B\")\n"));
+            assertEquals(List.of("fullname", "other"), fieldsAnnotatedWith(code, "@Type("));
+
+            code = generateWithTypeArguments(argument("FullName", "A"), argument("fULLNAME", "B"));
+            assertEquals(List.of("fullname"), fieldsAnnotatedWith(code, "@Type(name = \"B\")\n"));
+            assertEquals(List.of("fullname"), fieldsAnnotatedWith(code, "@Type("));
+
+            code = generateWithTypeArguments(argument("fULLNAME", "B"), argument("FullName", "A"));
+            assertEquals(List.of("fullname"), fieldsAnnotatedWith(code, "@Type(name = \"A\")\n"));
+            assertEquals(List.of("fullname"), fieldsAnnotatedWith(code, "@Type("));
+        }
+
+        @Test
+        void anExactTypeArgumentTupleBeatsTheFallbackTuples() {
+            String code = generateWithTypeArguments(argument("FullName", "A"), argument("fullname", "C"), argument("fULLNAME", "B"));
+            assertEquals(List.of("fullname"), fieldsAnnotatedWith(code, "@Type(name = \"C\")\n"));
+            assertEquals(List.of("fullname"), fieldsAnnotatedWith(code, "@Type("));
+
+            code = generateWithTypeArguments(argument("FULLNAME", "D"), argument("FullName", "A"), argument("fULLNAME", "B"));
+            assertEquals(List.of("fullname"), fieldsAnnotatedWith(code, "@Type(name = \"D\")\n"));
+            assertEquals(List.of("fullname"), fieldsAnnotatedWith(code, "@Type("));
+
+            code = generateWithTypeArguments(argument("FULLNAME", "D"), argument("fullname", "C"), argument("FullName", "A"));
+            assertEquals(List.of("fullname"), fieldsAnnotatedWith(code, "@Type(name = \"C\")\n"));
+
+            code = generateWithTypeArguments(argument("FullName", "A"), argument("fullName", "E"));
+            assertEquals(List.of("fullName"), fieldsAnnotatedWith(code, "@Type(name = \"E\")\n"));
+            assertEquals(List.of("fullname"), fieldsAnnotatedWith(code, "@Type(name = \"A\")\n"));
+        }
+    }
+
+    // ---- Additional class body field parsing, declarators & source-line scanning ----
+
+    @Nested
+    class FieldParsing {
+
+        @SuppressWarnings("unchecked")
+        private List<String> sourceCodeLines(final String source) throws Exception {
+            final Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("getSourceCodeLines", String.class);
+            method.setAccessible(true);
+            return (List<String>) method.invoke(null, source);
+        }
+
+        private boolean invokeGenericTypePredicate(final String source, final int index) throws Exception {
+            final Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("isGenericTypeArgumentStart", String.class, int.class);
+            method.setAccessible(true);
+            return (boolean) method.invoke(null, source, index);
+        }
+
+        static Stream<Arguments> constructorExclusionCases() {
+            return Stream.of(Arguments.of("\n \n", true), Arguments.of(";", true), Arguments.of("int unfinished", false),
+                    Arguments.of("private final String x;", false), Arguments.of("private static final int numbers @Label(\"x\\\"=y\") [] = { 1, 2 };", true),
+                    Arguments.of("private String name @Label(\"first\\\"=last\") [], other;", false), Arguments.of("String value = \"unfinished", false),
+                    Arguments.of("char ch = 'x\r\nprivate int count;", false),
+                    Arguments.of("@Label(value = \"a\\\"=b\", names = { \"a\", \"b\" }) private String key, value;", false),
+                    Arguments.of("private static final long version = 1L; /* note */", true),
+                    Arguments.of("/** Version. @since 1 */\nprivate static final long version = 1L;", true),
+                    Arguments.of("/**\n * Version.\n */\nprivate static final long version = 1L;", true),
+                    Arguments.of("/* header\r\n */ private static final long version = 1L; // trailing", true),
+                    Arguments.of("private static final long version = 1L; /* starts\n private String ghost;\n */", true),
+                    Arguments.of("/* header\n */ private String note;", false), Arguments.of("/* a */ private String note; /* b */", false),
+                    Arguments.of("private static final String S = \"\"\"\n  x\n  \"\"\"; private String note;", false),
+                    Arguments.of("private static final String SQL = \"\"\"\n  SELECT * FROM t\n  \"\"\";", true),
+                    Arguments.of("private final String note = \"\"\"\r\n  @Deprecated { private int ghost; } \\\"\"\"\r\n  \"\"\"; // c", true),
+                    Arguments.of("private static final String A = \"\"\"\r  a\r  \"\"\", B = \"b\"; private static final long V = 1L;", true),
+                    Arguments.of("// \"\"\"\nprivate static final String Q = \"\\\"\\\"\\\"\"; /* \"\"\" */", true),
+                    Arguments.of("private static final String S = \"\"\"\n  x\n  \"\"\"\n  .strip();", true),
+                    Arguments.of("/** doc */ @Deprecated private static final long version = 1L;", true),
+                    Arguments.of("public static final String ADMIN = \"admin@example.com\";", true),
+                    Arguments.of("public static final String TEMPLATE = \"{}\", OPEN = \"\\\"{\"; private static final char AT = '@', CLOSE = '}';", true),
+                    Arguments.of("public static final String ADMIN = \"admin@example.com\"; @Deprecated private static final int N = 1;", true),
+                    Arguments.of("private static final String[] NAMES = { \"a\" };", true), Arguments.of("private static final Runnable R = () -> { };", true));
+        }
+
+        static Stream<Arguments> instanceCreationDeclarations() {
+            return Stream.of(Arguments.of("private Map<String, Integer> m = new @NonNull HashMap<String, Integer>(), n = null", List.of("m", "n")),
+                    Arguments.of("String a = \"\"\"\n  @Example(value = 1), text\n  \"\"\", b = null", List.of("a", "b")),
+                    Arguments.of("String a = /* @Note(value = 2) */ \"text\", b = \"done\"", List.of("a", "b")),
+                    Arguments.of("String a @Tag(\"a\\\"b\") [] = new String[0], b @Tag(\"c\") []", List.of("a", "b")),
+                    Arguments.of("@Label(value = \"a\\\"=b\", aliases = {\"x,y\", \"z\"}) String first = \"a\", second", List.of("first", "second")),
+                    Arguments.of("private Map<String, Integer> m = new java.util.@Size(max = 3) HashMap<String, Integer>(), n", List.of("m", "n")),
+                    Arguments.of("private Map<String, Integer> m = new @a.b.NonNull @Size(max = 3)HashMap<String, Integer>()", List.of("m")),
+                    Arguments.of("private Gen g = new <String, Integer>Gen(), h = null", List.of("g", "h")),
+                    Arguments.of("private Object o = new Outer<String, Long>.Inner<String, Integer>(), p", List.of("o", "p")),
+                    Arguments.of("private Object o = new Outer<String, Long> . Inner<String, Integer>(), p", List.of("o", "p")),
+                    Arguments.of("private Gen<String, Integer> g = new <Long> Gen<String, Integer>(), h = null", List.of("g", "h")),
+                    Arguments.of("private Object o = new Outer<String>. @NonNull Inner<String, Integer>()", List.of("o")),
+                    Arguments.of("private Object o = outer.new @NonNull Inner<String, Integer>()", List.of("o")),
+                    Arguments.of("Map<@Flag(value = 2 > 1) String, Long> first = null, last", List.of("first", "last")),
+                    Arguments.of("String first @Text(\")\") [] = new String[0], last @Flag(1 < 2) []", List.of("first", "last")),
+                    Arguments.of("Object a = new @Text(\")\") Outer<@Flag(1 < 2) String>.Inner<String, Long>(), b", List.of("a", "b")),
+                    Arguments.of("String a = \"@Flag(1 < 2)\", b = \"(x), @Tag\"", List.of("a", "b")),
+                    Arguments.of("Object a = new " + Character.toString(0x10400) + "1<Integer, String>(), b", List.of("a", "b")),
+                    Arguments.of("private boolean a = x < y, b = y > x", List.of("a", "b")),
+                    Arguments.of("private boolean a = f(x) < y, b = y > x", List.of("a", "b")));
+        }
+
+        static Stream<Arguments> methodReferenceDeclarations() {
+            return Stream.of(Arguments.of("java.util.function.Supplier<Object> s = Gen::<String, Integer>of", List.of("s")),
+                    Arguments.of("java.util.function.Supplier<Object> s = Gen :: <String, Integer> of, t = null", List.of("s", "t")),
+                    Arguments.of("java.util.function.Supplier<Object> s = this::<String, Integer>make, t = Gen<Long, Long>::<String, Integer>new",
+                            List.of("s", "t")),
+                    Arguments.of("java.util.function.IntFunction<java.util.Map<?, ?>[]> af = java.util.Map<?, ?>[]::new", List.of("af")),
+                    Arguments.of("java.util.function.IntFunction<java.util.Map<?, ?>[]> af = java.util.Map<?, ?>[]::new, ag = null", List.of("af", "ag")),
+                    Arguments.of("java.util.function.IntFunction<Map<?, ?>[][]> af = Map<?, ?> [] [ ] :: new, ag", List.of("af", "ag")),
+                    Arguments.of("java.util.function.IntFunction<Map<?, ?>[][]> af = Map<?, ?> @NonNull [] @Size(max = 3) []::new, ag", List.of("af", "ag")),
+                    Arguments.of("Object af = Map<@Flag(1 < 2) ?, ?> @Text(\")\") []::new, ag", List.of("af", "ag")),
+                    Arguments.of("boolean a = x < y, b = y > x", List.of("a", "b")),
+                    Arguments.of("boolean a = x < y, b = y > z[0], c = Objects::isNull == null", List.of("a", "b", "c")),
+                    Arguments.of("boolean a = x < y[0], b = y[1] > x", List.of("a", "b")),
+                    Arguments.of("boolean a = x < y, b = \">::\".isEmpty()", List.of("a", "b")),
+                    Arguments.of("ToIntFunction<Outer<String, Long>.Inner> a = Outer<String, Long>.Inner::size, b", List.of("a", "b")), Arguments
+                            .of("java.util.function.Supplier<Object> s = a < b ? Gen::of : Gen::<String, Integer>of, t = c > d ? null : s", List.of("s", "t")));
+        }
+
+        @ParameterizedTest
+        @MethodSource("constructorExclusionCases")
+        void generatedConstructorReflectsTheAdditionalFields(final String source, final boolean omitConstructor) {
+            final EntityCodeConfig config = EntityCodeConfig.builder()
+                    .excludedFields(List.of("id", "created_at", "status"))
+                    .generateBuilder(true)
+                    .additionalClassBodySource(source)
+                    .build();
+
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+            assertEquals(omitConstructor, !code.contains("@AllArgsConstructor"), code);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "lombok.Builder.Default", "lombok.Builder.*", "static lombok.Builder.Default", "static lombok.Builder.*",
+                "  static\tlombok . Builder . Default  ", "static\tlombok.Builder.*", "static lombok.Bu\u200Bilder.Def\u200Bault" })
+        void contributesConstructorArgument_recognizesAllBuilderDefaultImportForms(final String importEntry) {
+            final EntityCodeConfig config = EntityCodeConfig.builder()
+                    .excludedFields(List.of("id", "created_at", "status"))
+                    .generateBuilder(true)
+                    .classNamesToImport(List.of(importEntry))
+                    .additionalClassBodySource("@Default private final String tag = \"x\";")
+                    .build();
+
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+            assertTrue(code.contains("@AllArgsConstructor"), "Expected @AllArgsConstructor for import '" + importEntry + "':\n" + code);
+        }
+
+        @Test
+        void contributesConstructorArgument_ignoresNonLombokDefaultImport() {
+            final EntityCodeConfig config = EntityCodeConfig.builder()
+                    .excludedFields(List.of("id", "created_at", "status"))
+                    .generateBuilder(true)
+                    .classNamesToImport(List.of("static com.acme.Annotations.Default"))
+                    .additionalClassBodySource("@Default private final String tag = \"x\";")
+                    .build();
+
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+            assertFalse(code.contains("@AllArgsConstructor"), code);
+        }
+
+        @Test
+        void getSourceCodeLines_keepsCodeAfterTheStatementOfATextBlock() throws Exception {
+            assertEquals(List.of("private String t = \"\"\"", "  private List<String> tags;", "private int after;"),
+                    sourceCodeLines("private String t = \"\"\"\n  a; b \\\"\"\"\n  \"\"\".strip(); private List<String> tags;\nprivate int after;"));
+            assertEquals(List.of("x = \"\"\"", " .strip(); private int y;"), sourceCodeLines("x = \"\"\"\n a\n \"\"\"\n .strip(); private int y;"));
+            assertEquals(List.of("a = \"\"\"", "  private String b = \"\"\"", "  private int c;"),
+                    sourceCodeLines("a = \"\"\"\n x\n \"\"\"; private String b = \"\"\"\n y\n \"\"\"; private int c;"));
+        }
+
+        @Test
+        void getSourceCodeLines_keepsCodeAfterATextBlockStatementEndingAtALowerDepth() throws Exception {
+            final String arrayInitializer = "private static final String[] A = {\"\"\"\n x\n \"\"\"}; private List<String> tags;";
+            assertEquals(List.of("private static final String[] A = {\"\"\"", "  private List<String> tags;"), sourceCodeLines(arrayInitializer));
+
+            final String anonymousClass = "private Runnable r = new Runnable() {\n public void run() { String s = \"\"\"\n x\n \"\"\"; } }; private Set<String> s;";
+            assertEquals(List.of("private Runnable r = new Runnable() {", " public void run() { String s = \"\"\"", "  } }; private Set<String> s;",
+                    "  private Set<String> s;"), sourceCodeLines(anonymousClass));
+
+            final String lambda = "private Runnable r = () -> { run(\"\"\"\n x\n \"\"\"); run(); }; private Map<String, String> m; int n;";
+            assertEquals(List.of("private Runnable r = () -> { run(\"\"\"", "  run(); }; private Map<String, String> m; int n;",
+                    "  private Map<String, String> m; int n;"), sourceCodeLines(lambda));
+
+            final String methodInNestedClass = "static class Nested {\n String m() { return \"\"\"\n x\n \"\"\"; } private List<String> tags;\n}";
+            assertEquals(List.of("static class Nested {", " String m() { return \"\"\"", "  } private List<String> tags;", "  private List<String> tags;", "}"),
+                    sourceCodeLines(methodInNestedClass));
+        }
+
+        @Test
+        void getSourceCodeLines_splitsAtCarriageReturnsAlone() throws Exception {
+            assertEquals(List.of("// c", "private List<String> a;", "private int b;"), sourceCodeLines("// c\rprivate List<String> a;\rprivate int b;"));
+            assertEquals(List.of("/* c", "  private List<String> a;"), sourceCodeLines("/* c\r */ private List<String> a;"));
+            assertEquals(List.of("s = \"\"\"", "  private List<String> a;"), sourceCodeLines("s = \"\"\"\r x\r \"\"\"; private List<String> a;"));
+        }
+
+        @Test
+        void splitJavaFieldDeclarations_ignoresSemicolonsInLiterals() throws Exception {
+            final Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("splitJavaFieldDeclarations", String.class);
+            method.setAccessible(true);
+            final String source = "a = \"x;\\\"y\"; b = ';';";
+
+            @SuppressWarnings("unchecked")
+            final List<String> declarations = (List<String>) method.invoke(null, source);
+
+            assertEquals(2, declarations.size());
+            assertEquals("a = \"x;\\\"y\"", declarations.get(0));
+            assertEquals("b = ';'", declarations.get(1));
+        }
+
+        @Test
+        void splitJavaDeclaratorsHandlesParenthesesInsideAnnotationStringAndCharLiterals() throws Exception {
+            final Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("splitJavaDeclarators", String.class);
+            method.setAccessible(true);
+            assertEquals(List.of("Object a = new @Tag  Pair<String, Integer>()", "b"),
+                    method.invoke(null, "Object a = new @Tag(\"(\") Pair<String, Integer>(), b"));
+            assertEquals(List.of("Object a = new @Tag  Pair<String, Integer>()", "b"),
+                    method.invoke(null, "Object a = new @Tag('(') Pair<String, Integer>(), b"));
+        }
+
+        @Test
+        void parseAdditionalFields_ignoresSemicolonsInCommentsBetweenDeclarations() throws Exception {
+            final Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("parseAdditionalFields", List.class);
+            method.setAccessible(true);
+            final String line = "private String a = \"/* ; */\"; /* ; private int ghost; */ private int b /* ; */ = 1; // ; private int ghost;";
+
+            assertEquals(List.of(Tuple.of("String", "a"), Tuple.of("int", "b")), method.invoke(null, List.of(line)));
+        }
+
+        @Test
+        void parseAdditionalFields_handlesTabSeparatedVisibilityAndFieldModifiers() throws SQLException {
+            setupFullGenerateEntityClassMock();
+            final EntityCodeConfig config = EntityCodeConfig.builder()
+                    .className("OrderHistory")
+                    .additionalClassBodySource(
+                            "static class Nested {\n" + "\tprivate\tList<String> tags;\n" + "\tprotected\tstatic\tfinal\tMap<String, Integer> counts = null;\n"
+                                    + "\tpublic\ttransient\tvolatile\tSet<String>\tflags;\n" + "}")
+                    .build();
+
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+            assertTrue(code.contains("import java.util.List;"), code);
+            assertTrue(code.contains("import java.util.Map;"), code);
+            assertTrue(code.contains("import java.util.Set;"), code);
+        }
+
+        @Test
+        void nestedClassFieldOnClosingLineOfMethodContainingTextBlock_isCapturedForJavaUtilImport() throws SQLException {
+            setupFullGenerateEntityClassMock();
+            final EntityCodeConfig config = EntityCodeConfig.builder()
+                    .className("OrderHistory")
+                    .additionalClassBodySource("static class Nested {\n" + "    String sql() {\n" + "        return \"\"\"\n" + "            SELECT 1\n"
+                            + "            \"\"\"; } private List<String> tags;\n" + "}")
+                    .build();
+
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+            assertTrue(code.contains("import java.util.List;"), code);
+        }
+
+        @Test
+        void nestedFieldsAfterInstanceofAndAnnotationsKeepTheirImports(@TempDir final Path dir) throws Exception {
+            setupFullGenerateEntityClassMock();
+            final String body = "static class Nested {\n"
+                    + "    boolean b = (new String[] { \"\"\"\n x\n \"\"\" } /* tail */ instanceof String[]); private List<String> tags; // more\n"
+                    + "    String text() { return \"\"\"\n x\n \"\"\"; } /* next */ @Deprecated void other() {} private Set<String> ids;\n"
+                    + "    int count; protected Map<String, Integer> counts;\n" + "    void clear() {\n        counts.clear();\n    }\n"
+                    + "    String escaped = \"\"\"\n x\\\"\"\"\"; private Queue<Long> pending;\n" + "}";
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder().className("OrderHistoryInstanceOf").additionalClassBodySource(body).build());
+            for (final String name : List.of("List", "Set", "Map", "Queue")) {
+                assertTrue(code.contains("import java.util." + name + ";"), code);
+            }
+            assertCompilesWithLombok(dir, "OrderHistoryInstanceOf", code);
+        }
+
+        @Test
+        void fieldScanAllowsLaterVisibilityModifiersAndSkipsOrdinaryStatements() throws Exception {
+            final Method parse = JdbcCodeGenerationUtil.class.getDeclaredMethod("parseAdditionalFields", List.class);
+            parse.setAccessible(true);
+            final List<String> lines = List.of("counts.clear();", "return \"private int ignored;\";", "int publicCount;", "int a; private int first;",
+                    "int b; protected long second;", "int c; public String third;");
+            final List<?> fields = (List<?>) parse.invoke(null, lines);
+            assertEquals(List.of(Tuple.of("int", "first"), Tuple.of("long", "second"), Tuple.of("String", "third")), fields);
+        }
+
+        @Test
+        void textBlockClosingLineEmitsOnlyCodeAtDeclarationBoundaries() throws Exception {
+            final String method = "@Label(\"\"\"";
+            final String body = method + "\n x\n \"\"\") void text() {}";
+            for (final String declaration : List.of("@Deprecated int count;", "instanceofFoo field;")) {
+                final String tail = " /* next */ " + declaration;
+                assertEquals(List.of(method, " " + tail), sourceCodeLines(body + tail));
+            }
+            for (final String comment : List.of(" // nothing follows", " /* comment */   ", " /* first */ // last")) {
+                assertEquals(List.of(method), sourceCodeLines(body + comment));
+                assertEquals(List.of("String text = \"\"\""), sourceCodeLines("String text = \"\"\"\n x\n \"\"\";" + comment));
+            }
+            assertEquals(List.of("String text = \"\"\""), sourceCodeLines("String text = \"\"\"\n unfinished\\"));
+        }
+
+        @Test
+        void getSourceCodeLines_handlesExpressionTailsAndDeclarationsAfterClosingBrace(@TempDir final Path dir) throws Exception {
+            setupFullGenerateEntityClassMock();
+
+            final String arrayTailCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("OrderHistoryArrayTail")
+                            .additionalClassBodySource("static class Nested {\n" + "    String s = new String[] { \"\"\"\n" + "        x\n"
+                                    + "        \"\"\" }[0]; private List<String> tags;\n" + "}")
+                            .build());
+            assertTrue(arrayTailCode.contains("import java.util.List;"), arrayTailCode);
+            assertCompilesWithLombok(dir, "OrderHistoryArrayTail", arrayTailCode);
+
+            final String concatTailCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("OrderHistoryConcatTail")
+                            .additionalClassBodySource("static class Nested {\n" + "    String s = new Object() { String m() { return \"\"\"\n" + "        x\n"
+                                    + "        \"\"\"; } } + \"\"; private List<String> tags;\n" + "}")
+                            .build());
+            assertTrue(concatTailCode.contains("import java.util.List;"), concatTailCode);
+            assertCompilesWithLombok(dir, "OrderHistoryConcatTail", concatTailCode);
+
+            final String declAfterBraceCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("OrderHistoryDeclAfterBrace")
+                            .additionalClassBodySource("static class Nested {\n" + "    String m() { return \"\"\"\n" + "        x\n"
+                                    + "        \"\"\"; } int a = 1; private List<String> tags;\n" + "}")
+                            .build());
+            assertTrue(declAfterBraceCode.contains("import java.util.List;"), declAfterBraceCode);
+            assertCompilesWithLombok(dir, "OrderHistoryDeclAfterBrace", declAfterBraceCode);
+
+            final String multiDeclAfterBraceCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("OrderHistoryMultiDeclAfterBrace")
+                            .additionalClassBodySource("static class Nested {\n" + "    String m() { return \"\"\"\n" + "        x\n"
+                                    + "        \"\"\"; } int a = 1; int b = 2; private List<String> tags;\n" + "}")
+                            .build());
+            assertTrue(multiDeclAfterBraceCode.contains("import java.util.List;"), multiDeclAfterBraceCode);
+            assertCompilesWithLombok(dir, "OrderHistoryMultiDeclAfterBrace", multiDeclAfterBraceCode);
+
+            final String declAfterSemicolonCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("OrderHistoryDeclAfterSemicolon")
+                            .additionalClassBodySource("static class Nested {\n" + "    String s = \"\"\"\n" + "        x\n"
+                                    + "        \"\"\"; int a = 1; private List<String> tags;\n" + "}")
+                            .build());
+            assertTrue(declAfterSemicolonCode.contains("import java.util.List;"), declAfterSemicolonCode);
+            assertCompilesWithLombok(dir, "OrderHistoryDeclAfterSemicolon", declAfterSemicolonCode);
+
+            final String siblingMethodCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("OrderHistorySiblingMethod")
+                            .additionalClassBodySource("static class Nested {\n" + "    String m() { return \"\"\"\n" + "        x\n"
+                                    + "        \"\"\"; } void n() {} private List<String> tags;\n" + "}")
+                            .build());
+            assertTrue(siblingMethodCode.contains("import java.util.List;"), siblingMethodCode);
+            assertCompilesWithLombok(dir, "OrderHistorySiblingMethod", siblingMethodCode);
+
+            final String siblingPublicMethodCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("OrderHistorySiblingPublicMethod")
+                            .additionalClassBodySource("static class Nested {\n" + "    String m() { return \"\"\"\n" + "        x\n"
+                                    + "        \"\"\"; } public void n() {} private List<String> tags;\n" + "}")
+                            .build());
+            assertTrue(siblingPublicMethodCode.contains("import java.util.List;"), siblingPublicMethodCode);
+            assertCompilesWithLombok(dir, "OrderHistorySiblingPublicMethod", siblingPublicMethodCode);
+
+            final String siblingInitializerCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("OrderHistorySiblingInitializer")
+                            .additionalClassBodySource("static class Nested {\n" + "    String m() { return \"\"\"\n" + "        x\n"
+                                    + "        \"\"\"; } {} private List<String> tags;\n" + "}")
+                            .build());
+            assertTrue(siblingInitializerCode.contains("import java.util.List;"), siblingInitializerCode);
+            assertCompilesWithLombok(dir, "OrderHistorySiblingInitializer", siblingInitializerCode);
+
+            final String annotatedMethodCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("OrderHistoryAnnotatedMethod")
+                            .additionalClassBodySource("@interface Label { String value(); }\n" + "static class Nested {\n" + "    @Label(\"\"\"\n"
+                                    + "        x\n" + "        \"\"\") void m() {} private List<String> tags;\n" + "}")
+                            .build());
+            assertTrue(annotatedMethodCode.contains("import java.util.List;"), annotatedMethodCode);
+            assertCompilesWithLombok(dir, "OrderHistoryAnnotatedMethod", annotatedMethodCode);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "new @Size (1 + (2 * 3)) Pair<String, Integer>()", "new @p . Mark(value = 4) @Other(true) Pair<String, Integer>()",
+                "new Outer <Long> . Inner<String, Integer>()", "new <Long> Outer.Inner<String, Integer>()",
+                "new   @p.Mark(7)   Outer . @q.Tag Inner<String, Integer>()", "new <Long>   @p.Mark Outer . Inner<String, Integer>()",
+                "value instanceof @p.Mark (count = 1) Pair<String, Integer>", "Outer.Inner<String, Integer> @Marker [] :: new" })
+        void isGenericTypeArgumentStart_skipsNestedAnnotationsAndEnclosingTypeArguments(final String declaration) throws Exception {
+            final Method omitArguments = JdbcCodeGenerationUtil.class.getDeclaredMethod("omitJavaAnnotationArguments", String.class);
+            omitArguments.setAccessible(true);
+            final String source = (String) omitArguments.invoke(null, declaration);
+            assertTrue(invokeGenericTypePredicate(source, source.lastIndexOf('<')), declaration);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "a < b > @", "a < b > @pkg.", "a < b > @pkg.7 [] ::new", "a < b > @A(\"unfinished) [] ::new",
+                "a < b > @A(/* unfinished) [] ::new", "T> . Inner<Integer, Long>()", "a) Pair<Integer, Long>()" })
+        void isGenericTypeArgumentStart_malformedTypeContextsDoNotBecomeMethodReferences(final String declaration) throws Exception {
+            assertFalse(invokeGenericTypePredicate(declaration, declaration.indexOf('<')), declaration);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "@", "@@Tag int number", "@broken. String.", "@Ann(\"unfinished) int count", "@Ann(/* unfinished) int count", "int bad[4]",
+                "int bad @Label(\"a\\\"=b\") [4]", "int unmatched]", "int a, String b", "private transient field", "protected abstract int count()" })
+        void additionalBodyParser_skipsUnrecognizableMembersWithoutReturningPartialFields(final String source) throws Exception {
+            final Method parser = JdbcCodeGenerationUtil.class.getDeclaredMethod("parseAdditionalBodyFieldMember", String.class);
+            parser.setAccessible(true);
+
+            assertEquals(List.of(), parser.invoke(null, source), source);
+        }
+
+        @Test
+        void isGenericTypeArgumentStart_rejectsMissingOrInvalidTypeNames() throws Exception {
+            assertFalse(invokeGenericTypePredicate("<", 0));
+            assertFalse(invokeGenericTypePredicate("1 < 2", 2));
+        }
+
+        @Test
+        void isGenericTypeArgumentStart_handlesQualifiedNamesAndNestedArguments() throws Exception {
+            assertFalse(invokeGenericTypePredicate(" a . b <C>", " a . b <C>".indexOf('<')));
+            assertTrue(invokeGenericTypePredicate("Type<A<B>, B>  ::method", "Type<A<B>, B>  ::method".indexOf('<')));
+        }
+
+        @ParameterizedTest
+        @MethodSource("instanceCreationDeclarations")
+        void parseAdditionalFieldDeclaration_keepsTypeArgumentsOfInstanceCreations(final String declaration, final List<String> expectedFieldNames)
+                throws Exception {
+            final Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("parseAdditionalFieldDeclaration", String.class);
+            method.setAccessible(true);
+
+            @SuppressWarnings("unchecked")
+            final List<Tuple2<String, String>> fields = (List<Tuple2<String, String>>) method.invoke(null, declaration);
+
+            assertEquals(expectedFieldNames, fields.stream().map(it -> it._2).toList());
+            assertTrue(fields.stream().allMatch(it -> it._1.equals(fields.get(0)._1)));
+        }
+
+        @Test
+        void parseAdditionalFieldDeclaration_keepsTypeArgumentsOfAGenericCallOnAnUnderscoreDigitClassName() throws Exception {
+            final Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("parseAdditionalFieldDeclaration", String.class);
+            method.setAccessible(true);
+
+            @SuppressWarnings("unchecked")
+            final List<Tuple2<String, String>> fields = (List<Tuple2<String, String>>) method.invoke(null,
+                    "private Map<String, Integer> m = _1.<String, Integer>of(), n = null");
+
+            assertEquals(List.of("m", "n"), fields.stream().map(it -> it._2).toList());
+
+            assertTrue(invokeGenericTypePredicate("_1.<String>of()", 3));
+            assertTrue(invokeGenericTypePredicate("__1_2.<String>of()", 6));
+            assertFalse(invokeGenericTypePredicate("1. <x", 3));
+            assertFalse(invokeGenericTypePredicate("1_000. <x", 7));
+        }
+
+        @ParameterizedTest
+        @MethodSource("methodReferenceDeclarations")
+        void parseAdditionalFieldDeclaration_keepsTypeArgumentsOfMethodReferences(final String declaration, final List<String> expectedFieldNames)
+                throws Exception {
+            final Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("parseAdditionalFieldDeclaration", String.class);
+            method.setAccessible(true);
+
+            @SuppressWarnings("unchecked")
+            final List<Tuple2<String, String>> fields = (List<Tuple2<String, String>>) method.invoke(null, declaration);
+
+            assertEquals(expectedFieldNames, fields.stream().map(it -> it._2).toList());
+            assertTrue(fields.stream().allMatch(it -> it._1.equals(fields.get(0)._1)));
+        }
+
+        @Test
+        void isGenericTypeArgumentStart_recognizesMethodReferenceTypeArguments() throws Exception {
+            assertTrue(invokeGenericTypePredicate("Gen::<String, Integer>of", "Gen::<String, Integer>of".indexOf('<')));
+            assertTrue(invokeGenericTypePredicate("Gen :: <String>of", "Gen :: <String>of".indexOf('<')));
+            assertTrue(invokeGenericTypePredicate("Map<?, ?>[]::new", 3));
+            assertTrue(invokeGenericTypePredicate("Map<?, ?> [ ] @A(1) [] :: new", 3));
+            assertFalse(invokeGenericTypePredicate("a < b, c > [0]::new", 2));
+            assertFalse(invokeGenericTypePredicate("a < b, c > d[0]", 2));
+            assertFalse(invokeGenericTypePredicate("a < b, c > [", 2));
+            assertFalse(invokeGenericTypePredicate("x ? y : z < w, c > d", "x ? y : z < w, c > d".indexOf('<')));
+            assertFalse(invokeGenericTypePredicate("x ? y :< w", "x ? y :< w".indexOf('<')));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "private boolean first = SOURCE instanceof final Map<?, ?> m && m.isEmpty(), second;",
+                "private boolean first = SOURCE instanceof final @Marker(1) Map<?, ?> m && m.isEmpty(), second;",
+                "private boolean first = SOURCE instanceof final java.util.Map<?, ?> m\n    && m.isEmpty(), second;",
+                "private boolean first = SOURCE instanceof Map<?, ?> m && m.isEmpty(), second;" })
+        void typePatternKeepsItsTypeArguments(final String declaration) throws SQLException {
+            setupFullGenerateEntityClassMock();
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder().generateCopyMethod(true).additionalClassBodySource(declaration).build());
+
+            final String copyMethod = code.substring(code.indexOf(" copy()"));
+            assertTrue(copyMethod.contains("copy.first = this.first;"), code);
+            assertTrue(copyMethod.contains("copy.second = this.second;"), code);
+            assertEquals(1, code.split("copy\\.second", -1).length - 1, code);
+        }
+    }
+
+    // ---- Body resolution (self-referencing fields, body builder class, escaped annotations, blank labels) ----
+
+    @Nested
+    class BodyResolution {
+
+        private static final String ESCAPED_T = "\\u0054";
+
+        @BeforeEach
+        void setUpMetadata() throws SQLException {
+            setupFullGenerateEntityClassMock();
+        }
+
+        private EntityCodeConfig waitFieldConfig(final String body) {
+            return EntityCodeConfig.builder()
+                    .className("OrderHistory")
+                    .generateBuilder(true)
+                    .customFieldMappings(List.of(new FieldMapping("id", "wait", long.class)))
+                    .additionalClassBodySource(body)
+                    .build();
+        }
+
+        @Tag("integration")
+        @ParameterizedTest
+        @CsvSource(delimiter = '|', value = { "Record|private Record parent;", "Error|private java.util.List<Error> children;",
+                "Error|private List<Error> children;", "Integer|private Integer extra;" })
+        void additionalFieldsReferringToTheGeneratedClassAreAccepted(final String className, final String body, @TempDir final Path directory)
+                throws IOException {
+            final EntityCodeConfig config = EntityCodeConfig.builder().className(className).generateCopyMethod(true).additionalClassBodySource(body).build();
+
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+            assertTrue(code.contains("public class " + className), code);
+            assertTrue(code.contains(body), code);
+            assertCompilesWithLombok(directory, className, code);
+        }
+
+        @Test
+        void generatedFieldTypesShadowedByTheClassNameAreStillRejected() {
+            final EntityCodeConfig config = EntityCodeConfig.builder().className("String").additionalClassBodySource("private String note;").build();
+
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config));
+            assertTrue(
+                    failure.getMessage()
+                            .contains("Generated class name 'String' shadows java.lang.String, which the type of generated field 'status' refers to"),
+                    failure.getMessage());
+        }
+
+        @Tag("integration")
+        @Test
+        void aQualifiedJavaLangTypeAndAnAnnotationStringDoNotReferToTheGeneratedClass(@TempDir final Path directory) throws IOException {
+            final String body = "@java.lang.annotation.Target(java.lang.annotation.ElementType.TYPE_USE) @interface Label { String value(); }";
+            final String fieldType = "java.lang. @Label(\"Error\") Error";
+            final EntityCodeConfig config = EntityCodeConfig.builder()
+                    .className("Error")
+                    .additionalClassBodySource(body)
+                    .fieldTypeConverter((table, field, column, type) -> "status".equals(field) ? fieldType : type)
+                    .build();
+
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+            assertTrue(code.contains("private " + fieldType + " status;"), code);
+            assertCompilesWithLombok(directory, "Error", code);
+        }
+
+        @Test
+        void unqualifiedJavaLangTypeIsCheckedAsJavacReadsIt() {
+            final EntityCodeConfig config = EntityCodeConfig.builder()
+                    .className("Error")
+                    .fieldTypeConverter((table, field, column, type) -> "status".equals(field) ? "java.util.List<Er" + (char) 0x200B + "ror>" : type)
+                    .build();
+
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config));
+            assertTrue(failure.getMessage().contains("shadows java.lang.Error"), failure.getMessage());
+        }
+
+        @Tag("integration")
+        @Test
+        void aGeneratedWaitFieldIsAcceptedWhenTheBodyDeclaresTheBuilderClass(@TempDir final Path directory) throws IOException {
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    waitFieldConfig("public static class OrderHistoryBuilder { public OrderHistoryBuilder wait(Long w) { return this; } }"));
+
+            assertTrue(code.contains("private long wait;"), code);
+            assertCompilesWithLombok(directory, "OrderHistory", code);
+        }
+
+        @Test
+        void aGeneratedWaitFieldIsStillRejectedWithoutTheBodyBuilderClass() {
+            for (final String body : List.of("private int other;", "public static class OtherBuilder { }",
+                    "@SuppressWarnings(\"class OrderHistoryBuilder\") void m() { }")) {
+                final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                        () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, waitFieldConfig(body)), body);
+                assertTrue(failure.getMessage()
+                        .contains("Generated field 'wait' of type 'long' in entity class 'OrderHistory' causes Lombok @Builder to generate "
+                                + "Builder.wait(long), colliding with java.lang.Object.wait(long)"),
+                        failure.getMessage());
+            }
+
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, waitFieldConfig(null)));
+            assertTrue(failure.getMessage().contains("Builder.wait(long)"), failure.getMessage());
+        }
+
+        @Tag("integration")
+        @Test
+        void aUnicodeEscapedBodyAnnotationKeepsItsImport(@TempDir final Path directory) throws IOException {
+            final String body = "@" + ESCAPED_T + "ype(name = \"String\") private String note;";
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder().className("OrderHistory").additionalClassBodySource(body).build());
+
+            assertTrue(code.contains("import com.landawn.abacus.annotation.Type;"), code);
+            assertTrue(code.contains(body), code);
+            assertCompilesWithLombok(directory, "OrderHistory", code);
+
+            for (final String other : List.of("private String note = \"@" + ESCAPED_T + "ype\";", "private String note;")) {
+                final String otherCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                        EntityCodeConfig.builder().className("OrderHistory").additionalClassBodySource(other).build());
+                assertFalse(otherCode.contains("import com.landawn.abacus.annotation.Type;"), otherCode);
+            }
+        }
+
+        @Test
+        void aBlankLabelIsRejectedAndOnlyANullOrEmptyLabelFallsBackToTheName() throws SQLException {
+            when(resultSetMetaData.getColumnLabel(3)).thenReturn(" ");
+            IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, null));
+            assertTrue(failure.getMessage().contains("Column at index 3 has a null or blank name/label"), failure.getMessage());
+
+            for (final String emptyLabel : new String[] { "", null }) {
+                when(resultSetMetaData.getColumnLabel(3)).thenReturn(emptyLabel);
+                assertTrue(JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, null).contains("private String status;"));
+            }
+
+            when(resultSetMetaData.getColumnLabel(3)).thenReturn(null);
+            when(resultSetMetaData.getColumnName(3)).thenReturn("  ");
+            failure = assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, null));
+            assertTrue(failure.getMessage().contains("Column at index 3 has a null or blank name/label"), failure.getMessage());
+        }
+    }
+
+    // ---- Unicode-escaped additional class bodies ----
+
+    @Nested
+    class EscapedBody {
+
+        private static final String QUOTE = "\\u0022";
+
+        @BeforeEach
+        void setUpMetadata() throws SQLException {
+            setupFullGenerateEntityClassMock();
+        }
+
+        private EntityCodeConfig.EntityCodeConfigBuilder builder(final String className, final String body) {
+            return EntityCodeConfig.builder().className(className).additionalClassBodySource(body);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "private Object equals;", "private Object equals[];", "private int other;\nprivate Object equals, more;" })
+        void anObjectFieldNamedEqualsIsAcceptedInAClassNamedObject(final String body, @TempDir final Path directory) throws IOException {
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, builder("Object", body).generateBuilder(true).build());
+
+            assertTrue(code.contains("public class Object"), code);
+            assertTrue(code.contains(body), code);
+            assertCompilesWithLombok(directory, "Object", code);
+        }
+
+        @Test
+        void otherCollisionsAreStillRejected() {
+            IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClass("order_history",
+                    resultSet, builder("Object", "private long wait;").generateBuilder(true).build()));
+            assertTrue(
+                    failure.getMessage()
+                            .contains("Additional field 'wait' of type 'long' in entity class 'Object' causes Lombok @Builder to generate Builder.wait(long)"),
+                    failure.getMessage());
+
+            failure = assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, builder("Object", "private int Class;").build()));
+            assertTrue(
+                    failure.getMessage().contains("Additional field 'Class' of type 'int' in entity class 'Object' causes Lombok @Data to generate getClass()"),
+                    failure.getMessage());
+
+            for (final String className : List.of("Objects", "OrderHistory")) {
+                failure = assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                        builder(className, "private Object equals;").generateBuilder(true).build()));
+                assertTrue(
+                        failure.getMessage()
+                                .contains("causes Lombok @Builder to generate Builder.equals(Object), colliding with java.lang.Object.equals(Object)"),
+                        failure.getMessage());
+            }
+        }
+
+        @Test
+        void aStringLiteralDelimitedByEscapedQuotesIsAccepted(@TempDir final Path directory) throws IOException {
+            final String body = "private String s = " + QUOTE + "a,b" + QUOTE + ";";
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    builder("OrderHistory", body).generateCopyMethod(true).build());
+
+            assertTrue(code.contains(body), code);
+            assertTrue(code.contains("copy.s = this.s;"), code);
+            assertFalse(code.contains("copy.b"), code);
+            assertCompilesWithLombok(directory, "OrderHistory", code);
+        }
+
+        @Test
+        void theContentOfAStringLiteralDelimitedByEscapedQuotesGetsNoCopyAssignment(@TempDir final Path directory) throws IOException {
+            final String body = "private String s = " + QUOTE + "; private long wait;" + QUOTE + ";";
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    builder("OrderHistory", body).generateCopyMethod(true).build());
+
+            assertTrue(code.contains("copy.s = this.s;"), code);
+            assertFalse(code.contains("copy.wait"), code);
+            assertCompilesWithLombok(directory, "OrderHistory", code);
+        }
+
+        @Test
+        void escapedNamesAndTypesAreRecognized(@TempDir final Path directory) throws IOException {
+            final String body = "private int \\u0061bc;\nprivate \\u004cist<String> tags;";
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    builder("OrderHistory", body).generateCopyMethod(true).build());
+
+            assertTrue(code.contains("copy.abc = this.abc;"), code);
+            assertTrue(code.contains("import java.util.List;"), code);
+            assertCompilesWithLombok(directory, "OrderHistory", code);
+        }
+
+        @Tag("integration")
+        @Test
+        void translatedBackslashesCountWhenDecidingWhetherToEndALineComment(@TempDir final Path directory) throws IOException {
+            final String slash = "\\u005c";
+            final String newline = "\\u000a";
+            final String body = "// " + slash + newline + " private int direct;\n" + "// " + slash + "\\" + newline + " private int visible;\n" + "// " + slash
+                    + "\\\\" + newline + " private int hidden;\n" + "// " + slash + slash + "\\" + newline + " private int alsoHidden;";
+            final String source = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    builder("OrderHistory", body).generateCopyMethod(true).build());
+
+            assertTrue(source.contains(body), source);
+            assertTrue(source.contains("copy.direct = this.direct;"), source);
+            assertTrue(source.contains("copy.visible = this.visible;"), source);
+            assertFalse(source.contains("copy.hidden"), source);
+            assertFalse(source.contains("copy.alsoHidden"), source);
+            assertCompilesWithLombok(directory, "OrderHistory", source);
+        }
+
+        @Test
+        void aMalformedEscapeDoesNotHideTheNextDeclaration() {
+            final String body = "// incomplete \\uu00xz\nprivate int next;";
+            final String generated = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    builder("OrderHistory", body).generateCopyMethod(true).build());
+
+            assertTrue(generated.contains(body), generated);
+            assertTrue(generated.contains("copy.next = this.next;"), generated);
+        }
+
+        @Test
+        void aMalformedTranslatedDeclarationIsStillRejected() {
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, builder("OrderHistory", "private int a, \\u0031b;").build()));
+            assertTrue(failure.getMessage().contains("Cannot parse field declaration in additionalClassBodySource"), failure.getMessage());
+        }
+
+        @Test
+        void aConstantDelimitedByEscapedQuotesDropsAllArgsConstructorWithoutColumns(@TempDir final Path directory) throws IOException {
+            final String body = "private static final String S = " + QUOTE + "a; b" + QUOTE + ";";
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    builder("OrderHistory", body).excludedFields(List.of("id", "created_at", "status")).build());
+
+            assertFalse(code.contains("@AllArgsConstructor"), code);
+            assertCompilesWithLombok(directory, "OrderHistory", code);
+
+            final String withField = "private static final String S = \"x" + QUOTE + "; private int b; //\";";
+            final String fieldCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    builder("OrderHistory", withField).generateBuilder(true).excludedFields(List.of("id", "created_at", "status")).build());
+
+            assertTrue(fieldCode.contains("@AllArgsConstructor"), fieldCode);
+            assertCompilesWithLombok(directory, "OrderHistory", fieldCode);
+        }
+    }
+
+    // ---- Imports, header formatting, annotation parsing & field validation order ----
+
+    @Nested
+    class ImportsHeadersAndValidation {
+
+        private static final String ZWSP = "\u200B";
+
+        @BeforeEach
+        void setUpMetadata() throws SQLException {
+            setupFullGenerateEntityClassMock();
+        }
+
+        @Test
+        void classNamesToImport_skipsNullBlankAndIgnorableOnlyAndTrimsEntries() {
+            final EntityCodeConfig config = EntityCodeConfig.builder()
+                    .className("OrderHistory")
+                    .classNamesToImport(Arrays.asList(null, "", "   ", "\t\n", ZWSP, "  com.acme.User  ", "com.acme.User"))
+                    .build();
+
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+            assertFalse(code.contains("import ;"), code);
+            assertFalse(code.contains("import   "), code);
+            assertFalse(code.contains("User ;"), code);
+            assertEquals(1, countOccurrences(code, "import com.acme.User;"), code);
+        }
+
+        @Test
+        void classNamesToImport_paddedAndIgnorableEntriesStillTriggerCollisionAndCompetingFilter() {
+            final EntityCodeConfig paddedCollision = EntityCodeConfig.builder()
+                    .className("OrderHistory")
+                    .classNamesToImport(List.of("  com.acme.OrderHistory  "))
+                    .build();
+            assertTrue(
+                    assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, paddedCollision))
+                            .getMessage()
+                            .contains("collides with the imported type 'com.acme.OrderHistory'"));
+
+            final EntityCodeConfig spacedDotCollision = EntityCodeConfig.builder()
+                    .className("OrderHistory")
+                    .classNamesToImport(List.of("com.acme . OrderHistory"))
+                    .build();
+            assertTrue(assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, spacedDotCollision)).getMessage()
+                            .contains("collides with the imported type 'com.acme.OrderHistory'"));
+
+            final EntityCodeConfig staticTabImport = EntityCodeConfig.builder()
+                    .className("OrderHistory")
+                    .classNamesToImport(List.of("static\tcom.acme.Constants.OrderHistory"))
+                    .build();
+            final String staticCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, staticTabImport);
+            assertTrue(staticCode.contains("import static\tcom.acme.Constants.OrderHistory;"), staticCode);
+
+            final EntityCodeConfig competingWithIgnorable = EntityCodeConfig.builder()
+                    .className("OrderHistory")
+                    .classNamesToImport(List.of("  jakarta.persistence.Ta" + ZWSP + "ble  ", "javax.persistence . Co" + ZWSP + "lumn"))
+                    .build();
+            final String filteredCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, competingWithIgnorable);
+            assertTrue(filteredCode.contains("import com.landawn.abacus.annotation.Table;"), filteredCode);
+            assertFalse(filteredCode.contains("jakarta.persistence"), filteredCode);
+            assertFalse(filteredCode.contains("javax.persistence"), filteredCode);
+        }
+
+        @Test
+        void classNamesToImport_isSimpleNameImportedFromElsewhereHandlesSpaceAfterDot() {
+            final EntityCodeConfig config = EntityCodeConfig.builder()
+                    .className("OrderHistory")
+                    .readOnlyFields(List.of("status"))
+                    .classNamesToImport(List.of("com.acme. ReadOnly"))
+                    .build();
+
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+            assertTrue(code.contains("    @com.landawn.abacus.annotation.ReadOnly\n"), code);
+            assertFalse(code.contains("import com.landawn.abacus.annotation.ReadOnly;"), code);
+            assertTrue(code.contains("import com.acme. ReadOnly;"), code);
+        }
+
+        @Test
+        void classNamesToImport_deduplicatesAgainstLombokAndSelectedJavaxPersistenceImports() {
+            final EntityCodeConfig config = EntityCodeConfig.builder()
+                    .className("OrderHistory")
+                    .generateBuilder(true)
+                    .idFields(List.of("id"))
+                    .tableAnnotationClass(javax.persistence.Table.class)
+                    .columnAnnotationClass(javax.persistence.Column.class)
+                    .idAnnotationClass(javax.persistence.Id.class)
+                    .classNamesToImport(
+                            List.of("lombok.Data", "  lombok.Builder  ", "javax.persistence.Table", " javax.persistence.Column ", "javax.persistence.Id"))
+                    .build();
+
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+            assertEquals(1, countOccurrences(code, "import lombok.Data;"), code);
+            assertEquals(1, countOccurrences(code, "import lombok.Builder;"), code);
+            assertEquals(1, countOccurrences(code, "import javax.persistence.Table;"), code);
+            assertEquals(1, countOccurrences(code, "import javax.persistence.Column;"), code);
+            assertEquals(1, countOccurrences(code, "import javax.persistence.Id;"), code);
+
+            final EntityCodeConfig builderDisabled = EntityCodeConfig.builder()
+                    .className("OrderHistory")
+                    .generateBuilder(false)
+                    .classNamesToImport(List.of("lombok.Builder"))
+                    .build();
+            final String disabledCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, builderDisabled);
+            assertEquals(1, countOccurrences(disabledCode, "import lombok.Builder;"), disabledCode);
+        }
+
+        @Test
+        void annotationParsing_handlesCommentsAndTextBlocksInsideAnnotationNameAndArguments() {
+            final EntityCodeConfig obscuredByCommentedAnno = EntityCodeConfig.builder()
+                    .className("com")
+                    .fieldTypeConverter((table, field, col,
+                            type) -> "status".equals(field) ? "@com /* ( */ . /* c */ acme.MyAnno /* ( */ (value = /* ) */ \"\"\"\n ) \n\"\"\") String" : type)
+                    .build();
+            final IllegalArgumentException obscured = assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, obscuredByCommentedAnno));
+            assertTrue(obscured.getMessage().contains("obscures the package"), obscured.getMessage());
+
+            final EntityCodeConfig validCommentedAnno = EntityCodeConfig.builder()
+                    .className("com")
+                    .fieldTypeConverter((table, field, col,
+                            type) -> "status".equals(field) ? "@org /* ( */ .acme.Tag(/* ) */\n // )\n value = \"\"\"\n ) com.ignored \n\"\"\") String" : type)
+                    .build();
+            final String validCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, validCommentedAnno);
+            assertTrue(validCode.contains("private @org /* ( */ .acme.Tag("), validCode);
+
+            final EntityCodeConfig trailingLineComment = EntityCodeConfig.builder()
+                    .className("com")
+                    .fieldTypeConverter((table, field, col, type) -> "status".equals(field) ? "String @org.Tag // )" : type)
+                    .build();
+            assertTrue(JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, trailingLineComment).contains("String @org.Tag // ) status;"));
+
+            final EntityCodeConfig commentedLombokAnno = EntityCodeConfig.builder()
+                    .className("OrderHistory")
+                    .generateBuilder(true)
+                    .additionalClassBodySource("@/* c */ lombok /* ( */ . /* c */ Getter(lombok.AccessLevel.NONE) private Object Class;")
+                    .build();
+            assertTrue(JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, commentedLombokAnno).contains("private Object Class;"));
+        }
+
+        @Test
+        void javaUtilAutoImport_skipsMemberAfterParameterizedDotAndClassOrMemberTypeNames() {
+            final EntityCodeConfig qualifiedAfterGeneric = EntityCodeConfig.builder()
+                    .className("OrderHistory")
+                    .additionalClassBodySource("private Outer<List<String>>.Optional<Map<String, Integer>> field;")
+                    .build();
+            final String code1 = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, qualifiedAfterGeneric);
+            assertFalse(code1.contains("import java.util.Optional;"), code1);
+            assertTrue(code1.contains("import java.util.List;"), code1);
+            assertTrue(code1.contains("import java.util.Map;"), code1);
+
+            final EntityCodeConfig classNamedMap = EntityCodeConfig.builder()
+                    .className("Map")
+                    .additionalClassBodySource("public static class Inner<T> {}\nprivate Map.Inner<String> inner;")
+                    .build();
+            final String code2 = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, classNamedMap);
+            assertFalse(code2.contains("import java.util.Map;"), code2);
+            assertTrue(code2.contains("public class Map {"), code2);
+
+            final EntityCodeConfig nestedList = EntityCodeConfig.builder()
+                    .className("OrderHistory")
+                    .additionalClassBodySource("public static class List<T> {}\nprivate List<String> customList;")
+                    .build();
+            final String code3 = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, nestedList);
+            assertFalse(code3.contains("import java.util.List;"), code3);
+        }
+
+        @Test
+        void mapColumnClassName_mapsBlankConverterResultToObject() {
+            final EntityCodeConfig config = EntityCodeConfig.builder()
+                    .fieldTypeConverter((table, field, col, type) -> "status".equals(field) ? "   \t  " : type)
+                    .build();
+
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, config);
+
+            assertTrue(code.contains("private java.lang.Object status;"), code);
+        }
+
+        @Test
+        void generateEntityClass_validatesFieldNameBeforeDuplicateCheckAndTypeConverter() {
+            final AtomicInteger converterInvocations = new AtomicInteger();
+
+            final EntityCodeConfig invalidNameConfig = EntityCodeConfig.builder()
+                    .fieldNameConverter((table, col) -> "1bad")
+                    .fieldTypeConverter((table, field, col, type) -> {
+                        converterInvocations.incrementAndGet();
+                        return type;
+                    })
+                    .build();
+
+            final IllegalArgumentException ex1 = assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, invalidNameConfig));
+            assertTrue(ex1.getMessage().contains("is not a valid Java identifier"), ex1.getMessage());
+            assertEquals(0, converterInvocations.get());
+
+            final EntityCodeConfig nullNameConfig = EntityCodeConfig.builder()
+                    .fieldNameConverter((table, col) -> null)
+                    .fieldTypeConverter((table, field, col, type) -> {
+                        converterInvocations.incrementAndGet();
+                        return type;
+                    })
+                    .build();
+
+            final IllegalArgumentException ex2 = assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, nullNameConfig));
+            assertTrue(ex2.getMessage().contains("is not a valid Java identifier"), ex2.getMessage());
+            assertEquals(0, converterInvocations.get());
+
+            final EntityCodeConfig invalidWithPrivateType = EntityCodeConfig.builder()
+                    .packageName("com.other")
+                    .customFieldMappings(List.of(new FieldMapping("status", "class", TestEntity.class)))
+                    .build();
+            final IllegalArgumentException ex3 = assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, invalidWithPrivateType));
+            assertTrue(ex3.getMessage().contains("is not a valid Java identifier"), ex3.getMessage());
+        }
+
+        @Test
+        void generatedHeader_hasConsistentSingleBlankLineAfterPackageAcrossAllImportCombinations() {
+            final String javaxCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .packageName("com.example.entity")
+                            .tableAnnotationClass(javax.persistence.Table.class)
+                            .columnAnnotationClass(javax.persistence.Column.class)
+                            .build());
+            assertTrue(javaxCode.startsWith("package com.example.entity;\n\nimport javax.persistence."), javaxCode);
+
+            final String javaUtilCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder().packageName("com.example.entity").additionalClassBodySource("private List<String> tags;").build());
+            assertTrue(javaUtilCode.startsWith("package com.example.entity;\n\nimport java.util.List;\n\nimport com.landawn.abacus."), javaUtilCode);
+
+            final String requestedJakartaCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder().packageName("com.example.entity").classNamesToImport(List.of("jakarta.persistence.Entity")).build());
+            assertTrue(requestedJakartaCode.startsWith("package com.example.entity;\n\nimport com.landawn.abacus."), requestedJakartaCode);
+            assertFalse(requestedJakartaCode.contains("\n\n\n"), requestedJakartaCode);
+
+            final String jakartaCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .packageName("com.example.entity")
+                            .tableAnnotationClass(jakarta.persistence.Table.class)
+                            .columnAnnotationClass(jakarta.persistence.Column.class)
+                            .build());
+            assertTrue(jakartaCode.startsWith("package com.example.entity;\n\nimport jakarta.persistence."), jakartaCode);
+
+            final String unnamedCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder().className("OrderHistory").build());
+            assertTrue(unnamedCode.startsWith("import com.landawn.abacus."), unnamedCode);
+        }
+
+        @Test
+        void explicitIdImportStaysInTheBuiltInGroupWhenNoIdIsEmitted() {
+            final String abacusCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .packageName("com.example.entity")
+                            .className("OrderHistory")
+                            .classNamesToImport(List.of("com.landawn.abacus.annotation.Id", "com.acme.CustomType"))
+                            .build());
+            assertFalse(abacusCode.contains("    @Id\n"), abacusCode);
+            assertTrue(abacusCode.startsWith(
+                    "package com.example.entity;\n\n" + "import com.landawn.abacus.annotation.Column;\n" + "import com.landawn.abacus.annotation.Id;\n"
+                            + "import com.landawn.abacus.annotation.Table;\n\n" + "import com.acme.CustomType;\n\n" + "import lombok.AllArgsConstructor;\n"),
+                    abacusCode);
+            assertEquals(1, countOccurrences(abacusCode, "import com.landawn.abacus.annotation.Id;"), abacusCode);
+
+            final String jakartaCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .packageName("com.example.entity")
+                            .className("OrderHistory")
+                            .tableAnnotationClass(jakarta.persistence.Table.class)
+                            .columnAnnotationClass(jakarta.persistence.Column.class)
+                            .idAnnotationClass(jakarta.persistence.Id.class)
+                            .classNamesToImport(List.of("jakarta.persistence.Id", "com.acme.CustomType"))
+                            .build());
+            assertFalse(jakartaCode.contains("    @Id\n"), jakartaCode);
+            assertTrue(jakartaCode.startsWith("package com.example.entity;\n\nimport jakarta.persistence.Column;\nimport jakarta.persistence.Id;\n"
+                    + "import jakarta.persistence.Table;\n\nimport com.acme.CustomType;\n\nimport lombok.AllArgsConstructor;\n"), jakartaCode);
+            assertEquals(1, countOccurrences(jakartaCode, "import jakarta.persistence.Id;"), jakartaCode);
+
+            final String mixedFamilyCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .packageName("com.example.entity")
+                            .className("OrderHistory")
+                            .idAnnotationClass(jakarta.persistence.Id.class)
+                            .classNamesToImport(List.of("jakarta.persistence.Id"))
+                            .build());
+            assertTrue(mixedFamilyCode.startsWith("package com.example.entity;\n\nimport jakarta.persistence.Id;\n\n"
+                    + "import com.landawn.abacus.annotation.Column;\nimport com.landawn.abacus.annotation.Table;\n\nimport lombok.AllArgsConstructor;\n"),
+                    mixedFamilyCode);
+            assertEquals(1, countOccurrences(mixedFamilyCode, "import jakarta.persistence.Id;"), mixedFamilyCode);
         }
     }
 }

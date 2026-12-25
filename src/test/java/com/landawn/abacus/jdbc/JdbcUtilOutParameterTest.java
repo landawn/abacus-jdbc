@@ -490,4 +490,34 @@ class JdbcUtilOutParameterTest extends JdbcUtilTestSupport {
         verify(mockResultSet).close();
     }
 
+    @Test
+    void readOutParameter_doesNotCloseEchoedResultSetInput() throws Exception {
+        final java.sql.CallableStatement cstmt = mock(java.sql.CallableStatement.class);
+        final java.sql.ResultSet echoedRs = mock(java.sql.ResultSet.class);
+        final java.sql.ResultSetMetaData rsMeta = mock(java.sql.ResultSetMetaData.class);
+        when(echoedRs.getMetaData()).thenReturn(rsMeta);
+        when(rsMeta.getColumnCount()).thenReturn(1);
+        when(rsMeta.getColumnLabel(1)).thenReturn("v");
+        when(rsMeta.getColumnType(1)).thenReturn(Types.VARCHAR);
+        when(echoedRs.next()).thenReturn(true, false);
+        when(echoedRs.getObject(1)).thenReturn("hello");
+        when(cstmt.getObject(1)).thenReturn(echoedRs);
+
+        final OutParam outParam = new OutParam(1, null, Types.REF_CURSOR, null, 0);
+
+        final Dataset ds;
+        final Object previous = DaoImpl.BoundInputs.enter(new Object[] { echoedRs });
+        try {
+            DaoImpl.BoundInputs.observe(echoedRs);
+            final OutParamResult outResult = JdbcUtil.getOutParameters(cstmt, List.of(outParam));
+            ds = outResult.getOutParamValue(1);
+        } finally {
+            DaoImpl.BoundInputs.restore(previous);
+        }
+
+        assertEquals(1, ds.size());
+        assertEquals("hello", ds.get(0, 0));
+        verify(echoedRs, never()).close();
+    }
+
 }

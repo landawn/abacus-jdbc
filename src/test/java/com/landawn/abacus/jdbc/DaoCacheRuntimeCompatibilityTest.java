@@ -428,8 +428,8 @@ class DaoCacheRuntimeCompatibilityTest {
                     verifyJsonCacheKeyFallback();
                     verifyArgumentTypes(dao);
                     verifyChildLoaderEnums();
-                    DaoCacheBindingPrecisionTest.verifyBindingKeys(false);
-                    DaoCacheJsonComparatorTest.verifyNoKryoThreadScope();
+                    DaoCacheKeyAndFilterTest.verifyBindingKeys(false);
+                    DaoCacheJsonSerializationTest.verifyNoKryoThreadScope();
                 }
                 System.out.println("CACHE COMPATIBILITY PASSED: " + args[0]);
             }

@@ -9,15 +9,20 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verifyNoInteractions;
 
+import java.util.AbstractList;
 import java.util.List;
 import java.util.Map;
 
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
+import com.landawn.abacus.parser.ParserFactory;
 import com.landawn.abacus.util.Throwables;
 
 class JdbcUtilDaoCacheTest extends JdbcUtilTestSupport {
@@ -307,5 +312,104 @@ class JdbcUtilDaoCacheTest extends JdbcUtilTestSupport {
         assertTrue(JdbcUtil.class.getMethod("openDaoCacheOnCurrentThread", Jdbc.DaoCache.class).isAnnotationPresent(Deprecated.class));
         assertTrue(JdbcUtil.class.getMethod("closeDaoCacheOnCurrentThread").isAnnotationPresent(Deprecated.class));
         assertFalse(JdbcUtil.class.getMethod("openDaoCacheScope").isAnnotationPresent(Deprecated.class));
+    }
+
+    @Test
+    public void testCreateCacheKey_NullArgsEqualsEmptyArgs() {
+        final com.landawn.abacus.logging.Logger daoLogger = com.landawn.abacus.logging.LoggerFactory.getLogger(JdbcUtilDaoCacheTest.class);
+        final String keyWithNullArgs = JdbcUtil.createCacheKey("user_account", "UserDao.list", "TestDao@1", null, daoLogger);
+        final String keyWithEmptyArgs = JdbcUtil.createCacheKey("user_account", "UserDao.list", "TestDao@1", new Object[0], daoLogger);
+
+        assertNotNull(keyWithNullArgs);
+        assertEquals(keyWithEmptyArgs, keyWithNullArgs);
+        assertTrue(keyWithNullArgs.startsWith("UserDao.list" + JdbcUtil.CACHE_KEY_SEPARATOR + "user_account" + JdbcUtil.CACHE_KEY_SEPARATOR));
+    }
+
+    @Test
+    public void testCreateCacheKey_DistinctArgsDistinctKeys() {
+        final com.landawn.abacus.logging.Logger daoLogger = com.landawn.abacus.logging.LoggerFactory.getLogger(JdbcUtilDaoCacheTest.class);
+        final String keyA = JdbcUtil.createCacheKey("user_account", "UserDao.find", "TestDao@1", new Object[] { "Alice", 1 }, daoLogger);
+        final String keyB = JdbcUtil.createCacheKey("user_account", "UserDao.find", "TestDao@1", new Object[] { "Bob", 1 }, daoLogger);
+        final String keyC = JdbcUtil.createCacheKey("user_account", "UserDao.find", "TestDao@1", new Object[] { "Alice", 2 }, daoLogger);
+        final String keyD = JdbcUtil.createCacheKey("user_account", "UserDao.find", "TestDao@1", new Object[] { "Alice", 1, java.util.List.of(1, 2) },
+                daoLogger);
+
+        assertNotNull(keyA);
+        assertNotNull(keyB);
+        assertNotNull(keyC);
+        assertNotNull(keyD);
+        org.junit.jupiter.api.Assertions.assertNotEquals(keyA, keyB);
+        org.junit.jupiter.api.Assertions.assertNotEquals(keyA, keyC);
+        org.junit.jupiter.api.Assertions.assertNotEquals(keyA, keyD);
+    }
+
+    @Test
+    public void testCreateCacheKey_Repeatable() {
+        final com.landawn.abacus.logging.Logger daoLogger = com.landawn.abacus.logging.LoggerFactory.getLogger(JdbcUtilDaoCacheTest.class);
+        final Object[] args = { "Alice", 1, java.util.List.of(1, 2) };
+        final String first = JdbcUtil.createCacheKey("user_account", "UserDao.list", "TestDao@1", args, daoLogger);
+        final String second = JdbcUtil.createCacheKey("user_account", "UserDao.list", "TestDao@1", args, daoLogger);
+
+        assertNotNull(first);
+        assertEquals(first, second);
+    }
+
+    @Test
+    void createCacheKey_catchesLinkageErrorAndUndeclaredCheckedThrowableButPropagatesAssertionError() {
+        final Logger log = LoggerFactory.getLogger(JdbcUtilDaoCacheTest.class);
+
+        // Disable Kryo availability so JdbcUtil.createCacheKey exercises the JSON key-collection and serialization catch blocks.
+        try (MockedStatic<ParserFactory> pf = mockStatic(ParserFactory.class, CALLS_REAL_METHODS)) {
+            pf.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
+
+            final List<Object> linkageArg = new AbstractList<>() {
+                @Override
+                public int size() {
+                    return 1;
+                }
+
+                @Override
+                public Object get(final int index) {
+                    throw new NoSuchMethodError("optional-method-missing");
+                }
+            };
+            assertNull(JdbcUtil.createCacheKey("t", "Dao.find", "dao1", new Object[] { linkageArg }, log));
+
+            final List<Object> interruptedArg = new AbstractList<>() {
+                @Override
+                public int size() {
+                    return 1;
+                }
+
+                @Override
+                public Object get(final int index) {
+                    return sneakyThrow(new InterruptedException("cache-key-interrupted"));
+                }
+            };
+            assertNull(JdbcUtil.createCacheKey("t", "Dao.find", "dao1", new Object[] { interruptedArg }, log));
+            assertTrue(Thread.interrupted(), "interrupt flag must be restored when createCacheKey catches sneaky InterruptedException");
+
+            final AssertionError assertionError = new AssertionError("cache-key-assertion");
+            final List<Object> errorArg = new AbstractList<>() {
+                @Override
+                public int size() {
+                    return 1;
+                }
+
+                @Override
+                public Object get(final int index) {
+                    throw assertionError;
+                }
+            };
+            assertSame(assertionError,
+                    assertThrows(AssertionError.class, () -> JdbcUtil.createCacheKey("t", "Dao.find", "dao1", new Object[] { errorArg }, log)));
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable, R> R sneakyThrow(final Throwable t) throws E {
+        throw (E) t;
     }
 }

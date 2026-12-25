@@ -2,12 +2,17 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -15,26 +20,49 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.sql.Array;
+import java.sql.Blob;
+import java.sql.CallableStatement;
+import java.sql.Clob;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
+import java.sql.Date;
+import java.sql.NClob;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
+import java.sql.SQLClientInfoException;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.sql.SQLWarning;
+import java.sql.SQLXML;
+import java.sql.Savepoint;
+import java.sql.Statement;
+import java.sql.Struct;
+import java.sql.Timestamp;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
+import java.util.Properties;
+import java.util.concurrent.Executor;
+import java.util.stream.Stream;
 
 import javax.sql.DataSource;
 
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Answers;
 import org.mockito.Mockito;
+import org.mockito.stubbing.Answer;
 import org.springframework.jdbc.datasource.ConnectionHolder;
 import org.springframework.jdbc.datasource.ConnectionProxy;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
@@ -822,62 +850,6 @@ class DataTransferCopyTest extends DataTransferUtilTestSupport {
         }
     }
 
-    // Regression: copy(srcConn, tgtConn, srcTable, tgtTable, batchSize) previously generated the
-    // SELECT and INSERT independently from source/target metadata. When the two schemas had the
-    // same column SET but a different declaration ORDER, positional setObject(i,...) silently
-    // swapped values between columns. The fix derives the column list once from the source and
-    // uses it for both SQL statements.
-    @Tag("integration")
-    @Test
-    public void testCopy_AlignsInsertColumnOrderToSourceForAllColumnOverloads() throws Exception {
-        // Two in-memory H2 datasources with the same table but different column declaration orders.
-        final DataSource srcDs = JdbcUtil.createHikariDataSource("jdbc:h2:mem:copy_src_order;DB_CLOSE_DELAY=-1", "sa", "");
-        final DataSource tgtDs = JdbcUtil.createHikariDataSource("jdbc:h2:mem:copy_tgt_order;DB_CLOSE_DELAY=-1", "sa", "");
-
-        try {
-            try (Connection conn = srcDs.getConnection();
-                 java.sql.Statement st = conn.createStatement()) {
-                st.execute("CREATE TABLE T_ORDER (a INT, b INT, c INT)");
-                st.execute("INSERT INTO T_ORDER (a, b, c) VALUES (10, 20, 30)");
-            }
-            // Target has the SAME columns in REVERSE order: c, b, a
-            try (Connection conn = tgtDs.getConnection();
-                 java.sql.Statement st = conn.createStatement()) {
-                st.execute("CREATE TABLE T_ORDER (c INT, b INT, a INT)");
-            }
-
-            // Exercise the direct all-column overload and the selected-column overload's documented
-            // null/empty aliases. All three must derive one shared order from the source metadata.
-            for (int mode = 0; mode < 3; mode++) {
-                try (Connection conn = tgtDs.getConnection();
-                     java.sql.Statement st = conn.createStatement()) {
-                    st.executeUpdate("DELETE FROM T_ORDER");
-                }
-
-                try (Connection srcConn = srcDs.getConnection();
-                     Connection tgtConn = tgtDs.getConnection()) {
-                    final long copied = mode == 0 ? DataTransferUtil.copy(srcConn, tgtConn, "T_ORDER", "T_ORDER", 10)
-                            : DataTransferUtil.copy(srcConn, tgtConn, "T_ORDER", "T_ORDER", mode == 1 ? null : List.of(), 10);
-                    assertEquals(1L, copied);
-                }
-
-                // The target row must hold (a=10, b=20, c=30) matching the source. Before the fix,
-                // positional binding into the target's (c, b, a) order swapped a and c.
-                try (Connection conn = tgtDs.getConnection();
-                     java.sql.Statement st = conn.createStatement();
-                     ResultSet rs = st.executeQuery("SELECT a, b, c FROM T_ORDER")) {
-                    assertTrue(rs.next());
-                    assertEquals(10, rs.getInt("a"), "column 'a' must hold the source value 10, not the swapped 30");
-                    assertEquals(20, rs.getInt("b"));
-                    assertEquals(30, rs.getInt("c"), "column 'c' must hold the source value 30, not the swapped 10");
-                }
-            }
-        } finally {
-            ((com.zaxxer.hikari.HikariDataSource) srcDs).close();
-            ((com.zaxxer.hikari.HikariDataSource) tgtDs).close();
-        }
-    }
-
     @Test
     public void testCopyWithSelectedColumnsRejectsNamesRequiringQuoting() throws SQLException {
         final Connection targetConnection = mock(Connection.class);
@@ -890,8 +862,28 @@ class DataTransferCopyTest extends DataTransferUtilTestSupport {
         verify(targetConnection, never()).prepareStatement(anyString());
     }
 
-    @Test
-    public void testCopyWithSelectedColumnsRejectsIdentifiersStartingWithDigit() throws SQLException {
+    static Stream<Arguments> unquotableCopyIdentifiers() {
+        return Stream.of(
+                // Identifiers starting with a digit
+                Arguments.of("2024_source", "target_table", "total"), Arguments.of("source_table", "2024_target", "total"),
+                Arguments.of("source_table", "target_table", "2024_total"),
+                // Non-simple qualified table parts
+                Arguments.of("sales.source-table", "archive.target_table", "created_date"),
+                Arguments.of("sales.source_table", "archive.target-table", "created_date"),
+                // Quoted dots within single identifier
+                Arguments.of("\"sales.source-table\"", "target_table", "created_date"),
+                Arguments.of("source_table", "\"archive.target-table\"", "created_date"),
+                // Embedded quotes
+                Arguments.of("source_table", "target_table", "created\"date"), Arguments.of("source_table", "\"archive\"\"target\"", "created_date"),
+                // Explicit delimiters on simple identifier parts
+                Arguments.of("sales.\"MixedSource\"", "archive.target_table", "column_name"),
+                Arguments.of("sales.source_table", "archive.\"MixedTarget\"", "column_name"),
+                Arguments.of("sales.source_table", "archive.target_table", "\"MixedColumn\""));
+    }
+
+    @ParameterizedTest(name = "source={0}, target={1}, column={2}")
+    @MethodSource("unquotableCopyIdentifiers")
+    void copyWithSelectedColumnsRejectsUnquotableIdentifiers(final String sourceTable, final String targetTable, final String column) throws SQLException {
         final Connection targetConnection = mock(Connection.class);
         final DatabaseMetaData targetDatabaseMetaData = mock(DatabaseMetaData.class);
 
@@ -900,89 +892,7 @@ class DataTransferCopyTest extends DataTransferUtilTestSupport {
         when(targetDatabaseMetaData.getIdentifierQuoteString()).thenReturn("\"");
         when(targetDatabaseMetaData.getDatabaseProductVersion()).thenReturn("16");
 
-        assertThrows(IllegalArgumentException.class,
-                () -> DataTransferUtil.copy(mockConnection, targetConnection, "2024_source", "target_table", List.of("total")));
-        assertThrows(IllegalArgumentException.class,
-                () -> DataTransferUtil.copy(mockConnection, targetConnection, "source_table", "2024_target", List.of("total")));
-        assertThrows(IllegalArgumentException.class,
-                () -> DataTransferUtil.copy(mockConnection, targetConnection, "source_table", "target_table", List.of("2024_total")));
-
-        verify(mockConnection, never()).prepareStatement(anyString(), anyInt(), anyInt());
-        verify(targetConnection, never()).prepareStatement(anyString());
-    }
-
-    @Test
-    public void testCopyWithSelectedColumnsRejectsNonSimpleQualifiedTableParts() throws SQLException {
-        final Connection targetConnection = mock(Connection.class);
-        final DatabaseMetaData targetDatabaseMetaData = mock(DatabaseMetaData.class);
-
-        when(targetConnection.getMetaData()).thenReturn(targetDatabaseMetaData);
-        when(targetDatabaseMetaData.getDatabaseProductName()).thenReturn("PostgreSQL");
-        when(targetDatabaseMetaData.getIdentifierQuoteString()).thenReturn("\"");
-        when(targetDatabaseMetaData.getDatabaseProductVersion()).thenReturn("16");
-
-        assertThrows(IllegalArgumentException.class,
-                () -> DataTransferUtil.copy(mockConnection, targetConnection, "sales.source-table", "archive.target_table", List.of("created_date")));
-        assertThrows(IllegalArgumentException.class,
-                () -> DataTransferUtil.copy(mockConnection, targetConnection, "sales.source_table", "archive.target-table", List.of("created_date")));
-
-        verify(mockConnection, never()).prepareStatement(anyString(), anyInt(), anyInt());
-        verify(targetConnection, never()).prepareStatement(anyString());
-    }
-
-    @Test
-    public void testCopyWithSelectedColumnsRejectsQuotedDotsWithinSingleIdentifier() throws SQLException {
-        final Connection targetConnection = mock(Connection.class);
-        final DatabaseMetaData targetDatabaseMetaData = mock(DatabaseMetaData.class);
-
-        when(targetConnection.getMetaData()).thenReturn(targetDatabaseMetaData);
-        when(targetDatabaseMetaData.getDatabaseProductName()).thenReturn("PostgreSQL");
-        when(targetDatabaseMetaData.getIdentifierQuoteString()).thenReturn("\"");
-        when(targetDatabaseMetaData.getDatabaseProductVersion()).thenReturn("16");
-
-        assertThrows(IllegalArgumentException.class,
-                () -> DataTransferUtil.copy(mockConnection, targetConnection, "\"sales.source-table\"", "target_table", List.of("created_date")));
-        assertThrows(IllegalArgumentException.class,
-                () -> DataTransferUtil.copy(mockConnection, targetConnection, "source_table", "\"archive.target-table\"", List.of("created_date")));
-
-        verify(mockConnection, never()).prepareStatement(anyString(), anyInt(), anyInt());
-        verify(targetConnection, never()).prepareStatement(anyString());
-    }
-
-    @Test
-    public void testCopyWithSelectedColumnsRejectsEmbeddedQuotesInIdentifiers() throws SQLException {
-        final Connection targetConnection = mock(Connection.class);
-        final DatabaseMetaData targetDatabaseMetaData = mock(DatabaseMetaData.class);
-
-        when(targetConnection.getMetaData()).thenReturn(targetDatabaseMetaData);
-        when(targetDatabaseMetaData.getDatabaseProductName()).thenReturn("PostgreSQL");
-        when(targetDatabaseMetaData.getIdentifierQuoteString()).thenReturn("\"");
-        when(targetDatabaseMetaData.getDatabaseProductVersion()).thenReturn("16");
-
-        assertThrows(IllegalArgumentException.class,
-                () -> DataTransferUtil.copy(mockConnection, targetConnection, "source_table", "target_table", List.of("created\"date")));
-        assertThrows(IllegalArgumentException.class,
-                () -> DataTransferUtil.copy(mockConnection, targetConnection, "source_table", "\"archive\"\"target\"", List.of("created_date")));
-
-        verify(mockConnection, never()).prepareStatement(anyString(), anyInt(), anyInt());
-        verify(targetConnection, never()).prepareStatement(anyString());
-    }
-
-    @Test
-    public void testCopyWithSelectedColumnsRejectsExplicitDelimitersOnSimpleIdentifierParts() throws Exception {
-        final Connection targetConnection = mock(Connection.class);
-        final DatabaseMetaData targetMetadata = mock(DatabaseMetaData.class);
-
-        when(targetConnection.getMetaData()).thenReturn(targetMetadata);
-        when(targetMetadata.getDatabaseProductName()).thenReturn("PostgreSQL");
-        when(targetMetadata.getIdentifierQuoteString()).thenReturn("\"");
-        when(targetMetadata.getDatabaseProductVersion()).thenReturn("16");
-        assertThrows(IllegalArgumentException.class,
-                () -> DataTransferUtil.copy(mockConnection, targetConnection, "sales.\"MixedSource\"", "archive.target_table", List.of("column_name")));
-        assertThrows(IllegalArgumentException.class,
-                () -> DataTransferUtil.copy(mockConnection, targetConnection, "sales.source_table", "archive.\"MixedTarget\"", List.of("column_name")));
-        assertThrows(IllegalArgumentException.class,
-                () -> DataTransferUtil.copy(mockConnection, targetConnection, "sales.source_table", "archive.target_table", List.of("\"MixedColumn\"")));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.copy(mockConnection, targetConnection, sourceTable, targetTable, List.of(column)));
 
         verify(mockConnection, never()).prepareStatement(anyString(), anyInt(), anyInt());
         verify(targetConnection, never()).prepareStatement(anyString());
@@ -1135,5 +1045,854 @@ class DataTransferCopyTest extends DataTransferUtilTestSupport {
         verify(mockDataSource, never()).getConnection();
         verify(targetDs, never()).getConnection();
         verifyNoInteractions(mockConnection, targetConn);
+    }
+
+    // ===== Table Copy SQL Generation, Metadata Probing & Savepoints =====
+
+    @Test
+    public void testCopyAllColumnsTable_ProbesMetadataOnceAndRejectsZeroColumns() throws Exception {
+        final Connection sourceConn = mock(Connection.class);
+        final Connection targetConn = mock(Connection.class);
+        final DatabaseMetaData sourceMd = mock(DatabaseMetaData.class);
+        final DatabaseMetaData targetMd = mock(DatabaseMetaData.class);
+        when(sourceConn.getMetaData()).thenReturn(sourceMd);
+        when(targetConn.getMetaData()).thenReturn(targetMd);
+        when(sourceMd.getDatabaseProductName()).thenReturn("H2");
+        when(sourceMd.getIdentifierQuoteString()).thenReturn("\"");
+        when(sourceMd.getDatabaseProductVersion()).thenReturn("2.2");
+        when(targetMd.getDatabaseProductName()).thenReturn("H2");
+        when(targetMd.getIdentifierQuoteString()).thenReturn("\"");
+        when(targetMd.getDatabaseProductVersion()).thenReturn("2.2");
+
+        final PreparedStatement probeStmt = mock(PreparedStatement.class);
+        final ResultSet probeRs = mock(ResultSet.class);
+        final ResultSetMetaData probeRsMd = mock(ResultSetMetaData.class);
+        when(sourceConn.prepareStatement("SELECT * FROM src_tbl WHERE 1 > 2")).thenReturn(probeStmt);
+        when(probeStmt.executeQuery()).thenReturn(probeRs);
+        when(probeRs.getMetaData()).thenReturn(probeRsMd);
+        when(probeRsMd.getColumnCount()).thenReturn(2);
+        when(probeRsMd.getColumnLabel(1)).thenReturn("id");
+        when(probeRsMd.getColumnLabel(2)).thenReturn("name");
+
+        final PreparedStatement selectStmt = mock(PreparedStatement.class);
+        final ResultSet selectRs = mock(ResultSet.class);
+        when(sourceConn.prepareStatement("SELECT id, name FROM src_tbl", ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)).thenReturn(selectStmt);
+        when(selectStmt.executeQuery()).thenReturn(selectRs);
+        when(selectRs.next()).thenReturn(false);
+
+        final PreparedStatement insertStmt = mock(PreparedStatement.class);
+        when(targetConn.prepareStatement("INSERT INTO dst_tbl(id, name) VALUES (?, ?)")).thenReturn(insertStmt);
+
+        final long copied = DataTransferUtil.copy(sourceConn, targetConn, "src_tbl", "dst_tbl");
+        assertEquals(0L, copied);
+        verify(sourceConn, times(1)).prepareStatement("SELECT * FROM src_tbl WHERE 1 > 2");
+
+        when(probeRsMd.getColumnCount()).thenReturn(0);
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.copy(sourceConn, targetConn, "src_tbl", "dst_tbl"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void copy_usesEachDriversQuotesAndPreservesExactColumnNames(final boolean explicitColumns) throws SQLException {
+        final Connection targetConnection = mock(Connection.class);
+        final DatabaseMetaData targetMetaData = mock(DatabaseMetaData.class);
+        final PreparedStatement insert = mock(PreparedStatement.class);
+        when(targetConnection.getMetaData()).thenReturn(targetMetaData);
+        when(targetConnection.prepareStatement(anyString())).thenReturn(insert);
+        when(targetMetaData.getDatabaseProductName()).thenReturn("H2");
+        when(targetMetaData.getDatabaseProductVersion()).thenReturn("8");
+        when(targetMetaData.getIdentifierQuoteString()).thenReturn("\"");
+        when(targetMetaData.storesUpperCaseIdentifiers()).thenReturn(true);
+        when(mockDatabaseMetaData.storesLowerCaseIdentifiers()).thenReturn(true);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("ordinary");
+        when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("MixedCase");
+
+        try (var policy = mockStatic(SqlIdentifierUtil.class, Answers.CALLS_REAL_METHODS)) {
+            policy.when(SqlIdentifierUtil::isIdentifierQuotingEnabled).thenReturn(true);
+            final List<String> columns = explicitColumns ? List.of("ordinary", "\"MixedCase\"") : List.of();
+            assertEquals(0, DataTransferUtil.copyTable(mockConnection, "app.\"source-items\"").columns(columns).to(targetConnection, "app.\"archive-items\""));
+            final String select = explicitColumns ? "ordinary, `MixedCase`" : "`ordinary`, `MixedCase`";
+            final String values = explicitColumns ? "ordinary, \"MixedCase\"" : "\"ORDINARY\", \"MixedCase\"";
+            verify(mockConnection).prepareStatement("SELECT " + select + " FROM app.`source-items`", ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
+            verify(targetConnection).prepareStatement("INSERT INTO app.\"archive-items\"(" + values + ") VALUES (?, ?)");
+            verify(insert).close();
+        }
+    }
+
+    private void assertTableCopyMetadataFailure(final Connection targetConnection, final SQLException metadataFailure, final Executable copy)
+            throws SQLException {
+        final UncheckedSQLException failure = assertThrows(UncheckedSQLException.class, copy);
+
+        assertSame(metadataFailure, failure.getCause());
+        verify(targetConnection, never()).prepareStatement(anyString());
+        verify(targetConnection, never()).prepareStatement(anyString(), anyInt(), anyInt());
+        verify(mockPreparedStatement, atLeastOnce()).close();
+    }
+
+    private Connection newMySqlTargetConnection(final DatabaseMetaData targetMetaData) throws SQLException {
+        final Connection targetConnection = mock(Connection.class);
+        when(targetConnection.getMetaData()).thenReturn(targetMetaData);
+        when(targetMetaData.getDatabaseProductName()).thenReturn("MySQL");
+        when(targetMetaData.getDatabaseProductVersion()).thenReturn("8");
+        when(targetMetaData.getIdentifierQuoteString()).thenReturn("`");
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("col1");
+        return targetConnection;
+    }
+
+    @Test
+    void targetIdentifierCaseFailureIsUncheckedForConnectionCopies() throws SQLException {
+        final DatabaseMetaData targetMetaData = mock(DatabaseMetaData.class);
+        final Connection targetConnection = newMySqlTargetConnection(targetMetaData);
+        final SQLException metadataFailure = new SQLException("metadata unavailable");
+        when(targetMetaData.storesUpperCaseIdentifiers()).thenThrow(metadataFailure);
+
+        assertTableCopyMetadataFailure(targetConnection, metadataFailure,
+                () -> DataTransferUtil.copy(mockConnection, targetConnection, "source_table", "target_table"));
+        assertTableCopyMetadataFailure(targetConnection, metadataFailure, () -> DataTransferUtil.copy(mockConnection, targetConnection, "source_table"));
+        assertTableCopyMetadataFailure(targetConnection, metadataFailure,
+                () -> DataTransferUtil.copyTable(mockConnection, "source_table").to(targetConnection, "target_table"));
+        assertTableCopyMetadataFailure(targetConnection, metadataFailure,
+                () -> DataTransferUtil.copyTable(mockConnection, "source_table").batchSize(10).to(targetConnection, "target_table"));
+    }
+
+    @Test
+    void sourceIdentifierCaseFailureIsUnchecked() throws SQLException {
+        final DatabaseMetaData targetMetaData = mock(DatabaseMetaData.class);
+        final Connection targetConnection = newMySqlTargetConnection(targetMetaData);
+        final SQLException metadataFailure = new SQLException("metadata unavailable");
+        when(mockDatabaseMetaData.storesLowerCaseIdentifiers()).thenThrow(metadataFailure);
+
+        assertTableCopyMetadataFailure(targetConnection, metadataFailure,
+                () -> DataTransferUtil.copy(mockConnection, targetConnection, "source_table", "target_table"));
+    }
+
+    @Test
+    void targetIdentifierCaseFailureIsUncheckedForDataSourceCopies() throws SQLException {
+        final DatabaseMetaData targetMetaData = mock(DatabaseMetaData.class);
+        final Connection targetConnection = newMySqlTargetConnection(targetMetaData);
+        final DataSource targetDataSource = mock(DataSource.class);
+        when(targetDataSource.getConnection()).thenReturn(targetConnection);
+        final SQLException metadataFailure = new SQLException("metadata unavailable");
+        when(targetMetaData.storesUpperCaseIdentifiers()).thenThrow(metadataFailure);
+
+        assertTableCopyMetadataFailure(targetConnection, metadataFailure,
+                () -> DataTransferUtil.copy(mockDataSource, targetDataSource, "source_table", "target_table"));
+        assertTableCopyMetadataFailure(targetConnection, metadataFailure,
+                () -> DataTransferUtil.copyTable(mockDataSource, "source_table").to(targetDataSource, "target_table"));
+        verify(mockConnection, atLeastOnce()).close();
+        verify(targetConnection, atLeastOnce()).close();
+    }
+
+    @Test
+    void sourceProbeFailureIsUnchecked() throws SQLException {
+        final DatabaseMetaData targetMetaData = mock(DatabaseMetaData.class);
+        final Connection targetConnection = newMySqlTargetConnection(targetMetaData);
+        final SQLException metadataFailure = new SQLException("metadata unavailable");
+        when(mockPreparedStatement.executeQuery()).thenThrow(metadataFailure);
+
+        assertTableCopyMetadataFailure(targetConnection, metadataFailure,
+                () -> DataTransferUtil.copy(mockConnection, targetConnection, "source_table", "target_table"));
+        assertTableCopyMetadataFailure(targetConnection, metadataFailure,
+                () -> DataTransferUtil.copyTable(mockConnection, "source_table").to(targetConnection, "target_table"));
+    }
+
+    @Test
+    void sourceTableWithoutColumnsIsRejected() throws SQLException {
+        final DatabaseMetaData targetMetaData = mock(DatabaseMetaData.class);
+        final Connection targetConnection = newMySqlTargetConnection(targetMetaData);
+        final DataSource targetDataSource = mock(DataSource.class);
+        when(targetDataSource.getConnection()).thenReturn(targetConnection);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(0);
+
+        for (final Executable copy : new Executable[] { () -> DataTransferUtil.copy(mockConnection, targetConnection, "source_table", "target_table"),
+                () -> DataTransferUtil.copy(mockConnection, targetConnection, "source_table", "target_table", 10),
+                () -> DataTransferUtil.copyTable(mockConnection, "source_table").to(targetConnection, "target_table"),
+                () -> DataTransferUtil.copy(mockDataSource, targetDataSource, "source_table", "target_table"),
+                () -> DataTransferUtil.copyTable(mockDataSource, "source_table").to(targetDataSource, "target_table") }) {
+            assertEquals("No column found in table: source_table", assertThrows(IllegalArgumentException.class, copy).getMessage());
+        }
+
+        verify(targetConnection, never()).prepareStatement(anyString());
+    }
+
+    @Test
+    void tableCopyProbeDistinguishesNullResultSetAndNullMetadataFromZeroColumns() throws SQLException {
+        final Connection targetConn = mock(Connection.class);
+
+        final Connection nullRsConn = mock(Connection.class);
+        final PreparedStatement nullRsStmt = mock(PreparedStatement.class);
+        when(nullRsConn.prepareStatement(anyString())).thenReturn(nullRsStmt);
+        when(nullRsStmt.executeQuery()).thenReturn(null);
+        final UncheckedSQLException nullRsError = assertThrows(UncheckedSQLException.class, () -> DataTransferUtil.copy(nullRsConn, targetConn, "src", "dst"));
+        assertInstanceOf(SQLException.class, nullRsError.getCause());
+
+        final Connection nullMetaConn = mock(Connection.class);
+        final PreparedStatement nullMetaStmt = mock(PreparedStatement.class);
+        final ResultSet nullMetaRs = mock(ResultSet.class);
+        when(nullMetaConn.prepareStatement(anyString())).thenReturn(nullMetaStmt);
+        when(nullMetaStmt.executeQuery()).thenReturn(nullMetaRs);
+        when(nullMetaRs.getMetaData()).thenReturn(null);
+        final UncheckedSQLException nullMetaError = assertThrows(UncheckedSQLException.class,
+                () -> DataTransferUtil.copy(nullMetaConn, targetConn, "src", "dst"));
+        assertInstanceOf(SQLException.class, nullMetaError.getCause());
+
+        final Connection zeroColConn = mock(Connection.class);
+        final PreparedStatement zeroColStmt = mock(PreparedStatement.class);
+        final ResultSet zeroColRs = mock(ResultSet.class);
+        final ResultSetMetaData zeroColMeta = mock(ResultSetMetaData.class);
+        when(zeroColConn.prepareStatement(anyString())).thenReturn(zeroColStmt);
+        when(zeroColStmt.executeQuery()).thenReturn(zeroColRs);
+        when(zeroColRs.getMetaData()).thenReturn(zeroColMeta);
+        when(zeroColMeta.getColumnCount()).thenReturn(0);
+        final IllegalArgumentException zeroColError = assertThrows(IllegalArgumentException.class,
+                () -> DataTransferUtil.copy(zeroColConn, targetConn, "src", "dst"));
+        assertEquals("No column found in table: src", zeroColError.getMessage());
+    }
+
+    private static String invokeSqlGenerator(final String name, final Connection conn, final String tableName, final Collection<String> columns)
+            throws Throwable {
+        final Method generator = DataTransferUtil.class.getDeclaredMethod(name, Connection.class, String.class, Collection.class);
+        generator.setAccessible(true);
+
+        try {
+            return (String) generator.invoke(null, conn, tableName, columns);
+        } catch (final InvocationTargetException e) {
+            throw e.getCause();
+        }
+    }
+
+    @Test
+    void sqlGeneratorsWithColumnsRejectANullTableNameWithIllegalArgumentException() {
+        for (final String generator : List.of("generateSelectSql", "generateInsertSql")) {
+            assertThrows(IllegalArgumentException.class, () -> invokeSqlGenerator(generator, mockConnection, null, List.of("col1")), generator);
+            assertThrows(IllegalArgumentException.class, () -> invokeSqlGenerator(generator, mockConnection, " ", List.of("col1")), generator);
+        }
+    }
+
+    @Test
+    void sqlGeneratorsWithColumnsRenderTheTableName() throws Throwable {
+        assertEquals("SELECT col1, col2 FROM db.source_table",
+                invokeSqlGenerator("generateSelectSql", mockConnection, "db.source_table", List.of("col1", "col2")));
+        assertEquals("INSERT INTO db.target_table(col1, col2) VALUES (?, ?)",
+                invokeSqlGenerator("generateInsertSql", mockConnection, "db.target_table", List.of("col1", "col2")));
+    }
+
+    @Test
+    void sqlGenerators_rejectEmptyColumnsAndRenderMultiColumnSqlCleanly() throws Throwable {
+        assertEquals("SELECT id, name, amount FROM src_tbl",
+                invokeSqlGenerator("generateSelectSql", mockConnection, "src_tbl", List.of("id", "name", "amount")));
+        assertEquals("INSERT INTO dst_tbl(id, name, amount) VALUES (?, ?, ?)",
+                invokeSqlGenerator("generateInsertSql", mockConnection, "dst_tbl", List.of("id", "name", "amount")));
+
+        assertThrows(IllegalArgumentException.class, () -> invokeSqlGenerator("generateSelectSql", mockConnection, "src_tbl", List.of()));
+        assertThrows(IllegalArgumentException.class, () -> invokeSqlGenerator("generateInsertSql", mockConnection, "dst_tbl", List.of()));
+    }
+
+    @Test
+    void copyTable_postgreSqlProbeFailureRollsBackToSavepointAndReleasesIt() throws Exception {
+        final Connection sourceConn = mock(Connection.class);
+        final Connection targetConn = mock(Connection.class);
+        final DatabaseMetaData sourceMd = mock(DatabaseMetaData.class);
+        final Savepoint savepoint = mock(Savepoint.class);
+        final PreparedStatement probeStmt = mock(PreparedStatement.class);
+        final SQLException missingTable = new SQLException("relation \"missing_tbl\" does not exist", "42P01");
+
+        when(sourceConn.getMetaData()).thenReturn(sourceMd);
+        when(sourceMd.getDatabaseProductName()).thenReturn("PostgreSQL");
+        when(sourceConn.getAutoCommit()).thenReturn(false);
+        when(sourceConn.setSavepoint()).thenReturn(savepoint);
+        when(sourceConn.prepareStatement("SELECT * FROM missing_tbl WHERE 1 > 2")).thenReturn(probeStmt);
+        when(probeStmt.executeQuery()).thenThrow(missingTable);
+
+        final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class,
+                () -> DataTransferUtil.copyTable(sourceConn, "missing_tbl").to(targetConn, "dst_tbl"));
+
+        assertSame(missingTable, thrown.getCause());
+        verify(sourceConn).setSavepoint();
+        verify(sourceConn).rollback(savepoint);
+        verify(sourceConn).releaseSavepoint(savepoint);
+        verify(probeStmt).close();
+        verifyNoInteractions(targetConn);
+    }
+
+    @Test
+    void copyTable_postgreSqlProbeSuccessReleasesSavepointWithoutRollback() throws Exception {
+        final Connection sourceConn = mock(Connection.class);
+        final Connection targetConn = mock(Connection.class);
+        final DatabaseMetaData sourceMd = mock(DatabaseMetaData.class);
+        final DatabaseMetaData targetMd = mock(DatabaseMetaData.class);
+        final Savepoint savepoint = mock(Savepoint.class);
+        final PreparedStatement probeStmt = mock(PreparedStatement.class);
+        final ResultSet probeRs = mock(ResultSet.class);
+        final ResultSetMetaData probeRsMd = mock(ResultSetMetaData.class);
+        final PreparedStatement selectStmt = mock(PreparedStatement.class);
+        final ResultSet selectRs = mock(ResultSet.class);
+        final PreparedStatement insertStmt = mock(PreparedStatement.class);
+
+        when(sourceConn.getMetaData()).thenReturn(sourceMd);
+        when(sourceMd.getDatabaseProductName()).thenReturn("PostgreSQL");
+        when(sourceMd.getDatabaseProductVersion()).thenReturn("16");
+        when(sourceMd.storesLowerCaseIdentifiers()).thenReturn(true);
+        when(sourceConn.getAutoCommit()).thenReturn(false);
+        when(sourceConn.setSavepoint()).thenReturn(savepoint);
+        when(sourceConn.prepareStatement("SELECT * FROM src_tbl WHERE 1 > 2")).thenReturn(probeStmt);
+        when(probeStmt.executeQuery()).thenReturn(probeRs);
+        when(probeRs.getMetaData()).thenReturn(probeRsMd);
+        when(probeRsMd.getColumnCount()).thenReturn(1);
+        when(probeRsMd.getColumnLabel(1)).thenReturn("id");
+        when(sourceConn.prepareStatement("SELECT id FROM src_tbl", ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)).thenReturn(selectStmt);
+        when(selectStmt.executeQuery()).thenReturn(selectRs);
+        when(selectRs.next()).thenReturn(false);
+
+        when(targetConn.getMetaData()).thenReturn(targetMd);
+        when(targetMd.getDatabaseProductName()).thenReturn("PostgreSQL");
+        when(targetMd.getDatabaseProductVersion()).thenReturn("16");
+        when(targetMd.storesLowerCaseIdentifiers()).thenReturn(true);
+        when(targetConn.prepareStatement("INSERT INTO dst_tbl(id) VALUES (?)")).thenReturn(insertStmt);
+
+        assertEquals(0L, DataTransferUtil.copyTable(sourceConn, "src_tbl").to(targetConn, "dst_tbl"));
+
+        verify(sourceConn).setSavepoint();
+        verify(sourceConn, never()).rollback(any(Savepoint.class));
+        verify(sourceConn).releaseSavepoint(savepoint);
+    }
+
+    @Test
+    void copyTable_nonPostgreSqlDoesNotSetSavepointForProbe() throws Exception {
+        final Connection sourceConn = mock(Connection.class);
+        final Connection targetConn = mock(Connection.class);
+        final DatabaseMetaData sourceMd = mock(DatabaseMetaData.class);
+        final DatabaseMetaData targetMd = mock(DatabaseMetaData.class);
+        final PreparedStatement probeStmt = mock(PreparedStatement.class);
+        final ResultSet probeRs = mock(ResultSet.class);
+        final ResultSetMetaData probeRsMd = mock(ResultSetMetaData.class);
+        final PreparedStatement selectStmt = mock(PreparedStatement.class);
+        final ResultSet selectRs = mock(ResultSet.class);
+        final PreparedStatement insertStmt = mock(PreparedStatement.class);
+
+        when(sourceConn.getMetaData()).thenReturn(sourceMd);
+        when(sourceMd.getDatabaseProductName()).thenReturn("H2");
+        when(sourceMd.getDatabaseProductVersion()).thenReturn("2.2");
+        when(sourceConn.getAutoCommit()).thenReturn(false);
+        when(sourceConn.prepareStatement("SELECT * FROM src_tbl WHERE 1 > 2")).thenReturn(probeStmt);
+        when(probeStmt.executeQuery()).thenReturn(probeRs);
+        when(probeRs.getMetaData()).thenReturn(probeRsMd);
+        when(probeRsMd.getColumnCount()).thenReturn(1);
+        when(probeRsMd.getColumnLabel(1)).thenReturn("id");
+        when(sourceConn.prepareStatement("SELECT id FROM src_tbl", ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)).thenReturn(selectStmt);
+        when(selectStmt.executeQuery()).thenReturn(selectRs);
+        when(selectRs.next()).thenReturn(false);
+
+        when(targetConn.getMetaData()).thenReturn(targetMd);
+        when(targetMd.getDatabaseProductName()).thenReturn("H2");
+        when(targetMd.getDatabaseProductVersion()).thenReturn("2.2");
+        when(targetConn.prepareStatement("INSERT INTO dst_tbl(id) VALUES (?)")).thenReturn(insertStmt);
+
+        assertEquals(0L, DataTransferUtil.copyTable(sourceConn, "src_tbl").to(targetConn, "dst_tbl"));
+        verify(sourceConn, never()).setSavepoint();
+    }
+
+    // ===== Copy Table Builders =====
+
+    @Test
+    void copyTableBuilders_explicitFetchSizeAndBatchIntervalThreadedThrough() throws Exception {
+        final DataSource sourceDs = mock(DataSource.class);
+        final DataSource targetDs = mock(DataSource.class);
+        final Connection sourceConn = mock(Connection.class);
+        final Connection targetConn = mock(Connection.class);
+        final DatabaseMetaData pgMd = mock(DatabaseMetaData.class);
+        final PreparedStatement selectStmt = mock(PreparedStatement.class);
+        final PreparedStatement insertStmt = mock(PreparedStatement.class);
+        final ResultSet selectRs = mock(ResultSet.class);
+        final ResultSetMetaData selectRsMd = mock(ResultSetMetaData.class);
+
+        when(sourceDs.getConnection()).thenReturn(sourceConn);
+        when(targetDs.getConnection()).thenReturn(targetConn);
+        when(sourceConn.getMetaData()).thenReturn(pgMd);
+        when(targetConn.getMetaData()).thenReturn(pgMd);
+        when(pgMd.getDatabaseProductName()).thenReturn("PostgreSQL");
+        when(pgMd.getDatabaseProductVersion()).thenReturn("16");
+        when(pgMd.storesLowerCaseIdentifiers()).thenReturn(true);
+        when(sourceConn.prepareStatement("SELECT id FROM src_tbl", ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)).thenReturn(selectStmt);
+        when(targetConn.prepareStatement("INSERT INTO dst_tbl(id) VALUES (?)")).thenReturn(insertStmt);
+        when(selectStmt.executeQuery()).thenReturn(selectRs);
+        when(selectRs.getMetaData()).thenReturn(selectRsMd);
+        when(selectRsMd.getColumnCount()).thenReturn(1);
+        when(selectRs.next()).thenReturn(true, true, false);
+        when(selectRs.getObject(1)).thenReturn(1, 2);
+        when(insertStmt.executeBatch()).thenReturn(new int[] { 1 });
+
+        final long startNanos = System.nanoTime();
+        final long copiedDs = DataTransferUtil.copyTable(sourceDs, "src_tbl")
+                .columns(List.of("id"))
+                .fetchSize(321)
+                .batchSize(1)
+                .batchInterval(Duration.ofMillis(25))
+                .to(targetDs, "dst_tbl");
+        final long elapsedMillis = (System.nanoTime() - startNanos) / 1_000_000L;
+
+        assertEquals(2L, copiedDs);
+        assertTrue(elapsedMillis >= 20L, "expected inter-batch delay, elapsed=" + elapsedMillis + "ms");
+        verify(selectStmt).setFetchSize(321);
+        verify(insertStmt, times(2)).executeBatch();
+
+        // Explicit fetchSize(0) on CopyTableFromConnection passes 0 unchanged.
+        when(selectRs.next()).thenReturn(true, false);
+        when(selectRs.getObject(1)).thenReturn(9);
+        final long copiedConn = DataTransferUtil.copyTable(sourceConn, "src_tbl")
+                .columns(List.of("id"))
+                .fetchSize(0)
+                .batchSize(10)
+                .batchInterval(Duration.ZERO)
+                .to(targetConn, "dst_tbl");
+
+        assertEquals(1L, copiedConn);
+        verify(selectStmt).setFetchSize(0);
+    }
+
+    @Test
+    void copyTableBuilders_rejectInvalidFetchSizeAndBatchIntervalBeforeDatabaseAccess() {
+        final DataSource sourceDs = mock(DataSource.class);
+        final DataSource targetDs = mock(DataSource.class);
+        final Connection sourceConn = mock(Connection.class);
+        final Connection targetConn = mock(Connection.class);
+
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.copyTable(sourceDs, "src").fetchSize(-1).to(targetDs, "dst"));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.copyTable(sourceConn, "src").fetchSize(-1).to(targetConn, "dst"));
+
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.copyTable(sourceDs, "src").batchInterval(null));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.copyTable(sourceDs, "src").batchInterval(Duration.ofMillis(-1)));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.copyTable(sourceDs, "src").batchInterval(Duration.ofSeconds(Long.MAX_VALUE)));
+
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.copyTable(sourceConn, "src").batchInterval(null));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.copyTable(sourceConn, "src").batchInterval(Duration.ofMillis(-1)));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.copyTable(sourceConn, "src").batchInterval(Duration.ofSeconds(Long.MAX_VALUE)));
+
+        verifyNoInteractions(sourceDs, targetDs, sourceConn, targetConn);
+    }
+
+    @Test
+    void copyTableBuilderColumnsDeclaresIllegalArgumentException() throws NoSuchMethodException {
+        final Method dsColumns = DataTransferUtil.CopyTableFromDataSource.class.getMethod("columns", Collection.class);
+        final Method connColumns = DataTransferUtil.CopyTableFromConnection.class.getMethod("columns", Collection.class);
+
+        assertTrue(Arrays.asList(dsColumns.getExceptionTypes()).contains(IllegalArgumentException.class));
+        assertTrue(Arrays.asList(connColumns.getExceptionTypes()).contains(IllegalArgumentException.class));
+    }
+
+    // ===== Default Copy Parameter Setter & Missing Metadata =====
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void missingMetadataCannotQueuePreviouslyBoundValues(final boolean useColumnGetter) throws SQLException {
+        final PreparedStatement target = mock(PreparedStatement.class);
+        target.setInt(1, 999);
+        when(mockResultSet.next()).thenReturn(true, true, false);
+        when(mockResultSet.getMetaData()).thenReturn(null);
+        final var copy = DataTransferUtil.copyFrom(mockPreparedStatement);
+        if (useColumnGetter) {
+            copy.parameterSetter(DataTransferUtil.newResultSetParameterSetter(ResultSet::getInt));
+        }
+
+        // Treating missing metadata as zero columns would submit the old parameter once for each source row.
+        assertThrows(SQLException.class, () -> copy.to(target));
+
+        verify(target, never()).addBatch();
+        verify(target, never()).executeBatch();
+        verify(target, never()).clearBatch();
+        verify(target, never()).close();
+        verify(mockPreparedStatement, never()).close();
+        verify(mockResultSet).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "Oracle", "MySQL", "PostgreSQL" })
+    void defaultCopySetterBindsADateOfATimestampColumnAsTimestampOnEveryDatabase(final String productName) throws Exception {
+        final Date date = Date.valueOf("2024-05-06");
+        final Timestamp timestamp = Timestamp.valueOf("2024-05-06 07:08:09");
+        final List<Object> bound = new ArrayList<>();
+        final PreparedStatement insertStmt = insertStatementRecordingBoundValuesTo(bound);
+        twoRowDateSource(productName, "java.sql.Timestamp", date, timestamp);
+
+        assertEquals(2L, DataTransferUtil.copyFrom(mockPreparedStatement).to(insertStmt));
+
+        assertEquals(List.of(timestamp, timestamp), bound);
+        verify(insertStmt, times(2)).addBatch();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "Oracle", "MySQL" })
+    @SuppressWarnings("deprecation")
+    void positionalCopyBindsADateOfATimestampColumnAsTimestampOnEveryDatabase(final String productName) throws Exception {
+        final Date date = Date.valueOf("2024-05-06");
+        final Timestamp timestamp = Timestamp.valueOf("2024-05-06 07:08:09");
+        final List<Object> bound = new ArrayList<>();
+        final PreparedStatement insertStmt = insertStatementRecordingBoundValuesTo(bound);
+        final Connection targetConn = mock(Connection.class);
+        when(targetConn.prepareStatement("INSERT INTO t (d) VALUES (?)")).thenReturn(insertStmt);
+        twoRowDateSource(productName, "java.sql.Timestamp", date, timestamp);
+
+        assertEquals(2L, DataTransferUtil.copy(mockConnection, "SELECT d FROM s", 0, targetConn, "INSERT INTO t (d) VALUES (?)", 10));
+
+        assertEquals(List.of(timestamp, timestamp), bound);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "Oracle", "MySQL", "PostgreSQL" })
+    void defaultCopySetterBindsADateOfADateColumnAsDateOnEveryDatabase(final String productName) throws Exception {
+        final Date date = Date.valueOf("2024-05-06");
+        final Timestamp timestamp = Timestamp.valueOf("2024-05-06 07:08:09");
+        final List<Object> bound = new ArrayList<>();
+        final PreparedStatement insertStmt = insertStatementRecordingBoundValuesTo(bound);
+        twoRowDateSource(productName, "java.sql.Date", date, timestamp);
+
+        assertEquals(2L, DataTransferUtil.copyFrom(mockPreparedStatement).to(insertStmt));
+
+        assertEquals(List.of(date, date), bound);
+        verify(mockResultSet, never()).getTimestamp(1);
+    }
+
+    private PreparedStatement insertStatementRecordingBoundValuesTo(final List<Object> bound) throws SQLException {
+        final PreparedStatement insertStmt = mock(PreparedStatement.class);
+        final Answer<Void> record = invocation -> {
+            bound.add(invocation.getArgument(1));
+            return null;
+        };
+
+        doAnswer(record).when(insertStmt).setObject(anyInt(), any());
+        doAnswer(record).when(insertStmt).setObject(anyInt(), any(), anyInt());
+        doAnswer(record).when(insertStmt).setTimestamp(anyInt(), any());
+        doAnswer(record).when(insertStmt).setDate(anyInt(), any());
+        when(insertStmt.executeBatch()).thenReturn(new int[] { 1, 1 });
+        when(insertStmt.getConnection()).thenReturn(mockConnection);
+        return insertStmt;
+    }
+
+    private void twoRowDateSource(final String productName, final String metadataClassName, final Date date, final Timestamp timestamp) throws SQLException {
+        when(mockDatabaseMetaData.getDatabaseProductName()).thenReturn(productName);
+        when(mockDatabaseMetaData.getIdentifierQuoteString()).thenReturn("\"");
+        when(mockResultSet.getStatement()).thenReturn(mockPreparedStatement);
+        when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("d");
+        when(mockResultSetMetaData.getColumnClassName(1)).thenReturn(metadataClassName);
+        when(mockResultSet.next()).thenReturn(true, true, false);
+        when(mockResultSet.getObject(1)).thenReturn(date);
+        when(mockResultSet.getDate(1)).thenReturn(date);
+        when(mockResultSet.getTimestamp(1)).thenReturn(timestamp);
+    }
+
+    // ===== Spring Connection Proxy Undeclared Checked Exceptions =====
+
+    @Test
+    void isSameConnection_springProxySneakyThrowingSQLExceptionFallsBackToProxyHandle() {
+        final SQLException failure = new SQLException("proxy closed");
+        final Connection proxy = new ThrowingConnectionProxy(failure);
+
+        // Confirm the checked exception escapes getTargetConnection() directly without UndeclaredThrowableException wrapping.
+        assertSame(failure, assertThrows(SQLException.class, () -> ((ConnectionProxy) proxy).getTargetConnection()));
+
+        assertFalse(DataTransferUtil.isSameConnection(proxy, mockConnection));
+        assertFalse(DataTransferUtil.isSameConnection(mockConnection, proxy));
+        assertTrue(DataTransferUtil.isSameConnection(proxy, proxy));
+    }
+
+    @Test
+    void isSameConnection_springProxySneakyThrowingInterruptedExceptionRestoresInterruptStatus() {
+        final InterruptedException failure = new InterruptedException("unwrap interrupted");
+        final Connection proxy = new ThrowingConnectionProxy(failure);
+
+        // Confirm the checked exception escapes getTargetConnection() directly without UndeclaredThrowableException wrapping.
+        assertSame(failure, assertThrows(InterruptedException.class, () -> ((ConnectionProxy) proxy).getTargetConnection()));
+
+        try {
+            assertFalse(DataTransferUtil.isSameConnection(proxy, mockConnection));
+            assertTrue(Thread.currentThread().isInterrupted(), "interrupt flag must be restored when InterruptedException is caught");
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <X extends Throwable> void sneakyThrow(final Throwable failure) throws X {
+        throw (X) failure;
+    }
+
+    // Direct ConnectionProxy implementation (not java.lang.reflect.Proxy, which wraps undeclared checked exceptions
+    // in UndeclaredThrowableException) so sneaky-thrown checked exceptions exercise catch (Exception e) directly.
+    private static final class ThrowingConnectionProxy implements ConnectionProxy {
+        private final Throwable failure;
+
+        ThrowingConnectionProxy(final Throwable failure) {
+            this.failure = failure;
+        }
+
+        @Override
+        public Connection getTargetConnection() {
+            sneakyThrow(failure);
+            return null;
+        }
+
+        @Override
+        public String toString() {
+            return "failing-spring-proxy";
+        }
+
+        @Override
+        public Statement createStatement() throws SQLException {
+            return null;
+        }
+
+        @Override
+        public PreparedStatement prepareStatement(final String sql) throws SQLException {
+            return null;
+        }
+
+        @Override
+        public CallableStatement prepareCall(final String sql) throws SQLException {
+            return null;
+        }
+
+        @Override
+        public String nativeSQL(final String sql) throws SQLException {
+            return null;
+        }
+
+        @Override
+        public void setAutoCommit(final boolean autoCommit) throws SQLException {
+        }
+
+        @Override
+        public boolean getAutoCommit() throws SQLException {
+            return false;
+        }
+
+        @Override
+        public void commit() throws SQLException {
+        }
+
+        @Override
+        public void rollback() throws SQLException {
+        }
+
+        @Override
+        public void close() throws SQLException {
+        }
+
+        @Override
+        public boolean isClosed() throws SQLException {
+            return false;
+        }
+
+        @Override
+        public DatabaseMetaData getMetaData() throws SQLException {
+            return null;
+        }
+
+        @Override
+        public void setReadOnly(final boolean readOnly) throws SQLException {
+        }
+
+        @Override
+        public boolean isReadOnly() throws SQLException {
+            return false;
+        }
+
+        @Override
+        public void setCatalog(final String catalog) throws SQLException {
+        }
+
+        @Override
+        public String getCatalog() throws SQLException {
+            return null;
+        }
+
+        @Override
+        public void setTransactionIsolation(final int level) throws SQLException {
+        }
+
+        @Override
+        public int getTransactionIsolation() throws SQLException {
+            return TRANSACTION_NONE;
+        }
+
+        @Override
+        public SQLWarning getWarnings() throws SQLException {
+            return null;
+        }
+
+        @Override
+        public void clearWarnings() throws SQLException {
+        }
+
+        @Override
+        public Statement createStatement(final int resultSetType, final int resultSetConcurrency) throws SQLException {
+            return null;
+        }
+
+        @Override
+        public PreparedStatement prepareStatement(final String sql, final int resultSetType, final int resultSetConcurrency) throws SQLException {
+            return null;
+        }
+
+        @Override
+        public CallableStatement prepareCall(final String sql, final int resultSetType, final int resultSetConcurrency) throws SQLException {
+            return null;
+        }
+
+        @Override
+        public Map<String, Class<?>> getTypeMap() throws SQLException {
+            return null;
+        }
+
+        @Override
+        public void setTypeMap(final Map<String, Class<?>> map) throws SQLException {
+        }
+
+        @Override
+        public void setHoldability(final int holdability) throws SQLException {
+        }
+
+        @Override
+        public int getHoldability() throws SQLException {
+            return 0;
+        }
+
+        @Override
+        public Savepoint setSavepoint() throws SQLException {
+            return null;
+        }
+
+        @Override
+        public Savepoint setSavepoint(final String name) throws SQLException {
+            return null;
+        }
+
+        @Override
+        public void rollback(final Savepoint savepoint) throws SQLException {
+        }
+
+        @Override
+        public void releaseSavepoint(final Savepoint savepoint) throws SQLException {
+        }
+
+        @Override
+        public Statement createStatement(final int resultSetType, final int resultSetConcurrency, final int resultSetHoldability) throws SQLException {
+            return null;
+        }
+
+        @Override
+        public PreparedStatement prepareStatement(final String sql, final int resultSetType, final int resultSetConcurrency, final int resultSetHoldability)
+                throws SQLException {
+            return null;
+        }
+
+        @Override
+        public CallableStatement prepareCall(final String sql, final int resultSetType, final int resultSetConcurrency, final int resultSetHoldability)
+                throws SQLException {
+            return null;
+        }
+
+        @Override
+        public PreparedStatement prepareStatement(final String sql, final int autoGeneratedKeys) throws SQLException {
+            return null;
+        }
+
+        @Override
+        public PreparedStatement prepareStatement(final String sql, final int[] columnIndexes) throws SQLException {
+            return null;
+        }
+
+        @Override
+        public PreparedStatement prepareStatement(final String sql, final String[] columnNames) throws SQLException {
+            return null;
+        }
+
+        @Override
+        public Clob createClob() throws SQLException {
+            return null;
+        }
+
+        @Override
+        public Blob createBlob() throws SQLException {
+            return null;
+        }
+
+        @Override
+        public NClob createNClob() throws SQLException {
+            return null;
+        }
+
+        @Override
+        public SQLXML createSQLXML() throws SQLException {
+            return null;
+        }
+
+        @Override
+        public boolean isValid(final int timeout) throws SQLException {
+            return false;
+        }
+
+        @Override
+        public void setClientInfo(final String name, final String value) throws SQLClientInfoException {
+        }
+
+        @Override
+        public void setClientInfo(final Properties properties) throws SQLClientInfoException {
+        }
+
+        @Override
+        public String getClientInfo(final String name) throws SQLException {
+            return null;
+        }
+
+        @Override
+        public Properties getClientInfo() throws SQLException {
+            return null;
+        }
+
+        @Override
+        public Array createArrayOf(final String typeName, final Object[] elements) throws SQLException {
+            return null;
+        }
+
+        @Override
+        public Struct createStruct(final String typeName, final Object[] attributes) throws SQLException {
+            return null;
+        }
+
+        @Override
+        public void setSchema(final String schema) throws SQLException {
+        }
+
+        @Override
+        public String getSchema() throws SQLException {
+            return null;
+        }
+
+        @Override
+        public void abort(final Executor executor) throws SQLException {
+        }
+
+        @Override
+        public void setNetworkTimeout(final Executor executor, final int milliseconds) throws SQLException {
+        }
+
+        @Override
+        public int getNetworkTimeout() throws SQLException {
+            return 0;
+        }
+
+        @Override
+        public <T> T unwrap(final Class<T> iface) throws SQLException {
+            return null;
+        }
+
+        @Override
+        public boolean isWrapperFor(final Class<?> iface) throws SQLException {
+            return false;
+        }
     }
 }

@@ -9,13 +9,17 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
+import java.io.IOException;
 import java.io.Reader;
 import java.io.StringWriter;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.time.Duration;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
@@ -26,6 +30,7 @@ import javax.sql.DataSource;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -317,6 +322,176 @@ public class DataTransferArgumentValidationTest extends TestBase {
                 () -> DataTransferUtil.copy(sourceDs, targetDs, "users", "users_copy", List.of(), 1));
 
         assertEquals(failure, thrown.getCause());
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void importDataWithColumnNamesValidatesScalarArgumentsBeforeDataset() {
+        final Dataset unusedDataset = spy(Dataset.rows(List.of("id"), new Object[0][]));
+        final Connection conn = mock(Connection.class);
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final Predicate<Object[]> acceptAll = row -> true;
+        final List<String> columns = List.of("id");
+        final String sql = "INSERT INTO t VALUES (?)";
+
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importData(unusedDataset, columns, acceptAll, (Connection) null, sql, 10, 0));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importData(unusedDataset, columns, null, conn, sql, 10, 0));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importData(unusedDataset, columns, acceptAll, conn, " ", 10, 0));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importData(unusedDataset, columns, acceptAll, conn, sql, 0, 0));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importData(unusedDataset, columns, acceptAll, (PreparedStatement) null, 10, 0));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importData(unusedDataset, columns, null, stmt, 10, 0));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importData(unusedDataset, columns, acceptAll, stmt, 10, -1));
+
+        verifyNoInteractions(unusedDataset, conn, stmt);
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void importCsvFileValidatesInMemoryArgumentsBeforeTouchingFile() {
+        final File file = mock(File.class);
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final Throwables.BiConsumer<PreparedQuery, String[], SQLException> setter = (q, r) -> {
+        };
+
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importCsv(file, (DataSource) null, "INSERT INTO t VALUES (?)", setter));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importCsv(file, ds, " ", setter));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importCsv(file, ds, "INSERT INTO t VALUES (?)", null));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importCsv(file, (Connection) null, "INSERT INTO t VALUES (?)", 10, 0, setter));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importCsv(file, conn, "INSERT INTO t VALUES (?)", 0, 0, setter));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importCsv(file, null, stmt, 10, 0, setter));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importCsv(file, row -> true, (PreparedStatement) null, 10, 0, setter));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importCsv(file, row -> true, stmt, 10, -1, setter));
+
+        verifyNoInteractions(file, ds, conn, stmt);
+    }
+
+    @Test
+    void datasetImportBuilderValidatesTargetArgumentsBeforeAccessingDataset() {
+        final Dataset mockDataset = spy(Dataset.rows(List.of("col1"), new Object[0][]));
+        final DataTransferUtil.DatasetImportBuilder builder = DataTransferUtil.importFrom(mockDataset).columns(List.of("col1"));
+
+        final IllegalArgumentException dsError = assertThrows(IllegalArgumentException.class, () -> builder.to((DataSource) null, "INSERT INTO t VALUES (?)"));
+        assertTrue(dsError.getMessage().contains("targetDataSource"), dsError.getMessage());
+        assertThrows(IllegalArgumentException.class, () -> builder.to((Connection) null, "INSERT INTO t VALUES (?)"));
+        assertThrows(IllegalArgumentException.class, () -> builder.to((PreparedStatement) null));
+        assertThrows(IllegalArgumentException.class, () -> builder.to(mock(Connection.class), " "));
+
+        verifyNoInteractions(mockDataset);
+    }
+
+    @Test
+    void buildersRejectNegativeBatchInterval() {
+        final Dataset dataset = Dataset.rows(List.of("id"), new Object[0][]);
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importFrom(List.of("x").iterator()).batchInterval(Duration.ofMillis(-1)));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.copyFrom(stmt).batchInterval(Duration.ofMillis(-1)));
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.importFrom(dataset).batchInterval(Duration.ofNanos(-1)));
+    }
+
+    @Test
+    void rowImportBuilderRequiresParameterSetter() {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> DataTransferUtil.importFrom(List.of("x").iterator()).to(stmt));
+        assertTrue(failure.getMessage().contains("parameterSetter"), failure.getMessage());
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void exportCsv_rejectsParameterizedSelectSqlBeforeOpeningResources() throws IOException {
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        final File unusedFile = new File("non_existent_parent_dir_xyz/unused.csv");
+
+        final List<Executable> exports = Arrays.asList(() -> DataTransferUtil.exportCsv(ds, "SELECT * FROM users WHERE id = ?", unusedFile),
+                () -> DataTransferUtil.exportCsv(ds, "SELECT * FROM users WHERE id = :id", new StringWriter()),
+                () -> DataTransferUtil.exportCsv(conn, "SELECT * FROM users WHERE id = ?", Collections.singletonList("id"), unusedFile),
+                () -> DataTransferUtil.exportCsv(conn, "SELECT * FROM users WHERE id = :id", new StringWriter()),
+                () -> DataTransferUtil.exportCsvFrom(ds, "SELECT * FROM users WHERE id = ?").to(unusedFile),
+                () -> DataTransferUtil.exportCsvFrom(conn, "SELECT * FROM users WHERE id = :id").to(new StringWriter()));
+
+        for (final Executable export : exports) {
+            final IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, export);
+            assertTrue(thrown.getMessage().contains("'selectSql' must not contain parameter placeholders"), thrown.getMessage());
+        }
+
+        verifyNoInteractions(ds, conn);
+    }
+
+    @Test
+    void exportCsvFrom_rejectsNullAndBlankSelectSqlEagerly() {
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+
+        for (final String badSql : new String[] { null, "", "   ", "\t\n" }) {
+            assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.exportCsvFrom(ds, badSql));
+            assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.exportCsvFrom(conn, badSql));
+        }
+
+        verifyNoInteractions(ds, conn);
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test
+    void exportCsv_rejectsDirectoryTargetBeforeDatabaseAccess(@TempDir final Path dir) {
+        final File directory = dir.toFile();
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final ResultSet rs = mock(ResultSet.class);
+
+        final List<Executable> directoryExports = List.of(() -> DataTransferUtil.exportCsv(ds, "SELECT id FROM users", directory),
+                () -> DataTransferUtil.exportCsv(conn, "SELECT id FROM users", directory),
+                () -> DataTransferUtil.exportCsv(conn, "SELECT id FROM users", List.of("id"), directory), () -> DataTransferUtil.exportCsv(stmt, directory),
+                () -> DataTransferUtil.exportCsv(stmt, List.of("id"), directory), () -> DataTransferUtil.exportCsv(rs, directory),
+                () -> DataTransferUtil.exportCsv(rs, List.of("id"), directory), () -> DataTransferUtil.exportCsvFrom(ds, "SELECT id FROM users").to(directory),
+                () -> DataTransferUtil.exportCsvFrom(conn, "SELECT id FROM users").to(directory), () -> DataTransferUtil.exportCsvFrom(stmt).to(directory),
+                () -> DataTransferUtil.exportCsvFrom(rs).to(directory));
+
+        for (final Executable exportCall : directoryExports) {
+            final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, exportCall);
+            assertTrue(ex.getMessage().contains("'output' must not be a directory"), ex.getMessage());
+        }
+
+        verifyNoInteractions(ds, conn, stmt, rs);
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test
+    void copy_rejectsParameterizedAndUnparsableSelectSqlBeforeOpeningResources() {
+        final DataSource sourceDs = mock(DataSource.class);
+        final DataSource targetDs = mock(DataSource.class);
+        final Connection sourceConn = mock(Connection.class);
+        final Connection targetConn = mock(Connection.class);
+        final String insertSql = "INSERT INTO dst VALUES (?)";
+        final Throwables.BiConsumer<PreparedQuery, ResultSet, SQLException> setter = (q, rs) -> q.setObject(1, rs.getObject(1));
+
+        final List<Executable> parameterizedCopies = List.of(() -> DataTransferUtil.copy(sourceDs, "SELECT id FROM src WHERE id = ?", targetDs, insertSql),
+                () -> DataTransferUtil.copy(sourceDs, "SELECT id FROM src WHERE id = :id", 100, targetDs, insertSql, 10),
+                () -> DataTransferUtil.copy(sourceDs, "SELECT id FROM src WHERE id = ?", targetDs, insertSql, setter),
+                () -> DataTransferUtil.copy(sourceDs, "SELECT id FROM src WHERE id = :id", 100, targetDs, insertSql, 10, 0L, setter),
+                () -> DataTransferUtil.copyFrom(sourceDs, "SELECT id FROM src WHERE id = ?").to(targetDs, insertSql),
+                () -> DataTransferUtil.copy(sourceConn, "SELECT id FROM src WHERE id = ?", targetConn, insertSql),
+                () -> DataTransferUtil.copy(sourceConn, "SELECT id FROM src WHERE id = :id", 100, targetConn, insertSql, 10),
+                () -> DataTransferUtil.copy(sourceConn, "SELECT id FROM src WHERE id = ?", targetConn, insertSql, setter),
+                () -> DataTransferUtil.copy(sourceConn, "SELECT id FROM src WHERE id = :id", 100, targetConn, insertSql, 10, 0L, setter),
+                () -> DataTransferUtil.copyFrom(sourceConn, "SELECT id FROM src WHERE id = :id").to(targetConn, insertSql));
+
+        for (final Executable copyCall : parameterizedCopies) {
+            final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, copyCall);
+            assertTrue(ex.getMessage().contains("'selectSql' must not contain parameter placeholders"), ex.getMessage());
+        }
+
+        // Mixed parameter styles fail during ParsedSql.parse before acquiring resources.
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.copy(sourceDs, "SELECT id FROM src WHERE a = ? AND b = :b", targetDs, insertSql));
+        assertThrows(IllegalArgumentException.class,
+                () -> DataTransferUtil.copy(sourceConn, "SELECT id FROM src WHERE a = ? AND b = :b", targetConn, insertSql));
+
+        verifyNoInteractions(sourceDs, targetDs, sourceConn, targetConn);
     }
 
     @FunctionalInterface

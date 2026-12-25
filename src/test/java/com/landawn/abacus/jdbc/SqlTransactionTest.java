@@ -12,7 +12,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
@@ -21,11 +23,13 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -37,6 +41,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentMatchers;
 import org.mockito.InOrder;
@@ -46,6 +51,7 @@ import org.mockito.Mockito;
 import org.mockito.MockitoAnnotations;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.exception.UncheckedSQLException;
 
 public class SqlTransactionTest extends TestBase {
@@ -1714,17 +1720,10 @@ public class SqlTransactionTest extends TestBase {
     // (they used to be, losing e.g. generated IDs of rows Spring then committed). The scope is still completed: the connection
     // reference goes back to Spring, the registry entry is gone, the after-rollback action runs, and later cleanup calls are
     // no-ops that don't try again.
-    @Test
-    public void testParticipatingRollbackIfNotCommittedLeavesTheOutcomeToSpringWhenItCannotBeMarkedRollbackOnly() throws SQLException {
-        assertParticipatingRollbackLeavesTheOutcomeToSpringWhenTheMarkFails(false);
-    }
-
-    @Test
-    public void testParticipatingRollbackLeavesTheOutcomeToSpringWhenItCannotBeMarkedRollbackOnly() throws SQLException {
-        assertParticipatingRollbackLeavesTheOutcomeToSpringWhenTheMarkFails(true);
-    }
-
-    private void assertParticipatingRollbackLeavesTheOutcomeToSpringWhenTheMarkFails(final boolean explicitRollback) throws SQLException {
+    @ParameterizedTest(name = "explicitRollback={0}")
+    @ValueSource(booleans = { false, true })
+    @SuppressWarnings("deprecation")
+    public void testParticipatingRollbackLeavesTheOutcomeToSpringWhenItCannotBeMarkedRollbackOnly(final boolean explicitRollback) throws SQLException {
         final SqlTransaction transaction = participatingContext(connection).enterScope(IsolationLevel.DEFAULT);
         TransactionContext.putTransaction(transaction.context());
 
@@ -1799,23 +1798,12 @@ public class SqlTransactionTest extends TestBase {
         verify(connection, never()).close();
     }
 
-    // External review (P1): without Spring's synchronization, a participating transaction records its rollback actions itself.
-    // A nested scope's rollback used to run them right away, before the outermost scope even tried to mark the Spring
-    // transaction rollback-only: if that mark then failed, Spring could commit the rows of entities that had lost their IDs.
-    // They are left to the outermost scope now (the explicit rollback() and the cleanup call of nested scopes alike): run once
-    // the mark is set, discarded if it fails.
-    @Test
-    public void testParticipatingNestedRollbackLeavesTheRollbackActionsToTheOutermostMark() throws SQLException {
-        assertParticipatingNestedRollbackLeavesTheRollbackActionsToTheOutermostMark(true);
-    }
-
-    @Test
-    public void testParticipatingNestedRollbackDiscardsTheRollbackActionsWhenTheOutermostMarkFails() throws SQLException {
-        assertParticipatingNestedRollbackLeavesTheRollbackActionsToTheOutermostMark(false);
-    }
-
+    // Without Spring's synchronization, a participating transaction records its rollback actions locally.
+    // A nested rollback leaves them to the outermost scope: run once the mark is set, discarded if it fails.
+    @ParameterizedTest(name = "markable={0}")
+    @ValueSource(booleans = { true, false })
     @SuppressWarnings("deprecation")
-    private void assertParticipatingNestedRollbackLeavesTheRollbackActionsToTheOutermostMark(final boolean markable) throws SQLException {
+    public void testParticipatingNestedRollbackLeavesRollbackActionsToOutermostMark(final boolean markable) throws SQLException {
         final SqlTransaction outer = participatingContext(connection).enterScope(IsolationLevel.DEFAULT);
         TransactionContext.putTransaction(outer.context());
 
@@ -2350,23 +2338,7 @@ public class SqlTransactionTest extends TestBase {
     }
 
     @Test
-    public void testCommitPropagatesTheConnectionCleanupFailureAfterTheCommit() throws SQLException {
-        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource);
-        final IllegalStateException cleanupFailure = new IllegalStateException("connection reset failed");
-        doThrow(cleanupFailure).when(connection).setAutoCommit(true);
-
-        final IllegalStateException thrown = assertThrows(IllegalStateException.class, transaction::commit);
-
-        assertSame(cleanupFailure, thrown);
-        assertEquals(0, thrown.getSuppressed().length);
-        assertEquals(SqlTransaction.Status.COMMITTED, transaction.status());
-        verify(connection).commit();
-        verify(connection).close();
-        verify(connection, never()).rollback();
-    }
-
-    @Test
-    public void testRollbackPropagatesTheConnectionCleanupFailureAfterTheRollback() throws SQLException {
+    public void testRollbackPropagatesConnectionCleanupErrorAfterRollback() throws SQLException {
         final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource);
         final AssertionError cleanupFailure = new AssertionError("connection reset failed");
         doThrow(cleanupFailure).when(connection).setAutoCommit(true);
@@ -2380,27 +2352,22 @@ public class SqlTransactionTest extends TestBase {
         verify(connection).close();
     }
 
-    @Test
-    public void testCompletionPropagatesTheCleanupFailureOfACommitOrRollback() throws SQLException {
-        for (final boolean commit : new boolean[] { false, true }) {
-            final DataSource localDataSource = Mockito.mock(DataSource.class);
-            final Connection localConnection = Mockito.mock(Connection.class);
-            when(localDataSource.getConnection()).thenReturn(localConnection);
-            when(localConnection.getAutoCommit()).thenReturn(true);
-            when(localConnection.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_READ_COMMITTED);
-            final SqlTransaction transaction = JdbcUtil.beginTransaction(localDataSource);
-            final IllegalStateException cleanupFailure = new IllegalStateException("connection reset failed");
-            doThrow(cleanupFailure).when(localConnection).setAutoCommit(true);
+    @ParameterizedTest(name = "commit={0}")
+    @ValueSource(booleans = { false, true })
+    @SuppressWarnings("deprecation")
+    public void testCompletionPropagatesTheCleanupFailureOfACommitOrRollback(final boolean commit) throws SQLException {
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource);
+        final IllegalStateException cleanupFailure = new IllegalStateException("connection reset failed");
+        doThrow(cleanupFailure).when(connection).setAutoCommit(true);
 
-            final IllegalStateException thrown = assertThrows(IllegalStateException.class, commit ? transaction::commit : transaction::rollback);
+        final IllegalStateException thrown = assertThrows(IllegalStateException.class, commit ? transaction::commit : transaction::rollback);
 
-            assertSame(cleanupFailure, thrown);
-            assertEquals(0, thrown.getSuppressed().length);
-            assertEquals(commit ? SqlTransaction.Status.COMMITTED : SqlTransaction.Status.ROLLED_BACK, transaction.status());
-            verify(localConnection).close();
-            verify(localConnection, times(commit ? 1 : 0)).commit();
-            verify(localConnection, times(commit ? 0 : 1)).rollback();
-        }
+        assertSame(cleanupFailure, thrown);
+        assertEquals(0, thrown.getSuppressed().length);
+        assertEquals(commit ? SqlTransaction.Status.COMMITTED : SqlTransaction.Status.ROLLED_BACK, transaction.status());
+        verify(connection).close();
+        verify(connection, times(commit ? 1 : 0)).commit();
+        verify(connection, times(commit ? 0 : 1)).rollback();
     }
 
     @Test
@@ -2861,6 +2828,7 @@ public class SqlTransactionTest extends TestBase {
 
     @AfterEach
     void closeMocks() throws Exception {
+        Thread.interrupted(); // clear interrupt flag if any test left it set
         if (mocks != null) {
             mocks.close();
         }
@@ -4215,5 +4183,769 @@ public class SqlTransactionTest extends TestBase {
             assertTrue(message.contains("could not be rolled back"), message);
             assertFalse(message.contains("has been rolled back"), message);
         }
+    }
+
+    // ---- Undeclared checked exceptions and interrupt restoration during transaction lifecycle & cleanup ----
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> void sneakyThrow(final Throwable e) throws E {
+        throw (E) e;
+    }
+
+    @Test
+    void undeclaredCheckedRollbackActionFailureIsLoggedAndTheOtherActionsAndTheCleanupStillRun() throws Exception {
+        final List<String> ran = new ArrayList<>();
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        transaction.context().addRollbackAction(() -> ran.add("older"));
+        transaction.context().addRollbackAction(() -> sneakyThrow(new IOException("ID setter failed")));
+
+        assertDoesNotThrow(transaction::rollbackIfNotCommitted);
+
+        assertEquals(List.of("older"), ran);
+        assertEquals(SqlTransaction.Status.ROLLED_BACK, transaction.status());
+        verify(connection).rollback();
+        verify(connection).setAutoCommit(true);
+        verify(connection).close();
+        assertFalse(JdbcUtil.isInTransaction(dataSource));
+    }
+
+    @Test
+    void undeclaredCheckedRollbackActionFailureIsAttachedToAFailedRollback() throws Exception {
+        final List<String> ran = new ArrayList<>();
+        final IOException actionFailure = new IOException("ID setter failed");
+        final SQLException rollbackFailure = new SQLException("rollback failed");
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        transaction.context().addRollbackAction(() -> ran.add("older"));
+        transaction.context().addRollbackAction(() -> sneakyThrow(actionFailure));
+        doThrow(rollbackFailure).when(connection).rollback();
+
+        final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, transaction::rollbackIfNotCommitted);
+
+        assertSame(rollbackFailure, thrown.getCause());
+        assertArrayEquals(new Throwable[] { actionFailure }, thrown.getSuppressed());
+        assertEquals(List.of("older"), ran);
+        assertEquals(SqlTransaction.Status.FAILED_ROLLBACK, transaction.status());
+        verify(connection).abort(any(Executor.class));
+        verify(connection).close();
+        assertFalse(JdbcUtil.isInTransaction(dataSource));
+    }
+
+    @Test
+    void undeclaredCheckedRollbackActionFailureOfANestedRollbackIsLoggedAndTheOtherActionsRun() throws Exception {
+        final List<String> ran = new ArrayList<>();
+        final SqlTransaction outer = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+
+        try {
+            final SqlTransaction nested = JdbcUtil.beginTransaction(dataSource);
+            nested.context().addRollbackAction(() -> ran.add("older"));
+            nested.context().addRollbackAction(() -> sneakyThrow(new IOException("ID setter failed")));
+
+            assertDoesNotThrow(nested::rollbackIfNotCommitted);
+
+            assertEquals(List.of("older"), ran);
+            assertEquals(SqlTransaction.Status.MARKED_ROLLBACK, outer.status());
+        } finally {
+            outer.rollbackIfNotCommitted();
+        }
+
+        assertEquals(SqlTransaction.Status.ROLLED_BACK, outer.status());
+        verify(connection).close();
+    }
+
+    @Test
+    void interruptedRollbackActionResetsTheInterruptFlag() throws Exception {
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        transaction.context().addRollbackAction(() -> sneakyThrow(new InterruptedException("interrupted")));
+
+        assertDoesNotThrow(transaction::rollbackIfNotCommitted);
+
+        assertTrue(Thread.interrupted(), "the interrupt reported by the action must not be lost");
+        verify(connection).close();
+    }
+
+    @Test
+    void undeclaredCheckedCommitActionFailureIsLoggedAndTheLaterActionsAndTheCleanupStillRun() throws Exception {
+        final List<String> ran = new ArrayList<>();
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        transaction.context().addCommitAction(null, () -> sneakyThrow(new IOException("invalidation failed")));
+        transaction.context().addCommitAction(null, () -> ran.add("later"));
+
+        assertDoesNotThrow(transaction::commit);
+
+        assertEquals(List.of("later"), ran);
+        assertEquals(SqlTransaction.Status.COMMITTED, transaction.status());
+        verify(connection).setAutoCommit(true);
+        verify(connection).close();
+        assertFalse(JdbcUtil.isInTransaction(dataSource));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void interruptedCommitActionResetsTheInterruptFlag(final boolean wrapped) throws Exception {
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        final InterruptedException interrupt = new InterruptedException("interrupted");
+        transaction.context().addCommitAction(null, () -> sneakyThrow(wrapped ? new UncheckedInterruptedException(interrupt) : interrupt));
+
+        assertDoesNotThrow(transaction::commit);
+
+        assertTrue(Thread.interrupted(), "the interrupt reported by the action must not be lost");
+        assertEquals(SqlTransaction.Status.COMMITTED, transaction.status());
+        verify(connection).close();
+    }
+
+    @Test
+    void undeclaredCheckedAutoCommitFailureInBeginTransactionRestoresAndReleasesTheConnection() throws Exception {
+        final IOException failure = new IOException("setAutoCommit failed");
+        doAnswer(invocation -> {
+            throw failure;
+        }).when(connection).setAutoCommit(false);
+
+        assertSame(failure, assertThrows(Exception.class, () -> JdbcUtil.beginTransaction(dataSource, IsolationLevel.SERIALIZABLE)));
+
+        verify(connection).setAutoCommit(true); // attempted, so restored
+        verify(connection, never()).setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+        verify(connection).close();
+        assertFalse(JdbcUtil.isInTransaction(dataSource));
+    }
+
+    @Test
+    void undeclaredCheckedIsolationFailureInBeginTransactionRestoresBothSettingsAndReleasesTheConnection() throws Exception {
+        final IOException failure = new IOException("setTransactionIsolation failed");
+        doAnswer(invocation -> {
+            throw failure;
+        }).when(connection).setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+
+        assertSame(failure, assertThrows(Exception.class, () -> JdbcUtil.beginTransaction(dataSource, IsolationLevel.SERIALIZABLE)));
+
+        verify(connection).setAutoCommit(true);
+        verify(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+        verify(connection).close();
+        assertFalse(JdbcUtil.isInTransaction(dataSource));
+    }
+
+    @Test
+    void undeclaredCheckedIsolationFailureEnteringANestedScopeRestoresTheLevelAndOpensNoScope() throws Exception {
+        final IOException failure = new IOException("setTransactionIsolation failed");
+        final SqlTransaction outer = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+
+        try {
+            doAnswer(invocation -> {
+                throw failure;
+            }).when(connection).setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+
+            assertSame(failure, assertThrows(Exception.class, () -> JdbcUtil.beginTransaction(dataSource, IsolationLevel.SERIALIZABLE)));
+
+            verify(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED); // restored
+            assertEquals(1, outer.context().depth());
+            assertEquals(IsolationLevel.READ_COMMITTED, outer.context().isolationLevel());
+            assertEquals(SqlTransaction.Status.ACTIVE, outer.status());
+
+            outer.commit();
+        } finally {
+            outer.rollbackIfNotCommitted();
+        }
+
+        assertEquals(SqlTransaction.Status.COMMITTED, outer.status());
+        verify(connection).commit();
+        verify(connection).close();
+    }
+
+    @Test
+    void undeclaredCheckedIsolationRestoreFailureOfANestedCommitKeepsTheScopeOpen() throws Exception {
+        final IOException restoreFailure = new IOException("setTransactionIsolation failed");
+        final SqlTransaction outer = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+
+        try {
+            final SqlTransaction nested = JdbcUtil.beginTransaction(dataSource, IsolationLevel.SERIALIZABLE);
+            doAnswer(invocation -> {
+                throw restoreFailure;
+            }).doNothing().when(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+
+            assertSame(restoreFailure, assertThrows(Exception.class, nested::commit));
+
+            assertEquals(2, outer.context().depth());
+            assertEquals(SqlTransaction.Status.ACTIVE, outer.status());
+            assertFalse(nested.isCompleted());
+
+            nested.rollbackIfNotCommitted(); // completes it: the restore succeeds now
+
+            assertTrue(nested.isCompleted());
+            assertEquals(1, outer.context().depth());
+            assertEquals(SqlTransaction.Status.MARKED_ROLLBACK, outer.status());
+            assertThrows(RollbackOnlyException.class, outer::commit);
+        } finally {
+            outer.rollbackIfNotCommitted();
+        }
+
+        verify(connection, never()).commit();
+        verify(connection).rollback();
+        verify(connection).close();
+        assertFalse(JdbcUtil.isInTransaction(dataSource));
+    }
+
+    @Test
+    void undeclaredCheckedCommitFailureRollsBackReleasesAndIsThrownAsIs() throws Exception {
+        final IOException commitFailure = new IOException("commit failed");
+        final List<String> ran = new ArrayList<>();
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        transaction.context().addCommitAction(null, () -> ran.add("commit action"));
+        doAnswer(invocation -> {
+            throw commitFailure;
+        }).when(connection).commit();
+
+        assertSame(commitFailure, assertThrows(Exception.class, transaction::commit));
+
+        assertEquals(0, commitFailure.getSuppressed().length);
+        assertEquals(List.of("commit action"), ran);
+        assertEquals(SqlTransaction.Status.ROLLED_BACK, transaction.status());
+        verify(connection).rollback();
+        verify(connection).setAutoCommit(true);
+        verify(connection).close();
+        assertFalse(JdbcUtil.isInTransaction(dataSource));
+    }
+
+    @Test
+    void undeclaredCheckedRollbackFailureAbortsAndReleasesTheConnection() throws Exception {
+        final IOException rollbackFailure = new IOException("rollback failed");
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        doAnswer(invocation -> {
+            throw rollbackFailure;
+        }).when(connection).rollback();
+
+        assertSame(rollbackFailure, assertThrows(Exception.class, transaction::rollbackIfNotCommitted));
+
+        assertEquals(SqlTransaction.Status.FAILED_ROLLBACK, transaction.status());
+        verify(connection).abort(any(Executor.class));
+        verify(connection, never()).setAutoCommit(true);
+        verify(connection).close();
+        assertFalse(JdbcUtil.isInTransaction(dataSource));
+    }
+
+    @Test
+    void undeclaredCheckedAbortFailureIsLoggedAndTheConnectionIsStillReleased() throws Exception {
+        final SQLException rollbackFailure = new SQLException("rollback failed");
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        doThrow(rollbackFailure).when(connection).rollback();
+        doAnswer(invocation -> {
+            throw new IOException("abort failed");
+        }).when(connection).abort(any(Executor.class));
+
+        final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, transaction::rollbackIfNotCommitted);
+
+        assertSame(rollbackFailure, thrown.getCause());
+        assertEquals(0, thrown.getSuppressed().length);
+        assertEquals(SqlTransaction.Status.FAILED_ROLLBACK, transaction.status());
+        verify(connection).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void interruptedAbortResetsTheInterruptFlag(final boolean wrapped) throws Exception {
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        doThrow(new SQLException("rollback failed")).when(connection).rollback();
+        doAnswer(invocation -> {
+            final InterruptedException interrupt = new InterruptedException("interrupted");
+            throw wrapped ? new UncheckedInterruptedException(interrupt) : interrupt;
+        }).when(connection).abort(any(Executor.class));
+
+        assertThrows(UncheckedSQLException.class, transaction::rollbackIfNotCommitted);
+
+        assertTrue(Thread.interrupted(), "the interrupt reported by the abort must not be lost");
+        verify(connection).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void interruptedRollbackOfLeakedTransactionPreservesTheInterrupt(final boolean wrapped) throws Exception {
+        final InterruptedException interrupt = new InterruptedException("interrupted");
+        final Exception failure = wrapped ? new UncheckedInterruptedException(interrupt) : interrupt;
+        doAnswer(invocation -> {
+            throw failure;
+        }).when(connection).rollback();
+        final IllegalStateException leak = assertThrows(IllegalStateException.class, () -> JdbcUtil.runOutsideTransaction(dataSource, () -> {
+            JdbcUtil.beginTransaction(dataSource);
+        }));
+        assertArrayEquals(new Throwable[] { failure }, leak.getSuppressed());
+        assertTrue(Thread.interrupted());
+        verify(connection).close();
+        assertFalse(JdbcUtil.isInTransaction(dataSource));
+    }
+
+    @Test
+    void repeatedCommandFailureDuringLeakedRollbackDoesNotFormASuppressionCycle() throws Exception {
+        final IllegalStateException failure = new IllegalStateException("command and rollback");
+        doThrow(failure).when(connection).rollback();
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> JdbcUtil.runOutsideTransaction(dataSource, () -> {
+            JdbcUtil.beginTransaction(dataSource);
+            throw failure;
+        })));
+        assertEquals(1, failure.getSuppressed().length);
+        final IllegalStateException leak = assertInstanceOf(IllegalStateException.class, failure.getSuppressed()[0]);
+        assertTrue(leak.getMessage().endsWith("it could not be rolled back"));
+        assertEquals(0, leak.getSuppressed().length);
+        verify(connection).close();
+        assertFalse(JdbcUtil.isInTransaction(dataSource));
+    }
+
+    @Test
+    void failedRollbackCleanupKeepsTheAbortErrorPrimaryOverAReleaseFailure() throws Exception {
+        final AssertionError abortError = new AssertionError("abort failed");
+        final AssertionError releaseError = new AssertionError("release failed");
+        final SQLException rollbackFailure = new SQLException("rollback failed");
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        assertTrue(JdbcUtil.isSpringTransactionalUsed(dataSource), "the connection is acquired through Spring here");
+        doThrow(rollbackFailure).when(connection).rollback();
+        doThrow(abortError).when(connection).abort(any(Executor.class));
+
+        try (MockedStatic<JdbcUtil> jdbcUtil = Mockito.mockStatic(JdbcUtil.class, Mockito.CALLS_REAL_METHODS)) {
+            jdbcUtil.when(() -> JdbcUtil.releaseSpringManagedConnection(any(Connection.class), any(DataSource.class))).thenThrow(releaseError);
+
+            final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, transaction::rollbackIfNotCommitted);
+
+            assertSame(rollbackFailure, thrown.getCause());
+            assertArrayEquals(new Throwable[] { abortError }, thrown.getSuppressed());
+            assertArrayEquals(new Throwable[] { releaseError }, abortError.getSuppressed());
+            jdbcUtil.verify(() -> JdbcUtil.detachAbortedSpringConnection(connection, dataSource));
+        }
+
+        assertEquals(SqlTransaction.Status.FAILED_ROLLBACK, transaction.status());
+        assertFalse(JdbcUtil.isInTransaction(dataSource));
+    }
+
+    @Test
+    void failedRollbackCleanupStillDetachesFromSpringWhenTheReleaseFails() throws Exception {
+        final AssertionError releaseError = new AssertionError("release failed");
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        doThrow(new SQLException("rollback failed")).when(connection).rollback();
+
+        try (MockedStatic<JdbcUtil> jdbcUtil = Mockito.mockStatic(JdbcUtil.class, Mockito.CALLS_REAL_METHODS)) {
+            jdbcUtil.when(() -> JdbcUtil.releaseSpringManagedConnection(any(Connection.class), any(DataSource.class))).thenThrow(releaseError);
+
+            final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, transaction::rollbackIfNotCommitted);
+
+            assertArrayEquals(new Throwable[] { releaseError }, thrown.getSuppressed());
+            jdbcUtil.verify(() -> JdbcUtil.detachAbortedSpringConnection(connection, dataSource), times(1));
+        }
+
+        verify(connection).abort(any(Executor.class));
+    }
+
+    @ParameterizedTest(name = "commit={0}")
+    @ValueSource(booleans = { true, false })
+    void undeclaredCheckedFailureExitingALeakedScopeIsThrownAfterTheRollback(final boolean commit) throws Exception {
+        final IOException restoreFailure = new IOException("setTransactionIsolation failed");
+        final SqlTransaction outer = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        final SqlTransaction leaked = JdbcUtil.beginTransaction(dataSource, IsolationLevel.SERIALIZABLE);
+        doAnswer(invocation -> {
+            throw restoreFailure;
+        }).doNothing().when(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+
+        assertSame(restoreFailure, assertThrows(Exception.class, commit ? outer::commit : outer::rollbackIfNotCommitted));
+
+        if (commit) {
+            assertEquals(1, restoreFailure.getSuppressed().length);
+            assertInstanceOf(RollbackOnlyException.class, restoreFailure.getSuppressed()[0]);
+        } else {
+            assertEquals(0, restoreFailure.getSuppressed().length);
+        }
+
+        assertEquals(SqlTransaction.Status.ROLLED_BACK, outer.status());
+        assertTrue(leaked.isCompleted());
+        assertDoesNotThrow(outer::rollbackIfNotCommitted); // completed: a no-op
+        verify(connection, never()).commit();
+        verify(connection).rollback();
+        verify(connection).setAutoCommit(true);
+        verify(connection).close();
+        assertFalse(JdbcUtil.isInTransaction(dataSource));
+    }
+
+    @ParameterizedTest(name = "commit={0}")
+    @ValueSource(booleans = { true, false })
+    void undeclaredCheckedAutoCommitResetFailureStillResetsIsolationAndReleasesConnection(final boolean commit) throws Exception {
+        final IOException resetFailure = new IOException("setAutoCommit failed");
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        doAnswer(invocation -> {
+            throw resetFailure;
+        }).when(connection).setAutoCommit(true);
+
+        final Exception thrown = assertThrows(Exception.class, commit ? transaction::commit : transaction::rollbackIfNotCommitted);
+
+        assertSame(resetFailure, thrown);
+        assertEquals(commit ? SqlTransaction.Status.COMMITTED : SqlTransaction.Status.ROLLED_BACK, transaction.status());
+        verify(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+        verify(connection).close();
+        assertFalse(JdbcUtil.isInTransaction(dataSource));
+    }
+
+    @Test
+    void laterCleanupFailuresAreAttachedToTheFirstUndeclaredCheckedOne() throws Exception {
+        final IOException resetFailure = new IOException("setAutoCommit failed");
+        final IllegalStateException isolationFailure = new IllegalStateException("setTransactionIsolation failed");
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        doAnswer(invocation -> {
+            throw resetFailure;
+        }).when(connection).setAutoCommit(true);
+        doAnswer(invocation -> {
+            throw isolationFailure;
+        }).when(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+
+        assertSame(resetFailure, assertThrows(Exception.class, transaction::commit));
+        assertArrayEquals(new Throwable[] { isolationFailure }, resetFailure.getSuppressed());
+        verify(connection).close();
+    }
+
+    @Test
+    void undeclaredCheckedIsolationRestoreFailureStillExitsNestedScopeAndMarksRollbackOnly() throws Exception {
+        final IOException restoreFailure = new IOException("setTransactionIsolation failed");
+        final SqlTransaction outer = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+
+        try {
+            final SqlTransaction nested = JdbcUtil.beginTransaction(dataSource, IsolationLevel.SERIALIZABLE);
+            doAnswer(invocation -> {
+                throw restoreFailure;
+            }).doNothing().when(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+
+            assertSame(restoreFailure, assertThrows(Exception.class, nested::rollbackIfNotCommitted));
+
+            assertDoesNotThrow(nested::rollbackIfNotCommitted); // completed: a no-op
+            assertEquals(SqlTransaction.Status.MARKED_ROLLBACK, outer.status());
+            assertThrows(RollbackOnlyException.class, outer::commit);
+            verify(connection, never()).commit();
+        } finally {
+            outer.rollbackIfNotCommitted();
+        }
+
+        verify(connection).close();
+        assertFalse(JdbcUtil.isInTransaction(dataSource));
+    }
+
+    @Test
+    void interruptedRollbackAfterAFailedCommitResetsTheInterruptFlag() throws Exception {
+        final SQLException commitFailure = new SQLException("commit failed");
+        final InterruptedException interrupt = new InterruptedException("interrupted");
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        doThrow(commitFailure).when(connection).commit();
+        doAnswer(invocation -> {
+            throw interrupt;
+        }).when(connection).rollback();
+
+        final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, transaction::commit);
+
+        assertTrue(Thread.interrupted(), "the interrupt reported by the rollback must not be lost");
+        assertSame(commitFailure, thrown.getCause());
+        assertArrayEquals(new Throwable[] { interrupt }, thrown.getSuppressed());
+        assertEquals(SqlTransaction.Status.FAILED_ROLLBACK, transaction.status());
+        verify(connection).abort(any(Executor.class));
+        verify(connection).close();
+        assertFalse(JdbcUtil.isInTransaction(dataSource));
+    }
+
+    @Test
+    void interruptedAutoCommitResetAfterAFailedCommitResetsTheInterruptFlag() throws Exception {
+        final SQLException commitFailure = new SQLException("commit failed");
+        final InterruptedException interrupt = new InterruptedException("interrupted");
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        doThrow(commitFailure).when(connection).commit();
+        doAnswer(invocation -> {
+            throw interrupt;
+        }).when(connection).setAutoCommit(true);
+
+        final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, transaction::commit);
+
+        assertTrue(Thread.interrupted(), "the interrupt reported by the auto-commit reset must not be lost");
+        assertSame(commitFailure, thrown.getCause());
+        assertArrayEquals(new Throwable[] { interrupt }, thrown.getSuppressed());
+        assertEquals(SqlTransaction.Status.ROLLED_BACK, transaction.status());
+        verify(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+        verify(connection).close();
+        assertFalse(JdbcUtil.isInTransaction(dataSource));
+    }
+
+    @Test
+    void interruptedIsolationResetAfterAFailedCommitResetsTheInterruptFlag() throws Exception {
+        final SQLException commitFailure = new SQLException("commit failed");
+        final InterruptedException interrupt = new InterruptedException("interrupted");
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        doThrow(commitFailure).when(connection).commit();
+        doAnswer(invocation -> {
+            throw interrupt;
+        }).when(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+
+        final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, transaction::commit);
+
+        assertTrue(Thread.interrupted(), "the interrupt reported by the isolation reset must not be lost");
+        assertArrayEquals(new Throwable[] { interrupt }, thrown.getSuppressed());
+        verify(connection).close();
+    }
+
+    @Test
+    void interruptedIsolationResetAttachedToAnEarlierCleanupFailureResetsTheInterruptFlag() throws Exception {
+        final IOException resetFailure = new IOException("setAutoCommit failed");
+        final InterruptedException interrupt = new InterruptedException("interrupted");
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        doAnswer(invocation -> {
+            throw resetFailure;
+        }).when(connection).setAutoCommit(true);
+        doAnswer(invocation -> {
+            throw interrupt;
+        }).when(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+
+        assertSame(resetFailure, assertThrows(Exception.class, transaction::commit));
+
+        assertTrue(Thread.interrupted(), "the interrupt reported by the isolation reset must not be lost");
+        assertArrayEquals(new Throwable[] { interrupt }, resetFailure.getSuppressed());
+        assertEquals(SqlTransaction.Status.COMMITTED, transaction.status());
+        verify(connection).close();
+    }
+
+    @Test
+    void interruptedCleanupAttachedToARollbackActionErrorResetsTheInterruptFlag() throws Exception {
+        final AssertionError actionError = new AssertionError("rollback action failed");
+        final InterruptedException interrupt = new InterruptedException("interrupted");
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        transaction.context().addRollbackAction(() -> {
+            throw actionError;
+        });
+        doAnswer(invocation -> {
+            throw interrupt;
+        }).when(connection).setAutoCommit(true);
+
+        assertSame(actionError, assertThrows(AssertionError.class, transaction::rollbackIfNotCommitted));
+
+        assertTrue(Thread.interrupted(), "the interrupt reported by the auto-commit reset must not be lost");
+        assertArrayEquals(new Throwable[] { interrupt }, actionError.getSuppressed());
+        assertEquals(SqlTransaction.Status.ROLLED_BACK, transaction.status());
+        verify(connection).close();
+    }
+
+    @Test
+    void interruptedAutoCommitRestoreInBeginTransactionResetsTheInterruptFlag() throws Exception {
+        final IOException failure = new IOException("setTransactionIsolation failed");
+        final InterruptedException interrupt = new InterruptedException("interrupted");
+        doAnswer(invocation -> {
+            throw failure;
+        }).when(connection).setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+        doAnswer(invocation -> {
+            throw interrupt;
+        }).when(connection).setAutoCommit(true);
+
+        assertSame(failure, assertThrows(Exception.class, () -> JdbcUtil.beginTransaction(dataSource, IsolationLevel.SERIALIZABLE)));
+
+        assertTrue(Thread.interrupted(), "the interrupt reported by the auto-commit restore must not be lost");
+        assertArrayEquals(new Throwable[] { interrupt }, failure.getSuppressed());
+        verify(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+        verify(connection).close();
+        assertFalse(JdbcUtil.isInTransaction(dataSource));
+    }
+
+    @Test
+    void interruptedRollbackAttachedToALeakedScopeExitFailureResetsTheInterruptFlag() throws Exception {
+        final IOException restoreFailure = new IOException("setTransactionIsolation failed");
+        final InterruptedException interrupt = new InterruptedException("interrupted");
+        final SqlTransaction outer = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+        JdbcUtil.beginTransaction(dataSource, IsolationLevel.SERIALIZABLE); // left open
+        doAnswer(invocation -> {
+            throw restoreFailure;
+        }).doNothing().when(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+        doAnswer(invocation -> {
+            throw interrupt;
+        }).when(connection).rollback();
+
+        assertSame(restoreFailure, assertThrows(Exception.class, outer::rollbackIfNotCommitted));
+
+        assertTrue(Thread.interrupted(), "the interrupt reported by the rollback must not be lost");
+        assertArrayEquals(new Throwable[] { interrupt }, restoreFailure.getSuppressed());
+        assertEquals(SqlTransaction.Status.FAILED_ROLLBACK, outer.status());
+        verify(connection).close();
+        assertFalse(JdbcUtil.isInTransaction(dataSource));
+    }
+
+    /** Where a failure of restoring the connection (or of the cleanup) is attached to another failure that propagates. */
+    enum SuppressedInterruptSite {
+        ENTER_SCOPE_SQL_FAILURE,
+        ENTER_SCOPE_UNDECLARED_FAILURE,
+        NESTED_COMMIT_EXIT,
+        COMMIT_EXIT_AFTER_INTERRUPTED_LEAKED_SCOPE_EXIT,
+        TWO_FAILING_LEAKED_SCOPE_EXITS,
+        SPRING_MARK_FAILURE_CLEANUP
+    }
+
+    private record InterruptOutcome(Throwable thrown, boolean interrupted) {
+    }
+
+    private static InterruptOutcome interruptOutcomeOf(final Throwable thrown) {
+        return new InterruptOutcome(thrown, Thread.interrupted());
+    }
+
+    @ParameterizedTest
+    @EnumSource(SuppressedInterruptSite.class)
+    void interruptedExceptionAttachedToAnotherFailureResetsTheInterruptFlag(final SuppressedInterruptSite site) throws Exception {
+        final InterruptedException interrupt = new InterruptedException("interrupted");
+
+        final InterruptOutcome outcome = switch (site) {
+            case ENTER_SCOPE_SQL_FAILURE -> enterScopeWithInterruptedRestore(true, interrupt);
+            case ENTER_SCOPE_UNDECLARED_FAILURE -> enterScopeWithInterruptedRestore(false, interrupt);
+            case NESTED_COMMIT_EXIT -> nestedCommitWithInterruptedRestore(interrupt);
+            case COMMIT_EXIT_AFTER_INTERRUPTED_LEAKED_SCOPE_EXIT -> nestedCommitAfterInterruptedLeakedScopeExit(interrupt);
+            case TWO_FAILING_LEAKED_SCOPE_EXITS -> rollbackWithTwoFailingLeakedScopeExits(interrupt);
+            case SPRING_MARK_FAILURE_CLEANUP -> participatingRollbackWithInterruptedRelease(interrupt);
+        };
+
+        assertTrue(outcome.interrupted(), "the interrupt reported by the suppressed failure must not be lost");
+        assertEquals(1, java.util.Arrays.stream(outcome.thrown().getSuppressed()).filter(e -> e == interrupt).count(),
+                () -> java.util.Arrays.toString(outcome.thrown().getSuppressed()));
+        assertFalse(JdbcUtil.isInTransaction(dataSource));
+    }
+
+    private InterruptOutcome enterScopeWithInterruptedRestore(final boolean sqlFailure, final InterruptedException interrupt) throws Exception {
+        final Exception isolationFailure = sqlFailure ? new SQLException("setTransactionIsolation failed") : new IOException("setTransactionIsolation failed");
+        final SqlTransaction outer = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+
+        try {
+            doAnswer(invocation -> {
+                throw isolationFailure;
+            }).when(connection).setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+            doAnswer(invocation -> {
+                throw interrupt;
+            }).doNothing().when(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+
+            final InterruptOutcome outcome = interruptOutcomeOf(
+                    assertThrows(Exception.class, () -> JdbcUtil.beginTransaction(dataSource, IsolationLevel.SERIALIZABLE)));
+
+            if (sqlFailure) {
+                assertInstanceOf(UncheckedSQLException.class, outcome.thrown());
+                assertSame(isolationFailure, outcome.thrown().getCause());
+            } else {
+                assertSame(isolationFailure, outcome.thrown());
+            }
+
+            assertEquals(1, outer.context().depth());
+            return outcome;
+        } finally {
+            outer.rollbackIfNotCommitted();
+        }
+    }
+
+    private InterruptOutcome nestedCommitWithInterruptedRestore(final InterruptedException interrupt) throws Exception {
+        final SQLException exitFailure = new SQLException("restoring READ_COMMITTED failed");
+        final SqlTransaction outer = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+
+        try {
+            final SqlTransaction nested = JdbcUtil.beginTransaction(dataSource, IsolationLevel.SERIALIZABLE);
+            doThrow(exitFailure).doNothing().when(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            doAnswer(invocation -> {
+                throw interrupt;
+            }).doNothing().when(connection).setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+
+            final InterruptOutcome outcome = interruptOutcomeOf(assertThrows(UncheckedSQLException.class, nested::commit));
+
+            assertSame(exitFailure, outcome.thrown().getCause());
+            assertFalse(nested.isCompleted()); // left open for its cleanup call
+            nested.rollbackIfNotCommitted();
+            return outcome;
+        } finally {
+            outer.rollbackIfNotCommitted();
+        }
+    }
+
+    private InterruptOutcome nestedCommitAfterInterruptedLeakedScopeExit(final InterruptedException interrupt) throws Exception {
+        final SQLException exitFailure = new SQLException("restoring READ_COMMITTED failed");
+        final SqlTransaction outer = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+
+        try {
+            final SqlTransaction middle = JdbcUtil.beginTransaction(dataSource, IsolationLevel.SERIALIZABLE);
+            JdbcUtil.beginTransaction(dataSource, IsolationLevel.REPEATABLE_READ); // left open
+            doAnswer(invocation -> {
+                throw interrupt;
+            }).doNothing().when(connection).setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+            doThrow(exitFailure).doNothing().when(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+
+            final InterruptOutcome outcome = interruptOutcomeOf(assertThrows(UncheckedSQLException.class, middle::commit));
+
+            assertSame(exitFailure, outcome.thrown().getCause());
+            assertFalse(middle.isCompleted()); // left open for its cleanup call
+            middle.rollbackIfNotCommitted();
+            assertEquals(SqlTransaction.Status.MARKED_ROLLBACK, outer.status());
+            return outcome;
+        } finally {
+            outer.rollbackIfNotCommitted();
+        }
+    }
+
+    private InterruptOutcome rollbackWithTwoFailingLeakedScopeExits(final InterruptedException interrupt) throws Exception {
+        final IOException firstFailure = new IOException("restoring SERIALIZABLE failed");
+        final SqlTransaction outer = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+
+        try {
+            JdbcUtil.beginTransaction(dataSource, IsolationLevel.SERIALIZABLE); // left open
+            JdbcUtil.beginTransaction(dataSource, IsolationLevel.REPEATABLE_READ); // left open
+            doAnswer(invocation -> {
+                throw firstFailure;
+            }).doNothing().when(connection).setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+            doAnswer(invocation -> {
+                throw interrupt;
+            }).doNothing().when(connection).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+
+            final InterruptOutcome outcome = interruptOutcomeOf(assertThrows(Exception.class, outer::rollbackIfNotCommitted));
+
+            assertSame(firstFailure, outcome.thrown());
+            assertEquals(SqlTransaction.Status.ROLLED_BACK, outer.status());
+            verify(connection).rollback();
+            verify(connection).close();
+            return outcome;
+        } finally {
+            outer.rollbackIfNotCommitted();
+        }
+    }
+
+    private InterruptOutcome participatingRollbackWithInterruptedRelease(final InterruptedException interrupt) throws Exception {
+        final TransactionContext context = participatingContext(connection);
+
+        final SqlTransaction transaction = context.enterScope(IsolationLevel.DEFAULT);
+        TransactionContext.putTransaction(context);
+        final IllegalStateException markFailure = new IllegalStateException("cannot mark");
+        final InterruptOutcome outcome;
+
+        try (MockedStatic<JdbcUtil> jdbcUtil = Mockito.mockStatic(JdbcUtil.class)) {
+            jdbcUtil.when(() -> JdbcUtil.markSpringTransactionRollbackOnly(dataSource)).thenThrow(markFailure);
+            jdbcUtil.when(() -> JdbcUtil.releaseSpringManagedConnection(connection, dataSource)).thenAnswer(invocation -> {
+                throw interrupt;
+            });
+
+            outcome = interruptOutcomeOf(assertThrows(IllegalStateException.class, transaction::rollbackIfNotCommitted));
+
+            jdbcUtil.verify(() -> JdbcUtil.releaseSpringManagedConnection(connection, dataSource));
+        }
+
+        assertSame(markFailure, outcome.thrown());
+        assertEquals(SqlTransaction.Status.FAILED_ROLLBACK, transaction.status());
+        assertNull(TransactionContext.getTransaction(dataSource, SqlTransaction.CreatedBy.JDBC_UTIL));
+        verify(connection, never()).rollback();
+        return outcome;
+    }
+
+    @ParameterizedTest(name = "commit={0}")
+    @ValueSource(booleans = { true, false })
+    void interruptedExceptionPropagatingAsThePrimaryFailureLeavesTheInterruptFlagAlone(final boolean commit) throws Exception {
+        final InterruptedException interrupt = new InterruptedException("interrupted");
+        final SqlTransaction transaction = JdbcUtil.beginTransaction(dataSource, IsolationLevel.READ_COMMITTED);
+
+        if (commit) {
+            // The commit succeeds; the connection cleanup fails.
+            doAnswer(invocation -> {
+                throw interrupt;
+            }).when(connection).setAutoCommit(true);
+        } else {
+            doAnswer(invocation -> {
+                throw interrupt;
+            }).when(connection).rollback();
+        }
+
+        assertSame(interrupt, assertThrows(Exception.class, commit ? transaction::commit : transaction::rollbackIfNotCommitted));
+
+        assertFalse(Thread.interrupted(), "an InterruptedException that propagates is the caller's to handle");
+        assertEquals(commit ? SqlTransaction.Status.COMMITTED : SqlTransaction.Status.FAILED_ROLLBACK, transaction.status());
+        verify(connection).close();
+        assertFalse(JdbcUtil.isInTransaction(dataSource));
     }
 }

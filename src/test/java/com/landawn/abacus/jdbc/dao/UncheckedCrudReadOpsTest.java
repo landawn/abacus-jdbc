@@ -2,16 +2,26 @@ package com.landawn.abacus.jdbc.dao;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyCollection;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -21,6 +31,7 @@ import org.mockito.Mockito;
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.exception.DuplicateResultException;
+import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.u.Optional;
@@ -502,5 +513,86 @@ public class UncheckedCrudReadOpsTest extends TestBase {
                 .list(ArgumentMatchers.<Collection<String>> any(), ArgumentMatchers.any(Condition.class));
         final List oneMatchableOneIncomplete = java.util.Arrays.asList(java.util.Map.of("tenantId", 1L, "rowId", 2L), java.util.Map.of("tenantId", 9L));
         assertThrows(DuplicateResultException.class, () -> dao.batchGet(oneMatchableOneIncomplete, null, 2));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> RuntimeException sneakyThrow(final Throwable failure) throws E {
+        throw (E) failure;
+    }
+
+    interface UncheckedRecordCompositeCrudDao
+            extends UncheckedCrudDao<CrudReadOpsTest.RecordCompEntity, CrudReadOpsTest.CompKeyRecord, UncheckedRecordCompositeCrudDao> {
+        @Override
+        default List<CrudReadOpsTest.RecordCompEntity> batchGet(final Collection<? extends CrudReadOpsTest.CompKeyRecord> ids,
+                final Collection<String> selectPropNames, final int batchSize) {
+            for (final CrudReadOpsTest.CompKeyRecord key : ids) {
+                assertNotNull(key);
+            }
+            throw new AssertionError("batchRefresh must query via list(selectPropNames, condition) rather than batchGet");
+        }
+    }
+
+    @Test
+    public void testCount_WithBatchSize() {
+        final IdAnnotatedUncheckedCrudDao unchecked = mock(IdAnnotatedUncheckedCrudDao.class, CALLS_REAL_METHODS);
+        doReturn(IdAnnotatedEntity.class).when(unchecked).targetEntityClass();
+        doAnswer(inv -> ((Condition) inv.getArgument(0)).parameters().size()).when(unchecked).count(any(Condition.class));
+
+        // Non-positive batchSize rejected even when ids is null or empty
+        assertThrows(IllegalArgumentException.class, () -> unchecked.count(List.of(), 0));
+        assertThrows(IllegalArgumentException.class, () -> unchecked.count(null, -1));
+
+        assertEquals(0, unchecked.count(null, 2));
+        verify(unchecked, never()).count(any(Condition.class));
+
+        // Deduplicates and chunks by batchSize
+        final List<Long> ids = List.of(1L, 2L, 3L, 2L, 4L, 5L);
+        assertEquals(5, unchecked.count(ids, 2));
+        verify(unchecked, times(3)).count(any(Condition.class));
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    public void testCompositeRefreshAndCountOverflowAndSqlTranslation() {
+        // Composite-ID batchRefresh on UncheckedCrudDao (no heap pollution / no batchGet call).
+        final UncheckedRecordCompositeCrudDao uncheckedCompDao = mock(UncheckedRecordCompositeCrudDao.class, CALLS_REAL_METHODS);
+        doReturn(CrudReadOpsTest.RecordCompEntity.class).when(uncheckedCompDao).targetEntityClass();
+
+        final CrudReadOpsTest.RecordCompEntity db1 = new CrudReadOpsTest.RecordCompEntity(1L, 10L, "fresh1");
+        final CrudReadOpsTest.RecordCompEntity db2 = new CrudReadOpsTest.RecordCompEntity(1L, 20L, "fresh2");
+        doReturn(List.of(db1, db2)).when(uncheckedCompDao).list(anyCollection(), any(Condition.class));
+
+        final CrudReadOpsTest.RecordCompEntity e1 = new CrudReadOpsTest.RecordCompEntity(1L, 10L, "stale1");
+        final CrudReadOpsTest.RecordCompEntity e2 = new CrudReadOpsTest.RecordCompEntity(1L, 20L, "stale2");
+        assertEquals(2, uncheckedCompDao.batchRefresh(List.of(e1, e2), List.of("name"), 10));
+        assertEquals("fresh1", e1.getName());
+        assertEquals("fresh2", e2.getName());
+        verify(uncheckedCompDao, times(1)).list(anyCollection(), any(Condition.class));
+
+        // Composite-ID refresh(entity, propNames) selects ONLY requested props.
+        doReturn(Optional.of(new CrudReadOpsTest.RecordCompEntity(null, null, "unchecked-new"))).when(uncheckedCompDao)
+                .findOnlyOne(anyCollection(), any(Condition.class));
+        final CrudReadOpsTest.RecordCompEntity uncheckedTarget = new CrudReadOpsTest.RecordCompEntity(2L, 20L, "old");
+        assertTrue(uncheckedCompDao.refresh(uncheckedTarget, List.of("NAME")));
+        assertEquals("unchecked-new", uncheckedTarget.getName());
+        assertEquals(2L, uncheckedTarget.getTenantId());
+        assertEquals(20L, uncheckedTarget.getItemId());
+        final ArgumentCaptor<Collection<String>> uncheckedCompProps = ArgumentCaptor.forClass(Collection.class);
+        verify(uncheckedCompDao).findOnlyOne(uncheckedCompProps.capture(), any(Condition.class));
+        assertEquals(List.of("name"), List.copyOf(uncheckedCompProps.getValue()));
+
+        // UncheckedCrudReadOps.count(ids, batchSize) ArithmeticException overflow and SQLException -> UncheckedSQLException.
+        final IdAnnotatedUncheckedCrudDao overflowDao = mock(IdAnnotatedUncheckedCrudDao.class, CALLS_REAL_METHODS);
+        doReturn(IdAnnotatedEntity.class).when(overflowDao).targetEntityClass();
+        final AtomicInteger callIdx = new AtomicInteger();
+        doAnswer(inv -> callIdx.getAndIncrement() == 0 ? Integer.MAX_VALUE : 1).when(overflowDao).count(any(Condition.class));
+        assertThrows(ArithmeticException.class, () -> overflowDao.count(List.of(1L, 2L), 1));
+
+        final IdAnnotatedUncheckedCrudDao sqlFailDao = mock(IdAnnotatedUncheckedCrudDao.class, CALLS_REAL_METHODS);
+        doReturn(IdAnnotatedEntity.class).when(sqlFailDao).targetEntityClass();
+        final SQLException sqlEx = new SQLException("count-boom");
+        doAnswer(inv -> sneakyThrow(sqlEx)).when(sqlFailDao).count(any(Condition.class));
+        final UncheckedSQLException wrapped = assertThrows(UncheckedSQLException.class, () -> sqlFailDao.count(List.of(1L), 1));
+        assertSame(sqlEx, wrapped.getCause());
     }
 }

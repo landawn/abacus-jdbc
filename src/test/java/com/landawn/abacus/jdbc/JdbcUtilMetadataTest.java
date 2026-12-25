@@ -4,12 +4,18 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -18,27 +24,42 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.File;
+import java.lang.reflect.Method;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
+import java.sql.Savepoint;
+import java.sql.Statement;
 import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.h2.jdbcx.JdbcDataSource;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Answers;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
+import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.query.SqlDialect.ProductInfo;
 
@@ -342,6 +363,13 @@ class JdbcUtilMetadataTest extends JdbcUtilTestSupport {
     }
 
     @Test
+    void getColumnIndex_nullColumnNameReturnsNegativeOneWithoutReadingMetaData() throws SQLException {
+        final ResultSetMetaData rsmd = mock(ResultSetMetaData.class);
+        assertEquals(-1, JdbcUtil.getColumnIndex(rsmd, null));
+        verify(rsmd, never()).getColumnCount();
+    }
+
+    @Test
     void missingLabelSupportStillAllowsLookupByName() throws SQLException {
         when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
         when(mockResultSetMetaData.getColumnLabel(1)).thenThrow(new SQLException("no label", "0A000"));
@@ -639,6 +667,29 @@ class JdbcUtilMetadataTest extends JdbcUtilTestSupport {
 
         assertEquals(Arrays.asList("id", "qty"), JdbcUtil.getColumnNames(mockConnection, "\"Order Items\""));
         verify(mockConnection, never()).prepareStatement(anyString());
+    }
+
+    @Test
+    void tableLookup_normalizesEmptyCatalogConsistentlyBetweenTableExistsAndGetColumnNames() throws SQLException {
+        final Connection conn = mock(Connection.class);
+        final DatabaseMetaData meta = mock(DatabaseMetaData.class);
+        final ResultSet tablesRs = mock(ResultSet.class);
+        final ResultSet colsRs = mock(ResultSet.class);
+
+        when(conn.getMetaData()).thenReturn(meta);
+        when(conn.getCatalog()).thenReturn("");
+        when(conn.getSchema()).thenReturn("PUBLIC");
+        when(meta.getTables(null, "PUBLIC", "orders", null)).thenReturn(tablesRs);
+        when(tablesRs.next()).thenReturn(true, false);
+        when(meta.getColumns(null, "PUBLIC", "orders", null)).thenReturn(colsRs);
+        when(colsRs.next()).thenReturn(true, false);
+        when(colsRs.getString("TABLE_NAME")).thenReturn("orders");
+        when(colsRs.getString("TABLE_SCHEM")).thenReturn("PUBLIC");
+        when(colsRs.getString("TABLE_CAT")).thenReturn("MY_CAT");
+        when(colsRs.getString("COLUMN_NAME")).thenReturn("id");
+
+        assertTrue(JdbcUtil.tableExists(conn, "orders"));
+        assertEquals(List.of("id"), JdbcUtil.getColumnNames(conn, "orders"));
     }
 
     // getColumnNames validation
@@ -2114,6 +2165,1460 @@ class JdbcUtilMetadataTest extends JdbcUtilTestSupport {
             when(metadata.storesUpperCaseIdentifiers()).thenReturn(true);
             when(metadata.supportsSchemasInTableDefinitions()).thenReturn(true);
             return conn;
+        }
+    }
+
+    // ---- Metadata Helpers, Pattern Escaping, H2 Search Path & Savepoint Protection ----
+
+    @Test
+    void escapeMetadataPattern_fastPathsAndEscaping() throws SQLException {
+        final DatabaseMetaData meta = mock(DatabaseMetaData.class);
+        assertNull(JdbcUtil.escapeMetadataPattern(meta, null));
+        assertEquals("", JdbcUtil.escapeMetadataPattern(meta, ""));
+        verify(meta, never()).getSearchStringEscape();
+
+        when(meta.getSearchStringEscape()).thenReturn("\\");
+        final String plain = "PlainTableName";
+        assertSame(plain, JdbcUtil.escapeMetadataPattern(meta, plain));
+        assertEquals("user\\_item\\%\\\\x", JdbcUtil.escapeMetadataPattern(meta, "user_item%\\x"));
+    }
+
+    @Test
+    void runWithTableProbeSavepoint_checksGetAutoCommitOnlyOnceInTransaction() throws Exception {
+        final Connection conn = mock(Connection.class);
+        final DatabaseMetaData meta = mock(DatabaseMetaData.class);
+        final Savepoint sp = mock(Savepoint.class);
+        when(conn.getAutoCommit()).thenReturn(false);
+        when(conn.getMetaData()).thenReturn(meta);
+        when(meta.getDatabaseProductName()).thenReturn("PostgreSQL");
+        when(conn.setSavepoint()).thenReturn(sp);
+
+        final String out = JdbcUtil.runWithTableProbeSavepoint(conn, () -> "ok");
+        assertEquals("ok", out);
+        verify(conn, times(1)).getAutoCommit();
+        verify(conn, times(1)).setSavepoint();
+    }
+
+    @Test
+    void parseH2SchemaSearchPath_requiresWhitespaceBoundary() {
+        assertEquals(List.of(), JdbcUtil.parseH2SchemaSearchPath("SET SCHEMA_SEARCH_PATH_EXTRA foo"));
+        assertEquals(List.of("PUBLIC", "APP"), JdbcUtil.parseH2SchemaSearchPath("SET SCHEMA_SEARCH_PATH PUBLIC, APP"));
+    }
+
+    @Test
+    void toQualifiedSqlIdentifier_handlesNullDatabaseMetaDataWithoutNpe() throws Exception {
+        final Connection conn = mock(Connection.class);
+        when(conn.getMetaData()).thenReturn(null);
+
+        assertEquals("users", JdbcUtil.toQualifiedSqlIdentifier(conn, "users", "tableName"));
+    }
+
+    @Test
+    void dropTableIfExists_readsMetaDataOnceForIdentifierAndTableExists() throws Exception {
+        final Connection conn = mock(Connection.class);
+        final DatabaseMetaData meta = mock(DatabaseMetaData.class);
+        final ResultSet emptyTables = mock(ResultSet.class);
+        when(conn.getMetaData()).thenReturn(meta);
+        when(meta.storesUpperCaseIdentifiers()).thenReturn(true);
+        when(meta.supportsSchemasInTableDefinitions()).thenReturn(true);
+        when(conn.getSchema()).thenReturn("PUBLIC");
+        when(meta.getSearchStringEscape()).thenReturn("\\");
+        when(meta.getTables(any(), any(), any(), any())).thenReturn(emptyTables);
+        when(emptyTables.next()).thenReturn(false);
+        when(conn.prepareStatement(anyString())).thenThrow(new SQLException("Table not found", "42S02"));
+
+        assertFalse(JdbcUtil.dropTableIfExists(conn, "missing_table"));
+        verify(conn, times(1)).getMetaData();
+        verify(meta, times(1)).storesUpperCaseIdentifiers();
+    }
+
+    @Test
+    void abortsTransactionOnStatementError_treatsNullAndFailingMetadataAsUnidentified() throws Exception {
+        final Method method = JdbcUtil.class.getDeclaredMethod("abortsTransactionOnStatementError", Connection.class);
+        method.setAccessible(true);
+
+        final Connection noMetadata = mock(Connection.class);
+        when(noMetadata.getMetaData()).thenReturn(null);
+        assertTrue((Boolean) method.invoke(null, noMetadata));
+
+        final Connection failingMetadata = mock(Connection.class);
+        when(failingMetadata.getMetaData()).thenThrow(new SQLException("closed"));
+        assertTrue((Boolean) method.invoke(null, failingMetadata));
+
+        final Connection mysql = mock(Connection.class);
+        final DatabaseMetaData mysqlMeta = mock(DatabaseMetaData.class);
+        when(mysql.getMetaData()).thenReturn(mysqlMeta);
+        when(mysqlMeta.getDatabaseProductName()).thenReturn("MySQL");
+        assertFalse((Boolean) method.invoke(null, mysql));
+
+        final Connection pg = mock(Connection.class);
+        final DatabaseMetaData pgMeta = mock(DatabaseMetaData.class);
+        when(pg.getMetaData()).thenReturn(pgMeta);
+        when(pgMeta.getDatabaseProductName()).thenReturn("PostgreSQL");
+        assertTrue((Boolean) method.invoke(null, pg));
+    }
+
+    @Test
+    void isTableNotExistsException_excludesConnectionAndCatalogSqlStates() {
+        assertFalse(JdbcUtil.isTableNotExistsException(new SQLException("Connection does not exist", "08003")));
+        assertFalse(JdbcUtil.isTableNotExistsException(new SQLException("Role not found", "28000")));
+        assertFalse(JdbcUtil.isTableNotExistsException(new SQLException("Database does not exist", "3D000")));
+        assertFalse(JdbcUtil.isTableNotExistsException(new SQLException("Statement canceled: target not found", "57014")));
+        assertFalse(JdbcUtil.isTableNotExistsException(new SQLException("Query timeout: result not found", "HYT00")));
+        assertFalse(JdbcUtil.isTableNotExistsException(new SQLException("permission denied: relation not found", "42501")));
+        assertFalse(JdbcUtil.isTableNotExistsException(new java.sql.SQLTransientConnectionException("Host not found")));
+        assertFalse(JdbcUtil.isTableNotExistsException(new java.sql.SQLNonTransientConnectionException("Connection does not exist")));
+        assertFalse(JdbcUtil.isTableNotExistsException(new java.sql.SQLInvalidAuthorizationSpecException("Login not found")));
+        assertFalse(JdbcUtil.isTableNotExistsException(new java.sql.SQLTimeoutException("Result not found before timeout")));
+        assertFalse(JdbcUtil.isTableNotExistsException(new java.sql.SQLRecoverableException("Session no longer exists: connection not found")));
+
+        assertTrue(JdbcUtil.isTableNotExistsException(new SQLException("relation \"t\" does not exist", "42P01")));
+        assertTrue(JdbcUtil.isTableNotExistsException(new SQLException("ORA-00942: table or view does not exist", "42000", 942)));
+        assertTrue(JdbcUtil.isTableNotExistsException(new SQLException("[SQLITE_ERROR] SQL error or missing database (no such table: t)")));
+    }
+
+    // ---- Derby, DuckDB & Missing Schema Diagnostics ----
+
+    @Nested
+    class MissingTableDiagnostics {
+        private static final String DERBY_MISSING = "Table/View 'ORDERS' does not exist.";
+        private static final String DUCKDB_MISSING = "Catalog Error: Table with name orders does not exist!\nDid you mean \"order_items\"?";
+        private static final String DUCKDB_MISSING_SCHEMA = "Catalog Error: Schema with name sales does not exist!";
+
+        @Test
+        void derbyAndDuckDbMissingTableDiagnosticsAreRecognized() {
+            assertTrue(JdbcUtil.isTableNotExistsException(new SQLException(DERBY_MISSING, "42X05", 20000)));
+            assertTrue(JdbcUtil.isTableNotExistsException(new SQLException("Table/View 'APP.ORDERS' does not exist.", "42X05", 30000)));
+            assertTrue(
+                    JdbcUtil.isTableNotExistsException(new SQLException("'DROP TABLE' cannot be performed on 'ORDERS' because it does not exist.", "42Y55")));
+            assertTrue(JdbcUtil.isTableNotExistsException(new SQLException(DERBY_MISSING)));
+            assertTrue(JdbcUtil.isTableNotExistsException(new SQLException(DUCKDB_MISSING)));
+            assertTrue(JdbcUtil.isTableNotExistsException(new SQLException("Catalog Error: Table with name \"My Orders\" does not exist!", null, 0)));
+            assertTrue(JdbcUtil.isTableNotExistsException(new SQLException("Catalog Error: View with name report does not exist!")));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { DERBY_MISSING, DUCKDB_MISSING })
+        void tableExists_derbyOrDuckDbMissingTable_returnsFalse(final String message) throws SQLException {
+            when(mockPreparedStatement.execute())
+                    .thenThrow(DERBY_MISSING.equals(message) ? new SQLException(message, "42X05", 20000) : new SQLException(message));
+
+            assertFalse(JdbcUtil.tableExists(mockConnection, "orders"));
+            verify(mockPreparedStatement).close();
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = { false, true })
+        void createTableIfNotExists_derbyOrDuckDbMissingTable_createsTheTable(final boolean derby) throws SQLException {
+            when(mockPreparedStatement.execute()).thenThrow(derby ? new SQLException(DERBY_MISSING, "42X05", 20000) : new SQLException(DUCKDB_MISSING))
+                    .thenReturn(false);
+
+            assertTrue(JdbcUtil.createTableIfNotExists(mockConnection, "orders", "CREATE TABLE orders(id INT)"));
+            verify(mockConnection).prepareStatement("CREATE TABLE orders(id INT)");
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = { false, true })
+        void dropTableIfExists_derbyOrDuckDbConcurrentDrop_returnsFalse(final boolean derby) throws SQLException {
+            final ResultSet tables = mock(ResultSet.class);
+            when(mockDatabaseMetaData.getTables(null, null, "orders", null)).thenReturn(tables);
+            when(tables.next()).thenReturn(true);
+            when(mockPreparedStatement.execute())
+                    .thenThrow(derby ? new SQLException("'DROP TABLE' cannot be performed on 'ORDERS' because it does not exist.", "42Y55", 30000)
+                            : new SQLException(DUCKDB_MISSING));
+
+            assertFalse(JdbcUtil.dropTableIfExists(mockConnection, "orders"));
+            verify(mockConnection).prepareStatement("DROP TABLE orders");
+            verify(mockPreparedStatement).close();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "Binder Error: Table \"orders\" does not have a column named \"email\"",
+                "Binder Error: Referenced column \"email\" not found in FROM clause!", "Catalog Error: Table Function with name read_orders does not exist!",
+                "Catalog Error: Scalar Function with name lookup does not exist!", "Column schema not found", "Schema sales: column email not found",
+                "Column 'EMAIL' is either not in any table in the FROM list or appears within a join specification and is outside the scope of the join"
+                        + " specification or appears in a HAVING clause and is not in the GROUP BY list.",
+                "User 'BOB' does not have SELECT permission on column 'ID' of table 'APP'.'ORDERS'.",
+                "Permission denied: table with name orders does not exist or is not visible", "Table/View 'ORDERS' does not exist: permission denied",
+                "ERROR: permission denied for schema sales" })
+        void tableExists_unrelatedDerbyOrDuckDbFailure_preservesDriverFailure(final String message) throws SQLException {
+            final SQLException failure = new SQLException(message,
+                    message.startsWith("Column 'EMAIL'") ? "42X04" : message.startsWith("User 'BOB'") ? "42502" : null);
+            when(mockPreparedStatement.execute()).thenThrow(failure);
+
+            assertSame(failure, assertThrows(UncheckedSQLException.class, () -> JdbcUtil.tableExists(mockConnection, "orders")).getCause());
+            verify(mockPreparedStatement).close();
+        }
+
+        private static SQLException missingSchema(final String dialect) {
+            return switch (dialect) {
+                case "derby" -> new SQLException("Schema 'SALES' does not exist", "42Y07", 20000);
+                case "postgresql" -> new SQLException("ERROR: schema \"sales\" does not exist", "3F000");
+                case "duckdb" -> new SQLException(DUCKDB_MISSING_SCHEMA);
+                default -> new SQLException("Schema \"SALES\" not found");
+            };
+        }
+
+        @Test
+        void missingSchemaDiagnosticsAreRecognized() {
+            for (final String dialect : new String[] { "derby", "postgresql", "duckdb", "message" }) {
+                assertTrue(JdbcUtil.isTableNotExistsException(missingSchema(dialect)), dialect);
+            }
+            assertTrue(JdbcUtil.isTableNotExistsException(new SQLException("ERROR: schema \"sales\" does not exist")));
+            assertFalse(JdbcUtil.isTableNotExistsException(new SQLException("ERROR: permission denied for schema sales", "42501")));
+            assertFalse(JdbcUtil.isTableNotExistsException(new SQLException("ERROR: permission denied for schema sales")));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "derby", "postgresql", "duckdb", "message" })
+        void tableExists_missingSchema_returnsFalse(final String dialect) throws SQLException {
+            when(mockPreparedStatement.execute()).thenThrow(missingSchema(dialect));
+
+            assertFalse(JdbcUtil.tableExists(mockConnection, "orders"));
+            verify(mockPreparedStatement).close();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "derby", "postgresql", "duckdb", "message" })
+        void dropTableIfExists_missingSchemaAtDrop_returnsFalse(final String dialect) throws SQLException {
+            final ResultSet tables = mock(ResultSet.class);
+            when(mockDatabaseMetaData.getTables(null, null, "orders", null)).thenReturn(tables);
+            when(tables.next()).thenReturn(true);
+            when(mockPreparedStatement.execute()).thenThrow(missingSchema(dialect));
+
+            assertFalse(JdbcUtil.dropTableIfExists(mockConnection, "orders"));
+            verify(mockConnection).prepareStatement("DROP TABLE orders");
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "derby", "postgresql", "duckdb", "message" })
+        void createTableIfNotExists_missingSchema_failsWithTheCreateError(final String dialect) throws SQLException {
+            final SQLException createFailure = new SQLException("CREATE failed: schema SALES does not exist", "42000");
+            when(mockPreparedStatement.execute()).thenThrow(missingSchema(dialect), createFailure, missingSchema(dialect));
+
+            final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class,
+                    () -> JdbcUtil.createTableIfNotExists(mockConnection, "orders", "CREATE TABLE orders(id INT)"));
+            assertSame(createFailure, thrown.getCause());
+            verify(mockConnection).prepareStatement("CREATE TABLE orders(id INT)");
+        }
+    }
+
+    // ---- PostgreSQL DDL Savepoint Protection & Release Behavior ----
+
+    @Nested
+    class PostgreSqlDdlSavepoints {
+
+        @SuppressWarnings("unchecked")
+        private static <E extends Throwable> void sneakyThrow(final Throwable e) throws E {
+            throw (E) e;
+        }
+
+        private static Connection postgreSqlConnectionWithMissingTable(final Savepoint spProbe, final Savepoint spCreate, final SQLException createFailure)
+                throws SQLException {
+            final Connection pgConn = mock(Connection.class);
+            final DatabaseMetaData pgMeta = mock(DatabaseMetaData.class);
+            final ResultSet notExistsRs = mock(ResultSet.class);
+            final PreparedStatement probeStmt = mock(PreparedStatement.class);
+            final PreparedStatement failCreateStmt = mock(PreparedStatement.class);
+
+            when(pgConn.getMetaData()).thenReturn(pgMeta);
+            when(pgConn.getAutoCommit()).thenReturn(false);
+            when(pgConn.setSavepoint()).thenReturn(spProbe, spCreate);
+            when(pgConn.getSchema()).thenReturn("public");
+            when(pgMeta.getDatabaseProductName()).thenReturn("PostgreSQL");
+            when(pgMeta.supportsSchemasInTableDefinitions()).thenReturn(true);
+            when(pgMeta.getSearchStringEscape()).thenReturn("\\");
+            when(notExistsRs.next()).thenReturn(false);
+            when(pgMeta.getTables(any(), anyString(), anyString(), any())).thenReturn(notExistsRs);
+            when(pgConn.prepareStatement("SELECT 1 FROM p4_tbl WHERE 1 > 2")).thenReturn(probeStmt);
+            when(probeStmt.execute()).thenThrow(new SQLException("relation \"p4_tbl\" does not exist", "42P01"));
+            when(pgConn.prepareStatement("CREATE TABLE p4_tbl (id INT)")).thenReturn(failCreateStmt);
+            when(failCreateStmt.execute()).thenThrow(createFailure);
+
+            return pgConn;
+        }
+
+        private static Connection postgreSqlConnectionWithExistingTable(final String tableName) throws SQLException {
+            final Connection pgConn = mock(Connection.class);
+            final DatabaseMetaData pgMeta = mock(DatabaseMetaData.class);
+            final ResultSet existsRs = mock(ResultSet.class);
+
+            when(pgConn.getMetaData()).thenReturn(pgMeta);
+            when(pgConn.getAutoCommit()).thenReturn(false);
+            when(pgConn.getSchema()).thenReturn("public");
+            when(pgMeta.getDatabaseProductName()).thenReturn("PostgreSQL");
+            when(pgMeta.supportsSchemasInTableDefinitions()).thenReturn(true);
+            when(pgMeta.getSearchStringEscape()).thenReturn("\\");
+            when(existsRs.next()).thenReturn(true);
+            when(existsRs.getString("TABLE_NAME")).thenReturn(tableName);
+            when(existsRs.getString("TABLE_SCHEM")).thenReturn("public");
+            when(pgMeta.getTables(any(), anyString(), anyString(), any())).thenReturn(existsRs);
+
+            return pgConn;
+        }
+
+        @Test
+        void postgreSqlSavepointProtectionInCreateAndDropTable() throws SQLException {
+            final Connection pgConn = mock(Connection.class);
+            final DatabaseMetaData pgMeta = mock(DatabaseMetaData.class);
+            final ResultSet notExistsRs = mock(ResultSet.class);
+            final ResultSet existsRs = mock(ResultSet.class);
+            final PreparedStatement probeStmt = mock(PreparedStatement.class);
+            final PreparedStatement failCreateStmt = mock(PreparedStatement.class);
+            final PreparedStatement failDropStmt = mock(PreparedStatement.class);
+            final Savepoint spProbe = mock(Savepoint.class);
+            final Savepoint spCreate = mock(Savepoint.class);
+            final Savepoint spDrop = mock(Savepoint.class);
+
+            when(pgConn.getMetaData()).thenReturn(pgMeta);
+            when(pgConn.getAutoCommit()).thenReturn(false);
+            when(pgConn.setSavepoint()).thenReturn(spProbe, spCreate, spDrop);
+            when(pgConn.getSchema()).thenReturn("public");
+            when(pgMeta.getDatabaseProductName()).thenReturn("PostgreSQL");
+            when(pgMeta.supportsSchemasInTableDefinitions()).thenReturn(true);
+            when(pgMeta.getSearchStringEscape()).thenReturn("\\");
+
+            when(notExistsRs.next()).thenReturn(false);
+            when(existsRs.next()).thenReturn(true, true);
+            when(existsRs.getString("TABLE_NAME")).thenReturn("race_tbl");
+            when(existsRs.getString("TABLE_SCHEM")).thenReturn("public");
+
+            when(pgMeta.getTables(any(), anyString(), anyString(), any())).thenReturn(notExistsRs, notExistsRs, notExistsRs, existsRs, existsRs);
+            when(pgConn.prepareStatement("SELECT 1 FROM race_tbl WHERE 1 > 2")).thenReturn(probeStmt);
+            when(probeStmt.execute()).thenThrow(new SQLException("relation \"race_tbl\" does not exist", "42P01"));
+            when(pgConn.prepareStatement("CREATE TABLE race_tbl (id INT)")).thenReturn(failCreateStmt);
+            when(failCreateStmt.execute()).thenThrow(new SQLException("relation \"race_tbl\" already exists", "42P07"));
+            when(pgConn.prepareStatement("DROP TABLE race_tbl")).thenReturn(failDropStmt);
+            when(failDropStmt.execute()).thenThrow(new SQLException("relation \"race_tbl\" does not exist", "42P01"));
+
+            assertFalse(JdbcUtil.createTableIfNotExists(pgConn, "race_tbl", "CREATE TABLE race_tbl (id INT)"));
+            verify(pgConn).rollback(spCreate);
+            verify(pgConn).releaseSavepoint(spCreate);
+
+            assertFalse(JdbcUtil.dropTableIfExists(pgConn, "race_tbl"));
+            verify(pgConn).rollback(spDrop);
+            verify(pgConn).releaseSavepoint(spDrop);
+        }
+
+        @Test
+        void createTableSavepointReleaseErrorStaysSuppressedOnCreateFailure() throws SQLException {
+            final Savepoint spProbe = mock(Savepoint.class);
+            final Savepoint spCreate = mock(Savepoint.class);
+            final SQLException createFailure = new SQLException("permission denied for schema public", "42501");
+            final Connection pgConn = postgreSqlConnectionWithMissingTable(spProbe, spCreate, createFailure);
+            final LinkageError releaseError = new LinkageError("release failed");
+            doThrow(releaseError).when(pgConn).releaseSavepoint(spCreate);
+
+            final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class,
+                    () -> JdbcUtil.createTableIfNotExists(pgConn, "p4_tbl", "CREATE TABLE p4_tbl (id INT)"));
+            assertSame(createFailure, thrown.getCause());
+            assertTrue(Arrays.asList(createFailure.getSuppressed()).contains(releaseError));
+            verify(pgConn, Mockito.atLeastOnce()).rollback(spCreate);
+        }
+
+        @Test
+        void createTableUndeclaredInterruptedReleaseRestoresInterruptFlag() throws SQLException {
+            final Savepoint spProbe = mock(Savepoint.class);
+            final Savepoint spCreate = mock(Savepoint.class);
+            final SQLException createFailure = new SQLException("permission denied for schema public", "42501");
+            final Connection pgConn = postgreSqlConnectionWithMissingTable(spProbe, spCreate, createFailure);
+            final InterruptedException interrupted = new InterruptedException("release interrupted");
+            doAnswer(inv -> {
+                sneakyThrow(interrupted);
+                return null;
+            }).when(pgConn).releaseSavepoint(spCreate);
+
+            try {
+                final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class,
+                        () -> JdbcUtil.createTableIfNotExists(pgConn, "p4_tbl", "CREATE TABLE p4_tbl (id INT)"));
+                assertSame(createFailure, thrown.getCause());
+                assertTrue(Arrays.asList(createFailure.getSuppressed()).contains(interrupted));
+                assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+        }
+
+        @Test
+        void createTableRuntimeFailureKeepsReleaseErrorSuppressed() throws SQLException {
+            final Savepoint spProbe = mock(Savepoint.class);
+            final Savepoint spCreate = mock(Savepoint.class);
+            final Connection pgConn = postgreSqlConnectionWithMissingTable(spProbe, spCreate, new SQLException("unused"));
+            final PreparedStatement failingStmt = mock(PreparedStatement.class);
+            final IllegalStateException createFailure = new IllegalStateException("driver bug");
+            when(pgConn.prepareStatement("CREATE TABLE p4_tbl (id INT)")).thenReturn(failingStmt);
+            when(failingStmt.execute()).thenThrow(createFailure);
+            final LinkageError releaseError = new LinkageError("release failed");
+            doThrow(releaseError).when(pgConn).releaseSavepoint(spCreate);
+
+            assertSame(createFailure,
+                    assertThrows(IllegalStateException.class, () -> JdbcUtil.createTableIfNotExists(pgConn, "p4_tbl", "CREATE TABLE p4_tbl (id INT)")));
+            assertTrue(Arrays.asList(createFailure.getSuppressed()).contains(releaseError));
+            verify(pgConn).rollback(spCreate);
+        }
+
+        @Test
+        void createTableSuccessIgnoresQuietReleaseFailures() throws SQLException {
+            for (final Throwable releaseFailure : new Throwable[] { new SQLException("release failed"), new java.io.IOException("undeclared"),
+                    new AbstractMethodError("releaseSavepoint") }) {
+                final Savepoint spProbe = mock(Savepoint.class);
+                final Savepoint spCreate = mock(Savepoint.class);
+                final Connection pgConn = postgreSqlConnectionWithMissingTable(spProbe, spCreate, new SQLException("unused"));
+                final PreparedStatement okStmt = mock(PreparedStatement.class);
+                when(pgConn.prepareStatement("CREATE TABLE p4_tbl (id INT)")).thenReturn(okStmt);
+                when(okStmt.execute()).thenReturn(false);
+                doAnswer(inv -> {
+                    sneakyThrow(releaseFailure);
+                    return null;
+                }).when(pgConn).releaseSavepoint(spCreate);
+
+                assertTrue(JdbcUtil.createTableIfNotExists(pgConn, "p4_tbl", "CREATE TABLE p4_tbl (id INT)"));
+                verify(pgConn, never()).rollback(spCreate);
+            }
+        }
+
+        @Test
+        void createTableRollbackFailureStaysSuppressedOnCreateFailure() throws SQLException {
+            final Savepoint spProbe = mock(Savepoint.class);
+            final Savepoint spCreate = mock(Savepoint.class);
+            final SQLException createFailure = new SQLException("permission denied for schema public", "42501");
+            final Connection pgConn = postgreSqlConnectionWithMissingTable(spProbe, spCreate, createFailure);
+            final LinkageError rollbackError = new LinkageError("rollback failed");
+            doThrow(rollbackError).when(pgConn).rollback(spCreate);
+
+            final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class,
+                    () -> JdbcUtil.createTableIfNotExists(pgConn, "p4_tbl", "CREATE TABLE p4_tbl (id INT)"));
+            assertSame(createFailure, thrown.getCause());
+            assertTrue(Arrays.asList(createFailure.getSuppressed()).contains(rollbackError));
+            verify(pgConn).releaseSavepoint(spCreate);
+        }
+
+        @Test
+        void createTableUndeclaredInterruptedRollbackRestoresInterruptFlag() throws SQLException {
+            final Savepoint spProbe = mock(Savepoint.class);
+            final Savepoint spCreate = mock(Savepoint.class);
+            final SQLException createFailure = new SQLException("permission denied for schema public", "42501");
+            final Connection pgConn = postgreSqlConnectionWithMissingTable(spProbe, spCreate, createFailure);
+            final InterruptedException interrupted = new InterruptedException("rollback interrupted");
+            doAnswer(inv -> {
+                sneakyThrow(interrupted);
+                return null;
+            }).when(pgConn).rollback(spCreate);
+
+            try {
+                final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class,
+                        () -> JdbcUtil.createTableIfNotExists(pgConn, "p4_tbl", "CREATE TABLE p4_tbl (id INT)"));
+                assertSame(createFailure, thrown.getCause());
+                assertTrue(Arrays.asList(createFailure.getSuppressed()).contains(interrupted));
+                assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+        }
+
+        @Test
+        void createTableRecheckInterruptedRestoresInterruptFlag() throws SQLException {
+            final Connection conn = mock(Connection.class);
+            final DatabaseMetaData meta = mock(DatabaseMetaData.class);
+            final ResultSet notExistsRs = mock(ResultSet.class);
+            final PreparedStatement probeStmt = mock(PreparedStatement.class);
+            final PreparedStatement failCreateStmt = mock(PreparedStatement.class);
+            final SQLException createFailure = new SQLException("CREATE command denied", "42000");
+            final InterruptedException interrupted = new InterruptedException("re-check interrupted");
+
+            when(conn.getMetaData()).thenReturn(meta);
+            when(conn.getAutoCommit()).thenReturn(true);
+            when(meta.getDatabaseProductName()).thenReturn("MySQL");
+            when(meta.getSearchStringEscape()).thenReturn("\\");
+            when(notExistsRs.next()).thenReturn(false);
+            when(meta.getTables(any(), any(), anyString(), any())).thenReturn(notExistsRs);
+            when(conn.prepareStatement("SELECT 1 FROM p4_tbl WHERE 1 > 2")).thenReturn(probeStmt);
+            when(probeStmt.execute()).thenThrow(new SQLException("Table 'db.p4_tbl' doesn't exist", "42S02", 1146)).thenAnswer(inv -> {
+                sneakyThrow(interrupted);
+                return false;
+            });
+            when(conn.prepareStatement("CREATE TABLE p4_tbl (id INT)")).thenReturn(failCreateStmt);
+            when(failCreateStmt.execute()).thenThrow(createFailure);
+
+            try {
+                final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class,
+                        () -> JdbcUtil.createTableIfNotExists(conn, "p4_tbl", "CREATE TABLE p4_tbl (id INT)"));
+                assertSame(createFailure, thrown.getCause());
+                assertTrue(Arrays.asList(createFailure.getSuppressed()).contains(interrupted), Arrays.toString(createFailure.getSuppressed()));
+                assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+        }
+
+        @Test
+        void dropTableNotFoundWithoutSavepointInPostgreSqlTransactionThrows() throws SQLException {
+            final Connection pgConn = postgreSqlConnectionWithExistingTable("p5_tbl");
+            final PreparedStatement dropStmt = mock(PreparedStatement.class);
+            final SQLException notFound = new SQLException("relation \"p5_tbl\" does not exist", "42P01");
+            when(pgConn.setSavepoint()).thenThrow(new SQLFeatureNotSupportedException("savepoints are not supported", "0A000"));
+            when(pgConn.prepareStatement("DROP TABLE p5_tbl")).thenReturn(dropStmt);
+            when(dropStmt.execute()).thenThrow(notFound);
+
+            final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, () -> JdbcUtil.dropTableIfExists(pgConn, "p5_tbl"));
+            assertSame(notFound, thrown.getCause());
+            assertTrue(thrown.getMessage().contains("Failed to drop table: p5_tbl"), thrown.getMessage());
+            assertEquals(0, notFound.getSuppressed().length);
+            verify(pgConn, never()).rollback(any(Savepoint.class));
+            verify(pgConn, never()).rollback();
+
+            when(pgConn.getAutoCommit()).thenReturn(true);
+            assertFalse(JdbcUtil.dropTableIfExists(pgConn, "p5_tbl"));
+        }
+
+        @Test
+        void dropTableNotFoundWithFailedSavepointRollbackThrows() throws SQLException {
+            final Connection pgConn = postgreSqlConnectionWithExistingTable("p5_tbl");
+            final PreparedStatement dropStmt = mock(PreparedStatement.class);
+            final Savepoint spDrop = mock(Savepoint.class);
+            final SQLException notFound = new SQLException("relation \"p5_tbl\" does not exist", "42P01");
+            final SQLException rollbackFailure = new SQLException("connection lost", "08006");
+            when(pgConn.setSavepoint()).thenReturn(spDrop);
+            doThrow(rollbackFailure).when(pgConn).rollback(spDrop);
+            when(pgConn.prepareStatement("DROP TABLE p5_tbl")).thenReturn(dropStmt);
+            when(dropStmt.execute()).thenThrow(notFound);
+
+            final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, () -> JdbcUtil.dropTableIfExists(pgConn, "p5_tbl"));
+            assertSame(notFound, thrown.getCause());
+            assertArrayEquals(new Throwable[] { rollbackFailure }, notFound.getSuppressed());
+            verify(pgConn).releaseSavepoint(spDrop);
+        }
+
+        @Test
+        void dropTableNonSqlFailureRollsBackToSavepointAndPropagates() throws SQLException {
+            for (final Throwable dropFailure : new Throwable[] { new LinkageError("driver linkage"), new IllegalStateException("driver bug"),
+                    new java.io.IOException("undeclared") }) {
+                final Connection pgConn = postgreSqlConnectionWithExistingTable("p5_tbl");
+                final PreparedStatement dropStmt = mock(PreparedStatement.class);
+                final Savepoint spDrop = mock(Savepoint.class);
+                final SQLException rollbackFailure = new SQLException("rollback failed");
+                when(pgConn.setSavepoint()).thenReturn(spDrop);
+                doThrow(rollbackFailure).when(pgConn).rollback(spDrop);
+                when(pgConn.prepareStatement("DROP TABLE p5_tbl")).thenReturn(dropStmt);
+                doAnswer(inv -> {
+                    sneakyThrow(dropFailure);
+                    return null;
+                }).when(dropStmt).execute();
+
+                final Throwable thrown = assertThrows(Throwable.class, () -> JdbcUtil.dropTableIfExists(pgConn, "p5_tbl"));
+                assertSame(dropFailure, thrown);
+                assertTrue(Arrays.asList(dropFailure.getSuppressed()).contains(rollbackFailure), dropFailure.toString());
+                verify(pgConn).rollback(spDrop);
+                verify(pgConn).releaseSavepoint(spDrop);
+            }
+        }
+
+        @Test
+        void createTableErrorOrUndeclaredCheckedFailureRollsBackToSavepointAndPropagates() throws SQLException {
+            for (final Throwable createFailure : new Throwable[] { new LinkageError("driver linkage"), new java.io.IOException("undeclared") }) {
+                final Savepoint spProbe = mock(Savepoint.class);
+                final Savepoint spCreate = mock(Savepoint.class);
+                final Connection pgConn = postgreSqlConnectionWithMissingTable(spProbe, spCreate, new SQLException("unused"));
+                final PreparedStatement failingStmt = mock(PreparedStatement.class);
+                when(pgConn.prepareStatement("CREATE TABLE p4_tbl (id INT)")).thenReturn(failingStmt);
+                doAnswer(inv -> {
+                    sneakyThrow(createFailure);
+                    return null;
+                }).when(failingStmt).execute();
+                final DatabaseMetaData pgMeta = pgConn.getMetaData();
+
+                final Throwable thrown = assertThrows(Throwable.class, () -> JdbcUtil.createTableIfNotExists(pgConn, "p4_tbl", "CREATE TABLE p4_tbl (id INT)"));
+                assertSame(createFailure, thrown);
+                assertEquals(0, createFailure.getSuppressed().length);
+                verify(pgConn).rollback(spCreate);
+                verify(pgConn).releaseSavepoint(spCreate);
+                verify(pgMeta, times(2)).getTables(any(), anyString(), anyString(), any());
+            }
+        }
+
+        @Test
+        void createTableFailureWithoutSavepointInPostgreSqlTransactionThrowsWithoutRecheck() throws SQLException {
+            final Savepoint spProbe = mock(Savepoint.class);
+            final SQLException alreadyExists = new SQLException("relation \"p4_tbl\" already exists", "42P07");
+            final Connection pgConn = postgreSqlConnectionWithMissingTable(spProbe, null, alreadyExists);
+            when(pgConn.setSavepoint()).thenReturn(spProbe).thenThrow(new SQLFeatureNotSupportedException("savepoints are not supported", "0A000"));
+            final DatabaseMetaData pgMeta = pgConn.getMetaData();
+            final ResultSet existsRs = mock(ResultSet.class);
+            final ResultSet notExistsRs = mock(ResultSet.class);
+            when(existsRs.next()).thenReturn(true);
+            when(existsRs.getString("TABLE_NAME")).thenReturn("p4_tbl");
+            when(existsRs.getString("TABLE_SCHEM")).thenReturn("public");
+            when(pgMeta.getTables(any(), anyString(), anyString(), any())).thenReturn(notExistsRs, notExistsRs, existsRs);
+
+            final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class,
+                    () -> JdbcUtil.createTableIfNotExists(pgConn, "p4_tbl", "CREATE TABLE p4_tbl (id INT)"));
+            assertSame(alreadyExists, thrown.getCause());
+            assertTrue(thrown.getMessage().contains("Failed to create table: p4_tbl"), thrown.getMessage());
+            assertEquals(0, alreadyExists.getSuppressed().length);
+            verify(pgMeta, times(2)).getTables(any(), anyString(), anyString(), any());
+            verify(pgConn, times(2)).setSavepoint();
+            verify(pgConn, never()).rollback();
+        }
+
+        @Test
+        void dropTableQuotedThenUnquotedRetryUsesRetrySavepoint() throws SQLException {
+            for (int mode = 0; mode < 4; mode++) {
+                final Connection pgConn = postgreSqlConnectionWithExistingTable("p5_tbl");
+                final DatabaseMetaData pgMeta = pgConn.getMetaData();
+                when(pgMeta.getIdentifierQuoteString()).thenReturn("\"");
+                final Savepoint spDrop = mock(Savepoint.class);
+                final Savepoint spRetry = mock(Savepoint.class);
+                final PreparedStatement quotedStmt = mock(PreparedStatement.class);
+                final PreparedStatement retryStmt = mock(PreparedStatement.class);
+                final SQLException quotedMiss = new SQLException("relation \"p5_tbl\" does not exist", "42P01");
+                final SQLException retryMiss = new SQLException("table \"p5_tbl\" does not exist", "42P01");
+                final SQLException retryRollbackFailure = new SQLException("connection lost", "08006");
+                final LinkageError retryError = new LinkageError("driver linkage");
+                when(pgConn.setSavepoint()).thenReturn(spDrop, spRetry);
+                when(pgConn.prepareStatement("DROP TABLE \"p5_tbl\"")).thenReturn(quotedStmt);
+                when(quotedStmt.execute()).thenThrow(quotedMiss);
+                when(pgConn.prepareStatement("DROP TABLE p5_tbl")).thenReturn(retryStmt);
+
+                switch (mode) {
+                    case 0 -> when(retryStmt.execute()).thenReturn(false);
+                    case 1 -> when(retryStmt.execute()).thenThrow(retryMiss);
+                    case 2 -> {
+                        when(retryStmt.execute()).thenThrow(retryMiss);
+                        doThrow(retryRollbackFailure).when(pgConn).rollback(spRetry);
+                    }
+                    default -> when(retryStmt.execute()).thenThrow(retryError);
+                }
+
+                try (MockedStatic<SqlIdentifierUtil> quoting = mockStatic(SqlIdentifierUtil.class, Answers.CALLS_REAL_METHODS)) {
+                    quoting.when(SqlIdentifierUtil::isIdentifierQuotingEnabled).thenReturn(true);
+
+                    switch (mode) {
+                        case 0 -> assertTrue(JdbcUtil.dropTableIfExists(pgConn, "p5_tbl"));
+                        case 1 -> assertFalse(JdbcUtil.dropTableIfExists(pgConn, "p5_tbl"));
+                        case 2 -> {
+                            final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, () -> JdbcUtil.dropTableIfExists(pgConn, "p5_tbl"));
+                            assertSame(retryMiss, thrown.getCause());
+                            assertArrayEquals(new Throwable[] { retryRollbackFailure }, retryMiss.getSuppressed());
+                        }
+                        default -> assertSame(retryError, assertThrows(LinkageError.class, () -> JdbcUtil.dropTableIfExists(pgConn, "p5_tbl")));
+                    }
+                }
+
+                final String scenario = "mode " + mode;
+                verify(pgConn, times(1).description(scenario)).rollback(spDrop);
+                verify(pgConn, times(1).description(scenario)).releaseSavepoint(spDrop);
+                verify(retryStmt, times(1).description(scenario)).execute();
+                verify(pgConn, times(mode == 0 ? 0 : 1).description(scenario)).rollback(spRetry);
+                verify(pgConn, times(1).description(scenario)).releaseSavepoint(spRetry);
+            }
+        }
+    }
+
+    @Nested
+    class ProbeSavepointAnsweredFailureRelease {
+
+        private Savepoint savepoint;
+
+        @BeforeEach
+        void usePostgreSqlInTransaction() throws SQLException {
+            savepoint = mock(Savepoint.class);
+            when(mockDatabaseMetaData.getDatabaseProductName()).thenReturn("PostgreSQL");
+            when(mockConnection.getAutoCommit()).thenReturn(false);
+            when(mockConnection.setSavepoint()).thenReturn(savepoint);
+        }
+
+        @Test
+        void tableExistsRethrowsReleaseErrorOfAnsweredProbeFailure() throws SQLException {
+            when(mockPreparedStatement.execute()).thenThrow(new SQLException("relation \"users\" does not exist", "42P01"));
+            final LinkageError releaseError = new LinkageError("release failed");
+            doThrow(releaseError).when(mockConnection).releaseSavepoint(savepoint);
+
+            assertSame(releaseError, assertThrows(LinkageError.class, () -> JdbcUtil.tableExists(mockConnection, "users")));
+            verify(mockConnection).rollback(savepoint);
+        }
+
+        @Test
+        void tableExistsAnswersFalseWhenReleaseOfAnsweredProbeFailsWithSqlException() throws SQLException {
+            when(mockPreparedStatement.execute()).thenThrow(new SQLException("relation \"users\" does not exist", "42P01"));
+            doThrow(new SQLException("release failed")).when(mockConnection).releaseSavepoint(savepoint);
+
+            assertFalse(JdbcUtil.tableExists(mockConnection, "users"));
+            verify(mockConnection).rollback(savepoint);
+            verify(mockConnection).releaseSavepoint(savepoint);
+        }
+
+        @Test
+        void createTableIfNotExistsRethrowsReleaseErrorWhenCreatedConcurrently() throws SQLException {
+            final String schema = "CREATE TABLE users (id INT)";
+            when(mockPreparedStatement.execute())
+                    .thenThrow(new SQLException("relation \"users\" does not exist", "42P01"), new SQLException("relation \"users\" already exists", "42P07"))
+                    .thenReturn(false);
+            final LinkageError releaseError = new LinkageError("release failed");
+            doNothing().doThrow(releaseError).doNothing().when(mockConnection).releaseSavepoint(savepoint);
+
+            assertSame(releaseError, assertThrows(LinkageError.class, () -> JdbcUtil.createTableIfNotExists(mockConnection, "users", schema)));
+            verify(mockConnection, times(3)).releaseSavepoint(savepoint);
+        }
+
+        @Test
+        void createTableIfNotExistsAnswersFalseWhenCreatedConcurrentlyAndReleaseFailsWithSqlException() throws SQLException {
+            final String schema = "CREATE TABLE users (id INT)";
+            when(mockPreparedStatement.execute())
+                    .thenThrow(new SQLException("relation \"users\" does not exist", "42P01"), new SQLException("relation \"users\" already exists", "42P07"))
+                    .thenReturn(false);
+            doNothing().doThrow(new SQLException("release failed")).doNothing().when(mockConnection).releaseSavepoint(savepoint);
+
+            assertFalse(JdbcUtil.createTableIfNotExists(mockConnection, "users", schema));
+        }
+
+        @Test
+        void dropTableIfExistsRethrowsReleaseErrorWhenDroppedConcurrently() throws SQLException {
+            when(mockPreparedStatement.execute()).thenReturn(false).thenThrow(new SQLException("relation \"users\" does not exist", "42P01"));
+            final LinkageError releaseError = new LinkageError("release failed");
+            doNothing().doThrow(releaseError).when(mockConnection).releaseSavepoint(savepoint);
+
+            assertSame(releaseError, assertThrows(LinkageError.class, () -> JdbcUtil.dropTableIfExists(mockConnection, "users")));
+            verify(mockConnection, times(2)).releaseSavepoint(savepoint);
+            verify(mockConnection).rollback(savepoint);
+        }
+
+        @Test
+        void dropTableIfExistsAnswersFalseWhenDroppedConcurrentlyAndReleaseFailsWithSqlException() throws SQLException {
+            when(mockPreparedStatement.execute()).thenReturn(false).thenThrow(new SQLException("relation \"users\" does not exist", "42P01"));
+            doNothing().doThrow(new SQLException("release failed")).when(mockConnection).releaseSavepoint(any());
+
+            assertFalse(JdbcUtil.dropTableIfExists(mockConnection, "users"));
+        }
+
+        @Test
+        void tableExistsKeepsReleaseErrorSuppressedOnThrownProbeFailure() throws SQLException {
+            final SQLException probeFailure = new SQLException("permission denied for table users", "42501");
+            when(mockPreparedStatement.execute()).thenThrow(probeFailure);
+            final LinkageError releaseError = new LinkageError("release failed");
+            doThrow(releaseError).when(mockConnection).releaseSavepoint(savepoint);
+
+            final Exception thrown = assertThrows(Exception.class, () -> JdbcUtil.tableExists(mockConnection, "users"));
+            assertSame(probeFailure, thrown.getCause());
+            assertTrue(Arrays.asList(probeFailure.getSuppressed()).contains(releaseError));
+        }
+    }
+
+    @Nested
+    class ProbeSavepointSuccessRelease {
+
+        private Savepoint probeSavepoint;
+        private Savepoint statementSavepoint;
+
+        @BeforeEach
+        void usePostgreSqlInTransaction() throws SQLException {
+            probeSavepoint = mock(Savepoint.class);
+            statementSavepoint = mock(Savepoint.class);
+            when(mockDatabaseMetaData.getDatabaseProductName()).thenReturn("PostgreSQL");
+            when(mockConnection.getAutoCommit()).thenReturn(false);
+            when(mockConnection.setSavepoint()).thenReturn(probeSavepoint, statementSavepoint);
+        }
+
+        @Test
+        void tableExistsDoesNotRollBackSuccessfulProbeWhenReleaseFailsWithError() throws SQLException {
+            when(mockPreparedStatement.execute()).thenReturn(false);
+            final LinkageError releaseError = new LinkageError("release failed");
+            doThrow(releaseError).when(mockConnection).releaseSavepoint(probeSavepoint);
+
+            assertSame(releaseError, assertThrows(LinkageError.class, () -> JdbcUtil.tableExists(mockConnection, "users")));
+            verify(mockConnection, never()).rollback(any(Savepoint.class));
+            verify(mockConnection).releaseSavepoint(probeSavepoint);
+        }
+
+        @Test
+        void createTableIfNotExistsDoesNotRollBackSuccessfulCreateWhenReleaseFailsWithError() throws SQLException {
+            when(mockPreparedStatement.execute()).thenThrow(new SQLException("relation \"users\" does not exist", "42P01")).thenReturn(false);
+            final LinkageError releaseError = new LinkageError("release failed");
+            doNothing().when(mockConnection).releaseSavepoint(probeSavepoint);
+            doThrow(releaseError).when(mockConnection).releaseSavepoint(statementSavepoint);
+
+            assertSame(releaseError,
+                    assertThrows(LinkageError.class, () -> JdbcUtil.createTableIfNotExists(mockConnection, "users", "CREATE TABLE users (id INT)")));
+            verify(mockConnection).rollback(probeSavepoint);
+            verify(mockConnection, never()).rollback(statementSavepoint);
+            verify(mockConnection).releaseSavepoint(statementSavepoint);
+        }
+
+        @Test
+        void createTableIfNotExistsReturnsTrueWhenReleaseFailsQuietly() throws SQLException {
+            when(mockPreparedStatement.execute()).thenThrow(new SQLException("relation \"users\" does not exist", "42P01")).thenReturn(false);
+            doThrow(new SQLException("release failed")).when(mockConnection).releaseSavepoint(statementSavepoint);
+
+            assertTrue(JdbcUtil.createTableIfNotExists(mockConnection, "users", "CREATE TABLE users (id INT)"));
+            verify(mockConnection, never()).rollback(statementSavepoint);
+        }
+
+        @Test
+        void dropTableIfExistsDoesNotRollBackSuccessfulDropWhenReleaseFailsWithError() throws SQLException {
+            when(mockPreparedStatement.execute()).thenReturn(false);
+            final LinkageError releaseError = new LinkageError("release failed");
+            doNothing().when(mockConnection).releaseSavepoint(probeSavepoint);
+            doThrow(releaseError).when(mockConnection).releaseSavepoint(statementSavepoint);
+
+            assertSame(releaseError, assertThrows(LinkageError.class, () -> JdbcUtil.dropTableIfExists(mockConnection, "users")));
+            verify(mockConnection, never()).rollback(any(Savepoint.class));
+            verify(mockConnection).releaseSavepoint(statementSavepoint);
+        }
+
+        @Test
+        void dropTableIfExistsReturnsTrueWhenReleaseFailsQuietly() throws SQLException {
+            when(mockPreparedStatement.execute()).thenReturn(false);
+            doThrow(new AbstractMethodError("releaseSavepoint")).when(mockConnection).releaseSavepoint(statementSavepoint);
+
+            assertTrue(JdbcUtil.dropTableIfExists(mockConnection, "users"));
+            verify(mockConnection, never()).rollback(any(Savepoint.class));
+        }
+
+        @Test
+        void dropTableIfExistsStillRollsBackFailedDrop() throws SQLException {
+            final SQLException dropFailure = new SQLException("permission denied", "42501");
+            when(mockPreparedStatement.execute()).thenReturn(false).thenThrow(dropFailure);
+
+            final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, () -> JdbcUtil.dropTableIfExists(mockConnection, "users"));
+            assertSame(dropFailure, thrown.getCause());
+            verify(mockConnection).rollback(statementSavepoint);
+            verify(mockConnection).releaseSavepoint(statementSavepoint);
+        }
+
+        @Test
+        void searchPathQueryIsNotRolledBackWhenReleaseFailsWithError() throws SQLException {
+            final Statement searchPathStatement = mock(Statement.class);
+            final ResultSet searchPathRows = mock(ResultSet.class);
+            when(mockConnection.getSchema()).thenReturn("current");
+            when(mockConnection.createStatement()).thenReturn(searchPathStatement);
+            when(searchPathStatement.executeQuery("SELECT current_schemas(true)")).thenReturn(searchPathRows);
+            when(searchPathRows.next()).thenReturn(false);
+            final LinkageError releaseError = new LinkageError("release failed");
+            doThrow(releaseError).when(mockConnection).releaseSavepoint(probeSavepoint);
+
+            assertSame(releaseError, assertThrows(LinkageError.class, () -> JdbcUtil.tableExists(mockConnection, "\"Some Table\"")));
+            verify(mockConnection, never()).rollback(any(Savepoint.class));
+            verify(searchPathRows).close();
+            verify(searchPathStatement).close();
+        }
+
+        @Test
+        void tableExistsAnswersFalseWhenReleaseOfAnsweredProbeFailsWithAbstractMethodError() throws SQLException {
+            when(mockPreparedStatement.execute()).thenThrow(new SQLException("relation \"users\" does not exist", "42P01"));
+            doThrow(new AbstractMethodError("releaseSavepoint")).when(mockConnection).releaseSavepoint(any());
+
+            assertFalse(JdbcUtil.tableExists(mockConnection, "users"));
+            verify(mockConnection).rollback(probeSavepoint);
+        }
+
+        @Test
+        void createTableIfNotExistsAnswersFalseWhenCreatedConcurrentlyAndReleaseFailsWithAbstractMethodError() throws SQLException {
+            final Savepoint recheckSavepoint = mock(Savepoint.class);
+            when(mockConnection.setSavepoint()).thenReturn(probeSavepoint, statementSavepoint, recheckSavepoint);
+            when(mockPreparedStatement.execute())
+                    .thenThrow(new SQLException("relation \"users\" does not exist", "42P01"), new SQLException("relation \"users\" already exists", "42P07"))
+                    .thenReturn(false);
+            doThrow(new AbstractMethodError("releaseSavepoint")).when(mockConnection).releaseSavepoint(statementSavepoint);
+
+            assertFalse(JdbcUtil.createTableIfNotExists(mockConnection, "users", "CREATE TABLE users (id INT)"));
+            verify(mockConnection).rollback(statementSavepoint);
+            verify(mockConnection, times(3)).releaseSavepoint(any());
+        }
+
+        @Test
+        void dropTableIfExistsAnswersFalseWhenDroppedConcurrentlyAndReleaseFailsWithAbstractMethodError() throws SQLException {
+            when(mockPreparedStatement.execute()).thenReturn(false).thenThrow(new SQLException("relation \"users\" does not exist", "42P01"));
+            doThrow(new AbstractMethodError("releaseSavepoint")).when(mockConnection).releaseSavepoint(statementSavepoint);
+
+            assertFalse(JdbcUtil.dropTableIfExists(mockConnection, "users"));
+            verify(mockConnection).rollback(statementSavepoint);
+        }
+
+        @Test
+        void tableExistsStillRethrowsOtherReleaseErrorOfAnsweredProbeFailure() throws SQLException {
+            when(mockPreparedStatement.execute()).thenThrow(new SQLException("relation \"users\" does not exist", "42P01"));
+            final NoSuchMethodError releaseError = new NoSuchMethodError("release failed");
+            doThrow(releaseError).when(mockConnection).releaseSavepoint(any());
+
+            assertSame(releaseError, assertThrows(NoSuchMethodError.class, () -> JdbcUtil.tableExists(mockConnection, "users")));
+        }
+
+        @Test
+        void tableExistsKeepsAbstractMethodErrorSuppressedOnThrownProbeFailure() throws SQLException {
+            final SQLException probeFailure = new SQLException("permission denied for table users", "42501");
+            when(mockPreparedStatement.execute()).thenThrow(probeFailure);
+            final AbstractMethodError releaseError = new AbstractMethodError("releaseSavepoint");
+            doThrow(releaseError).when(mockConnection).releaseSavepoint(any());
+
+            final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, () -> JdbcUtil.tableExists(mockConnection, "users"));
+            assertSame(probeFailure, thrown.getCause());
+            assertTrue(Arrays.asList(probeFailure.getSuppressed()).contains(releaseError));
+        }
+    }
+
+    // ---- Interrupt Restoration & Probe Cleanup ----
+
+    @Nested
+    class InterruptAndProbeCleanup {
+
+        @AfterEach
+        void clearInterruptFlag() {
+            Thread.interrupted();
+        }
+
+        @Test
+        void repeatedCloseInterruptionRemainsPrimaryWithoutSettingInterruptFlag() throws SQLException {
+            final UncheckedInterruptedException interruption = new UncheckedInterruptedException(new InterruptedException());
+            doThrow(interruption).when(mockResultSet).close();
+            doThrow(interruption).when(mockStatement).close();
+            assertSame(interruption, assertThrows(interruption.getClass(), () -> JdbcUtil.close(mockResultSet, mockStatement)));
+            assertEquals(0, interruption.getSuppressed().length);
+            assertFalse(Thread.currentThread().isInterrupted());
+        }
+
+        @Test
+        void interruptedStatementCloseAfterFailedResultSetClosePreservesBothFailuresAndInterrupt() throws Exception {
+            final IllegalStateException failure = new IllegalStateException("result set close failed");
+            final InterruptedException interrupted = new InterruptedException("statement close interrupted");
+            doThrow(failure).when(mockResultSet).close();
+            doAnswer(invocation -> {
+                throw interrupted;
+            }).when(mockStatement).close();
+
+            assertSame(failure, assertThrows(IllegalStateException.class, () -> JdbcUtil.close(mockResultSet, mockStatement)));
+            assertArrayEquals(new Throwable[] { interrupted }, failure.getSuppressed());
+            assertTrue(Thread.currentThread().isInterrupted());
+        }
+
+        @Test
+        void interruptedCloseAfterFailedConnectionLookupPreservesInterrupt() throws Exception {
+            final IllegalStateException failure = new IllegalStateException("connection lookup failed");
+            final InterruptedException interrupted = new InterruptedException("result set close interrupted");
+            when(mockResultSet.getStatement()).thenReturn(mockStatement);
+            when(mockStatement.getConnection()).thenThrow(failure);
+            doAnswer(invocation -> {
+                throw interrupted;
+            }).when(mockResultSet).close();
+
+            assertSame(failure, assertThrows(IllegalStateException.class, () -> JdbcUtil.close(mockResultSet, true, true)));
+            assertArrayEquals(new Throwable[] { interrupted }, failure.getSuppressed());
+            assertTrue(Thread.currentThread().isInterrupted());
+            verify(mockStatement).close();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "prepared", "named", "callable" })
+        void failedConnectionHandlerSetupClosesStatementBeforeReleasingConnection(final String kind) throws Exception {
+            final IllegalStateException failure = new IllegalStateException("holder lookup failed");
+            final Statement stmt = "callable".equals(kind) ? mockCallableStatement : mockPreparedStatement;
+
+            try (MockedStatic<JdbcUtil> jdbcUtil = mockStatic(JdbcUtil.class, Mockito.CALLS_REAL_METHODS)) {
+                jdbcUtil.when(() -> JdbcUtil.createCloseHandler(mockConnection, mockDataSource)).thenThrow(failure);
+
+                assertSame(failure, assertThrows(IllegalStateException.class, () -> {
+                    switch (kind) {
+                        case "prepared" -> JdbcUtil.prepareQuery(mockDataSource, "SELECT 1");
+                        case "named" -> JdbcUtil.prepareNamedQuery(mockDataSource, "SELECT :id");
+                        case "callable" -> JdbcUtil.prepareCallableQuery(mockDataSource, "{call test()}");
+                        default -> throw new AssertionError(kind);
+                    }
+                }));
+            }
+
+            final var order = Mockito.inOrder(stmt, mockConnection);
+            order.verify(stmt).close();
+            order.verify(mockConnection).close();
+        }
+
+        @Test
+        void transactionSetupFailureStaysPrimaryWhenReleasingConnectionFails() throws Exception {
+            final SQLException setup = new SQLException("failed to read auto-commit");
+            final AssertionError release = new AssertionError("failed to close");
+            when(mockConnection.getAutoCommit()).thenThrow(setup);
+            doThrow(release).when(mockConnection).close();
+
+            final var thrown = JdbcUtil
+                    .callIgnoringSpringTransaction(() -> assertThrows(UncheckedSQLException.class, () -> JdbcUtil.beginTransaction(mockDataSource)));
+
+            assertSame(setup, thrown.getCause());
+            assertArrayEquals(new Throwable[] { release }, thrown.getSuppressed());
+            assertFalse(JdbcUtil.isInTransaction(mockDataSource));
+        }
+
+        @Test
+        void failedDataSourceQueryKeepsItsFailureAndTheInterruptWhenTheConnectionCloseIsInterrupted() throws Exception {
+            final SQLException primary = new SQLException("prepare failed");
+            when(mockConnection.prepareStatement(anyString())).thenThrow(primary);
+            when(mockConnection.prepareStatement(anyString(), anyInt(), anyInt())).thenThrow(primary);
+            doAnswer(invocation -> {
+                throw new InterruptedException("close interrupted");
+            }).when(mockConnection).close();
+
+            try {
+                final Exception thrown = JdbcUtil
+                        .callIgnoringSpringTransaction(() -> assertThrows(Exception.class, () -> JdbcUtil.executeQuery(mockDataSource, "SELECT 1")));
+
+                assertSame(primary, thrown instanceof SQLException ? thrown : thrown.getCause());
+                assertTrue(Thread.currentThread().isInterrupted(), "the interrupt reported by the connection close must not be lost");
+                verify(mockConnection).close();
+            } finally {
+                Thread.interrupted();
+            }
+        }
+
+        @Test
+        void releaseConnectionAfterSuppressesAnInterruptedReleaseAndResetsTheInterruptFlag() {
+            final SQLException primary = new SQLException("operation failed");
+            final InterruptedException releaseFailure = new InterruptedException("release interrupted");
+
+            try (MockedStatic<JdbcUtil> jdbcUtil = mockStatic(JdbcUtil.class, Mockito.CALLS_REAL_METHODS)) {
+                jdbcUtil.when(() -> JdbcUtil.releaseConnection(mockConnection, mockDataSource)).thenAnswer(invocation -> {
+                    throw releaseFailure;
+                });
+
+                JdbcUtil.releaseConnectionAfter(mockConnection, mockDataSource, primary);
+            }
+
+            try {
+                assertArrayEquals(new Throwable[] { releaseFailure }, primary.getSuppressed());
+                assertTrue(Thread.currentThread().isInterrupted(), "a suppressed InterruptedException must re-set the interrupt flag");
+            } finally {
+                Thread.interrupted();
+            }
+        }
+
+        @Test
+        void runInTransactionKeepsTheCommandFailurePrimaryOverAnUndeclaredCheckedRollbackFailure() throws Exception {
+            when(mockConnection.getAutoCommit()).thenReturn(true);
+            final IllegalStateException commandFailure = new IllegalStateException("command failed");
+            final TimeoutException rollbackFailure = new TimeoutException("rollback timed out");
+            doAnswer(invocation -> {
+                throw rollbackFailure;
+            }).when(mockConnection).rollback();
+
+            final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> JdbcUtil.runInTransaction(mockDataSource, () -> {
+                throw commandFailure;
+            }));
+
+            assertSame(commandFailure, thrown);
+            assertArrayEquals(new Throwable[] { rollbackFailure }, thrown.getSuppressed());
+            assertFalse(Thread.currentThread().isInterrupted());
+            verify(mockConnection).close();
+        }
+
+        @Test
+        void callInTransactionKeepsTheCommandFailureAndTheInterruptWhenTheRollbackIsInterrupted() throws Exception {
+            when(mockConnection.getAutoCommit()).thenReturn(true);
+            final IllegalStateException commandFailure = new IllegalStateException("command failed");
+            final InterruptedException rollbackFailure = new InterruptedException("rollback interrupted");
+            doAnswer(invocation -> {
+                throw rollbackFailure;
+            }).when(mockConnection).rollback();
+
+            try {
+                final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> JdbcUtil.callInTransaction(mockDataSource, () -> {
+                    throw commandFailure;
+                }));
+
+                assertSame(commandFailure, thrown);
+                assertArrayEquals(new Throwable[] { rollbackFailure }, thrown.getSuppressed());
+                assertTrue(Thread.currentThread().isInterrupted(), "a suppressed InterruptedException of the rollback must re-set the interrupt flag");
+            } finally {
+                Thread.interrupted();
+            }
+        }
+
+        @Test
+        void rollbackAfterTransactionCommandRethrowsAnUndeclaredCheckedRollbackFailureUnwrappedWithoutACommandFailure() throws Exception {
+            when(mockConnection.getAutoCommit()).thenReturn(true);
+            final TimeoutException rollbackFailure = new TimeoutException("rollback timed out");
+            doAnswer(invocation -> {
+                throw rollbackFailure;
+            }).when(mockConnection).rollback();
+            final SqlTransaction tran = JdbcUtil.beginTransaction(mockDataSource);
+
+            final Exception thrown = assertThrows(Exception.class, () -> JdbcUtil.rollbackAfterTransactionCommand(tran, null));
+
+            assertSame(rollbackFailure, thrown);
+            assertFalse(JdbcUtil.isInTransaction(mockDataSource));
+        }
+
+        @ParameterizedTest(name = "commandFailure={0}")
+        @ValueSource(strings = { "runtime", "interrupted", "vmError" })
+        void virtualMachineErrorOfTheRollbackPropagatesWithTheCommandFailureSuppressed(final String commandFailureKind) throws Exception {
+            when(mockConnection.getAutoCommit()).thenReturn(true);
+            final StackOverflowError rollbackError = new StackOverflowError("rollback overflow");
+            final Exception commandException = "interrupted".equals(commandFailureKind) ? new InterruptedException("command interrupted")
+                    : new IllegalStateException("command failed");
+            final OutOfMemoryError commandError = new OutOfMemoryError("command out of memory");
+            doThrow(rollbackError).when(mockConnection).rollback();
+
+            try {
+                final Throwable thrown = assertThrows(Throwable.class, () -> JdbcUtil.callInTransaction(mockDataSource, () -> {
+                    if ("vmError".equals(commandFailureKind)) {
+                        throw commandError;
+                    }
+
+                    throw commandException;
+                }));
+
+                final boolean interrupted = Thread.interrupted();
+
+                if ("vmError".equals(commandFailureKind)) {
+                    assertSame(commandError, thrown);
+                    assertArrayEquals(new Throwable[] { rollbackError }, commandError.getSuppressed());
+                } else {
+                    assertSame(rollbackError, thrown);
+                    assertArrayEquals(new Throwable[] { commandException }, rollbackError.getSuppressed());
+                    assertEquals(0, commandException.getSuppressed().length);
+                }
+
+                assertEquals("interrupted".equals(commandFailureKind), interrupted, "only a suppressed InterruptedException re-sets the interrupt flag");
+                verify(mockConnection).close();
+                assertFalse(JdbcUtil.isInTransaction(mockDataSource));
+            } finally {
+                Thread.interrupted();
+            }
+        }
+
+        enum BatchCleanupInterrupt {
+            BATCH_FAILS_ROLLBACK_INTERRUPTED, COMMIT_FAILS_ROLLBACK_INTERRUPTED, BATCH_FAILS_AUTO_COMMIT_RESTORE_INTERRUPTED
+        }
+
+        static java.util.stream.Stream<Arguments> batchCleanupInterrupts() {
+            return Arrays.stream(BatchCleanupInterrupt.values())
+                    .flatMap(scenario -> java.util.stream.Stream.of(Arguments.of(scenario, false), Arguments.of(scenario, true)));
+        }
+
+        private void trackAutoCommit(final Throwable restoreFailure) throws SQLException {
+            final boolean[] autoCommit = { true };
+            when(mockConnection.getAutoCommit()).thenAnswer(invocation -> autoCommit[0]);
+            doAnswer(invocation -> {
+                final boolean value = invocation.getArgument(0);
+
+                if (value && restoreFailure != null) {
+                    throw restoreFailure;
+                }
+
+                autoCommit[0] = value;
+                return null;
+            }).when(mockConnection).setAutoCommit(anyBoolean());
+        }
+
+        private void executeBatchUpdate(final boolean large) throws SQLException {
+            final List<Object[]> parameters = Arrays.asList(new Object[] { 1 }, new Object[] { 2 });
+
+            if (large) {
+                JdbcUtil.executeLargeBatchUpdate(mockConnection, "UPDATE t SET a = ?", parameters, 10);
+            } else {
+                JdbcUtil.executeBatchUpdate(mockConnection, "UPDATE t SET a = ?", parameters, 10);
+            }
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = { true, false })
+        void batchCleanupRethrowingTheBatchInterruptionLeavesItForTheCaller(final boolean rollbackFails) throws SQLException {
+            final UncheckedInterruptedException failure = new UncheckedInterruptedException(new InterruptedException());
+            trackAutoCommit(rollbackFails ? null : failure);
+            doThrow(failure).when(mockPreparedStatement).executeBatch();
+            if (rollbackFails) {
+                doThrow(failure).when(mockConnection).rollback();
+            }
+
+            assertSame(failure, assertThrows(UncheckedInterruptedException.class, () -> executeBatchUpdate(false)));
+            assertFalse(Thread.currentThread().isInterrupted());
+            assertEquals(0, failure.getSuppressed().length);
+            verify(mockConnection).rollback();
+            verify(mockConnection, times(rollbackFails ? 0 : 1)).setAutoCommit(true);
+            verify(mockPreparedStatement).close();
+        }
+
+        @ParameterizedTest(name = "{0}, large={1}")
+        @MethodSource("batchCleanupInterrupts")
+        void interruptedBatchCleanupAfterAFailureIsSuppressedAndResetsTheInterruptFlag(final BatchCleanupInterrupt scenario, final boolean large)
+                throws Exception {
+            final SQLException primary = new SQLException("primary failure");
+            final InterruptedException interrupt = new InterruptedException("interrupted");
+            trackAutoCommit(scenario == BatchCleanupInterrupt.BATCH_FAILS_AUTO_COMMIT_RESTORE_INTERRUPTED ? interrupt : null);
+
+            if (scenario == BatchCleanupInterrupt.COMMIT_FAILS_ROLLBACK_INTERRUPTED) {
+                when(mockPreparedStatement.executeBatch()).thenReturn(new int[] { 1, 1 });
+                when(mockPreparedStatement.executeLargeBatch()).thenReturn(new long[] { 1L, 1L });
+                doThrow(primary).when(mockConnection).commit();
+            } else {
+                when(mockPreparedStatement.executeBatch()).thenThrow(primary);
+                when(mockPreparedStatement.executeLargeBatch()).thenThrow(primary);
+            }
+
+            if (scenario != BatchCleanupInterrupt.BATCH_FAILS_AUTO_COMMIT_RESTORE_INTERRUPTED) {
+                doAnswer(invocation -> {
+                    throw interrupt;
+                }).when(mockConnection).rollback();
+            }
+
+            try {
+                final SQLException thrown = assertThrows(SQLException.class, () -> executeBatchUpdate(large));
+                final boolean interrupted = Thread.interrupted();
+
+                assertSame(primary, thrown);
+                assertArrayEquals(new Throwable[] { interrupt }, thrown.getSuppressed());
+                assertTrue(interrupted, "a suppressed InterruptedException of the batch cleanup must re-set the interrupt flag");
+                verify(mockConnection).rollback();
+                verify(mockConnection).setAutoCommit(false);
+                verify(mockPreparedStatement).close();
+            } finally {
+                Thread.interrupted();
+            }
+        }
+
+        @ParameterizedTest(name = "large={0}")
+        @ValueSource(booleans = { false, true })
+        void interruptedAutoCommitRestoreAfterASuccessfulBatchPropagatesAndLeavesTheInterruptFlagAlone(final boolean large) throws Exception {
+            final InterruptedException interrupt = new InterruptedException("interrupted");
+            trackAutoCommit(interrupt);
+            when(mockPreparedStatement.executeBatch()).thenReturn(new int[] { 1, 1 });
+            when(mockPreparedStatement.executeLargeBatch()).thenReturn(new long[] { 1L, 1L });
+
+            try {
+                assertSame(interrupt, assertThrows(InterruptedException.class, () -> executeBatchUpdate(large)));
+                assertFalse(Thread.interrupted(), "an InterruptedException that propagates is the caller's to handle");
+                verify(mockConnection).commit();
+                verify(mockPreparedStatement).close();
+            } finally {
+                Thread.interrupted();
+            }
+        }
+
+        @Test
+        void blobToStringKeepsAnUndeclaredCheckedReadFailurePrimaryAndStillFrees() throws Exception {
+            final TimeoutException readFailure = new TimeoutException("read timed out");
+            final SQLException freeFailure = new SQLException("free failed");
+            when(mockBlob.length()).thenReturn(3L);
+            doAnswer(invocation -> {
+                throw readFailure;
+            }).when(mockBlob).getBytes(anyLong(), anyInt());
+            doThrow(freeFailure).when(mockBlob).free();
+
+            final Exception thrown = assertThrows(Exception.class, () -> JdbcUtil.blobToString(mockBlob));
+
+            assertSame(readFailure, thrown);
+            assertArrayEquals(new Throwable[] { freeFailure }, thrown.getSuppressed());
+            verify(mockBlob).free();
+        }
+
+        @Test
+        void clobToStringKeepsAnUndeclaredCheckedReadFailurePrimaryAndStillFrees() throws Exception {
+            final TimeoutException readFailure = new TimeoutException("read timed out");
+            final SQLException freeFailure = new SQLException("free failed");
+            when(mockClob.length()).thenReturn(3L);
+            doAnswer(invocation -> {
+                throw readFailure;
+            }).when(mockClob).getSubString(anyLong(), anyInt());
+            doThrow(freeFailure).when(mockClob).free();
+
+            final Exception thrown = assertThrows(Exception.class, () -> JdbcUtil.clobToString(mockClob));
+
+            assertSame(readFailure, thrown);
+            assertArrayEquals(new Throwable[] { freeFailure }, thrown.getSuppressed());
+            verify(mockClob).free();
+        }
+
+        @ParameterizedTest(name = "blob={0}")
+        @ValueSource(booleans = { true, false })
+        void writeLobToFileKeepsAnUndeclaredCheckedStreamFailurePrimaryAndStillFrees(final boolean binary, @TempDir final Path directory) throws Exception {
+            final TimeoutException streamFailure = new TimeoutException("stream unavailable");
+            final SQLException freeFailure = new SQLException("free failed");
+            final File output = directory.resolve("lob.out").toFile();
+
+            if (binary) {
+                doAnswer(invocation -> {
+                    throw streamFailure;
+                }).when(mockBlob).getBinaryStream();
+                doThrow(freeFailure).when(mockBlob).free();
+            } else {
+                doAnswer(invocation -> {
+                    throw streamFailure;
+                }).when(mockClob).getCharacterStream();
+                doThrow(freeFailure).when(mockClob).free();
+            }
+
+            final Exception thrown = assertThrows(Exception.class, () -> {
+                if (binary) {
+                    JdbcUtil.writeBlobToFile(mockBlob, output);
+                } else {
+                    JdbcUtil.writeClobToFile(mockClob, output);
+                }
+            });
+
+            assertSame(streamFailure, thrown);
+            assertArrayEquals(new Throwable[] { freeFailure }, thrown.getSuppressed());
+
+            if (binary) {
+                verify(mockBlob).free();
+            } else {
+                verify(mockClob).free();
+            }
+        }
+
+        @ParameterizedTest(name = "blob={0}")
+        @ValueSource(booleans = { true, false })
+        void interruptedLobFreeAfterAReadFailureIsSuppressedAndResetsTheInterruptFlag(final boolean binary) throws Exception {
+            final SQLException readFailure = new SQLException("read failed");
+            final InterruptedException freeFailure = new InterruptedException("free interrupted");
+
+            if (binary) {
+                when(mockBlob.length()).thenThrow(readFailure);
+                doAnswer(invocation -> {
+                    throw freeFailure;
+                }).when(mockBlob).free();
+            } else {
+                when(mockClob.length()).thenThrow(readFailure);
+                doAnswer(invocation -> {
+                    throw freeFailure;
+                }).when(mockClob).free();
+            }
+
+            try {
+                final SQLException thrown = assertThrows(SQLException.class, () -> {
+                    if (binary) {
+                        JdbcUtil.blobToString(mockBlob);
+                    } else {
+                        JdbcUtil.clobToString(mockClob);
+                    }
+                });
+
+                assertSame(readFailure, thrown);
+                assertArrayEquals(new Throwable[] { freeFailure }, thrown.getSuppressed());
+                assertTrue(Thread.currentThread().isInterrupted(), "a suppressed InterruptedException of free() must re-set the interrupt flag");
+            } finally {
+                Thread.interrupted();
+            }
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "product", "savepoint", "query", "free", "release", "ddl" })
+        void bestEffortMetadataOperationsKeepWrappedInterrupts(final String operation) throws SQLException {
+            final UncheckedInterruptedException interruption = new UncheckedInterruptedException(new InterruptedException(operation));
+            final Savepoint savepoint = postgreSqlInTransaction(mockStatement);
+            when(mockStatement.executeQuery("SELECT current_schemas(true)")).thenReturn(mockResultSet);
+
+            switch (operation) {
+                case "product" -> {
+                    when(mockDatabaseMetaData.getDatabaseProductName()).thenThrow(interruption);
+                    assertTrue(JdbcUtil.tableExists(mockConnection, "users"));
+                    verify(mockConnection).releaseSavepoint(savepoint);
+                }
+                case "ddl" -> {
+                    when(mockDatabaseMetaData.getDatabaseProductName()).thenReturn("PostgreSQL").thenThrow(interruption);
+                    when(mockPreparedStatement.execute()).thenThrow(new SQLException("missing table", "42P01")).thenReturn(false);
+                    assertTrue(JdbcUtil.createTableIfNotExists(mockConnection, "users", "CREATE TABLE users (id INT)"));
+                    verify(mockConnection, times(2)).releaseSavepoint(savepoint);
+                }
+                case "savepoint" -> {
+                    when(mockConnection.setSavepoint()).thenThrow(interruption);
+                    assertTrue(JdbcUtil.tableExists(mockConnection, "users"));
+                }
+                case "query" -> {
+                    when(mockStatement.executeQuery("SELECT current_schemas(true)")).thenThrow(interruption);
+                    assertFalse(JdbcUtil.tableExists(mockConnection, "\"Some Table\""));
+                    verify(mockConnection).rollback(savepoint);
+                }
+                case "free" -> {
+                    final java.sql.Array array = mock(java.sql.Array.class);
+                    when(mockResultSet.next()).thenReturn(true, false);
+                    when(mockResultSet.getArray(1)).thenReturn(array);
+                    doThrow(interruption).when(array).free();
+                    assertFalse(JdbcUtil.tableExists(mockConnection, "\"Some Table\""));
+                    verify(array).free();
+                }
+                case "release" -> {
+                    doThrow(interruption).when(mockConnection).releaseSavepoint(savepoint);
+                    assertTrue(JdbcUtil.tableExists(mockConnection, "users"));
+                }
+                default -> throw new AssertionError(operation);
+            }
+            assertTrue(Thread.currentThread().isInterrupted());
+        }
+
+        @Test
+        void unknownDriverCapabilityRetainsInterruptAndUsesKeepCurrentResult() throws SQLException {
+            when(mockStatement.getConnection()).thenReturn(mockConnection);
+            when(mockDatabaseMetaData.supportsMultipleOpenResults()).thenThrow(new UncheckedInterruptedException(new InterruptedException()));
+            when(mockStatement.getResultSet()).thenReturn(mockResultSet);
+            when(mockStatement.getUpdateCount()).thenReturn(-1);
+
+            final var results = JdbcUtil.iterateAllResultSets(mockStatement, true);
+            try (ResultSet current = results.next()) {
+                assertFalse(results.hasNext());
+                verify(mockStatement).getMoreResults(Statement.KEEP_CURRENT_RESULT);
+                assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                results.closeResource();
+            }
+        }
+
+        @Test
+        void inspectingSpringProxiesKeepsAnInterruptedLookupVisible() {
+            final var proxy = mock(org.springframework.jdbc.datasource.ConnectionProxy.class);
+            final var source = new org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy(mockDataSource);
+            when(proxy.getTargetConnection()).thenThrow(new UncheckedInterruptedException(new InterruptedException()));
+            JdbcUtil.detachAbortedSpringConnection(proxy, source);
+            assertTrue(Thread.currentThread().isInterrupted());
+        }
+
+        @Test
+        void dateConversionFallbackHandlesDisconnectedCursorsAndPreservesAnInterrupt() throws SQLException {
+            when(mockStatement.getConnection()).thenThrow(new SQLException("unavailable"));
+            assertTrue(JdbcUtil.checkDateType(mockStatement));
+            when(mockResultSet.getStatement()).thenThrow(new UncheckedInterruptedException(new InterruptedException()));
+            assertTrue(JdbcUtil.checkDateType(mockResultSet));
+            assertTrue(Thread.currentThread().isInterrupted());
+        }
+
+        @Test
+        void searchPathQueryErrorRollsBackToTheProbeSavepoint() throws Exception {
+            final LinkageError queryFailure = new LinkageError("driver class unavailable");
+            final Statement searchPathStatement = mock(Statement.class);
+            final Savepoint savepoint = postgreSqlInTransaction(searchPathStatement);
+            when(searchPathStatement.executeQuery("SELECT current_schemas(true)")).thenThrow(queryFailure);
+
+            assertSame(queryFailure, assertThrows(LinkageError.class, () -> JdbcUtil.tableExists(mockConnection, "\"Some Table\"")));
+
+            verify(mockConnection).rollback(savepoint);
+            verify(mockConnection).releaseSavepoint(savepoint);
+            verify(searchPathStatement).close();
+        }
+
+        @Test
+        void searchPathArrayUndeclaredCheckedFailureRollsBackToTheProbeSavepoint() throws Exception {
+            final TimeoutException readFailure = new TimeoutException("array read timed out");
+            final SQLException rollbackFailure = new SQLException("rollback failed");
+            final Statement searchPathStatement = mock(Statement.class);
+            final ResultSet searchPathRows = mock(ResultSet.class);
+            final Savepoint savepoint = postgreSqlInTransaction(searchPathStatement);
+            when(searchPathStatement.executeQuery("SELECT current_schemas(true)")).thenReturn(searchPathRows);
+            when(searchPathRows.next()).thenReturn(true, false);
+            doAnswer(invocation -> {
+                throw readFailure;
+            }).when(searchPathRows).getArray(1);
+            doThrow(rollbackFailure).when(mockConnection).rollback(savepoint);
+
+            final Exception thrown = assertThrows(Exception.class, () -> JdbcUtil.getColumnNames(mockConnection, "\"Some Table\""));
+
+            assertSame(readFailure, thrown);
+            assertArrayEquals(new Throwable[] { rollbackFailure }, thrown.getSuppressed());
+            verify(mockConnection).rollback(savepoint);
+            verify(mockConnection).releaseSavepoint(savepoint);
+            verify(searchPathRows).close();
+        }
+
+        private Savepoint postgreSqlInTransaction(final Statement searchPathStatement) throws SQLException {
+            when(mockConnection.getSchema()).thenReturn("current");
+            when(mockDatabaseMetaData.getDatabaseProductName()).thenReturn("PostgreSQL");
+            when(mockConnection.getAutoCommit()).thenReturn(false);
+            final Savepoint savepoint = mock(Savepoint.class);
+            when(mockConnection.setSavepoint()).thenReturn(savepoint);
+            when(mockConnection.createStatement()).thenReturn(searchPathStatement);
+            return savepoint;
         }
     }
 }

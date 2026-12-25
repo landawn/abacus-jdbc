@@ -1,30 +1,46 @@
 package com.landawn.abacus.jdbc;
 
+import static com.landawn.abacus.jdbc.FailingLogAppender.withLoggerThrowingErrorOn;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.Reader;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.sql.Array;
+import java.sql.Blob;
 import java.sql.CallableStatement;
+import java.sql.Clob;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.sql.Types;
+import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.DisplayName;
@@ -33,9 +49,15 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.util.Throwables;
+import com.landawn.abacus.util.function.TriConsumer;
 
 class JdbcUtilResourceCleanupTest extends JdbcUtilTestSupport {
 
@@ -94,6 +116,61 @@ class JdbcUtilResourceCleanupTest extends JdbcUtilTestSupport {
         verify(connection).close();
     }
 
+    @Test
+    void lookupWarningCannotStrandAnAlreadyLocatedStatement() throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final Statement stmt = mock(Statement.class);
+        final SQLException lookup = new SQLException("connection lookup");
+        final AssertionError diagnostic = new AssertionError("lookup logger");
+        final LinkageError close = new LinkageError("statement close");
+        when(rows.getStatement()).thenReturn(stmt);
+        when(stmt.getConnection()).thenThrow(lookup);
+        doThrow(close).when(stmt).close();
+
+        withLoggerThrowingErrorOn(JdbcUtil.class, "Failed to get Statement", new AtomicInteger(), () -> diagnostic,
+                () -> assertSame(diagnostic, assertThrows(AssertionError.class, () -> JdbcUtil.closeQuietly(rows, true, true))));
+
+        verify(rows).close();
+        verify(stmt).close();
+        assertEquals(List.of(lookup, close), List.of(diagnostic.getSuppressed()));
+    }
+
+    @Test
+    void resultSetCloseWarningDoesNotPreventLaterCloses() throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final Statement stmt = mock(Statement.class);
+        final Connection conn = mock(Connection.class);
+        final SQLException failure = new SQLException("cursor close");
+        final AssertionError diagnostic = new AssertionError("cursor logger");
+        doThrow(failure).when(rows).close();
+
+        withLoggerThrowingErrorOn(JdbcUtil.class, "Failed to close ResultSet", new AtomicInteger(), () -> diagnostic,
+                () -> assertSame(diagnostic, assertThrows(AssertionError.class, () -> JdbcUtil.closeQuietly(rows, stmt, conn))));
+
+        verify(stmt).close();
+        verify(conn).close();
+        assertEquals(List.of(failure), List.of(diagnostic.getSuppressed()));
+    }
+
+    @Test
+    void statementCloseWarningCannotHideAnEarlierDriverError() throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final Statement stmt = mock(Statement.class);
+        final Connection conn = mock(Connection.class);
+        final LinkageError first = new LinkageError("cursor close");
+        final SQLException second = new SQLException("statement close");
+        final AssertionError diagnostic = new AssertionError("statement logger");
+        doThrow(first).when(rows).close();
+        doThrow(second).when(stmt).close();
+
+        withLoggerThrowingErrorOn(JdbcUtil.class, "Failed to close Statement", new AtomicInteger(), () -> diagnostic,
+                () -> assertSame(first, assertThrows(LinkageError.class, () -> JdbcUtil.closeQuietly(rows, stmt, conn))));
+
+        verify(conn).close();
+        assertEquals(List.of(diagnostic), List.of(first.getSuppressed()));
+        assertEquals(List.of(second), List.of(diagnostic.getSuppressed()));
+    }
+
     // close(ResultSet, boolean, boolean) — closeConnection without closeStatement throws (line 1052).
     @Test
     public void testClose_ResultSetBooleanFlags_InvalidConfig_Throws() {
@@ -122,6 +199,31 @@ class JdbcUtilResourceCleanupTest extends JdbcUtilTestSupport {
         }));
 
         assertEquals(2, failures.get());
+    }
+
+    @Test
+    void fatalParameterClearWarningPreservesTheDriverFailure() throws SQLException {
+        for (final boolean batch : List.of(false, true)) {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            final SQLException clear = new SQLException("driver clear failed");
+            final AssertionError diagnostic = new AssertionError("warning failed");
+            if (batch) {
+                doThrow(clear).when(stmt).clearBatch();
+            } else {
+                doThrow(clear).when(stmt).clearParameters();
+            }
+
+            withLoggerThrowingErrorOn(JdbcUtil.class, "Failed to clear", new AtomicInteger(), () -> diagnostic, () -> {
+                assertSame(diagnostic, assertThrows(AssertionError.class, () -> {
+                    if (batch) {
+                        JdbcUtil.executeBatch(stmt);
+                    } else {
+                        JdbcUtil.executeUpdate(stmt);
+                    }
+                }));
+                assertEquals(List.of(clear), List.of(diagnostic.getSuppressed()));
+            });
+        }
     }
 
     @Test
@@ -932,6 +1034,59 @@ class JdbcUtilResourceCleanupTest extends JdbcUtilTestSupport {
         }
     }
 
+    @Test
+    void freeBlobAndFreeClobSelfSuppressionDoesNotFalselySetInterruptFlag(@TempDir final Path tempDir) throws Exception {
+        try {
+            final InterruptedException sharedInterrupted = new InterruptedException("shared-interrupted");
+
+            final Blob blob = mock(Blob.class);
+            when(blob.getBinaryStream()).thenAnswer(inv -> sneakyThrow(sharedInterrupted));
+            doAnswer(inv -> sneakyThrow(sharedInterrupted)).when(blob).free();
+
+            final Throwable blobThrown = assertThrows(Throwable.class, () -> JdbcUtil.writeBlobToFile(blob, tempDir.resolve("blob.bin").toFile()));
+            assertSame(sharedInterrupted, blobThrown);
+            assertEquals(0, blobThrown.getSuppressed().length);
+            assertFalse(Thread.interrupted(), "self-suppression must NOT set interrupt flag for a still-propagating InterruptedException");
+
+            final Clob clob = mock(Clob.class);
+            when(clob.getCharacterStream()).thenAnswer(inv -> sneakyThrow(sharedInterrupted));
+            doAnswer(inv -> sneakyThrow(sharedInterrupted)).when(clob).free();
+
+            final Throwable clobThrown = assertThrows(Throwable.class, () -> JdbcUtil.writeClobToFile(clob, tempDir.resolve("clob.txt").toFile()));
+            assertSame(sharedInterrupted, clobThrown);
+            assertEquals(0, clobThrown.getSuppressed().length);
+            assertFalse(Thread.interrupted(), "self-suppression must NOT set interrupt flag for a still-propagating InterruptedException");
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void freeQuietlyArraySwallowsUndeclaredCheckedThrowableAndRestoresInterruptWhilePropagatingError() throws Exception {
+        try {
+            final Method freeQuietly = JdbcUtil.class.getDeclaredMethod("freeQuietly", Array.class);
+            freeQuietly.setAccessible(true);
+
+            final Array interruptedArray = mock(Array.class);
+            doAnswer(inv -> sneakyThrow(new InterruptedException("array-free-interrupted"))).when(interruptedArray).free();
+            freeQuietly.invoke(null, interruptedArray);
+            assertTrue(Thread.interrupted(), "undeclared InterruptedException from Array.free() must be swallowed with interrupt restored");
+
+            final Array errorArray = mock(Array.class);
+            final AssertionError freeError = new AssertionError("array-free-error");
+            doThrow(freeError).when(errorArray).free();
+            final InvocationTargetException ite = assertThrows(InvocationTargetException.class, () -> freeQuietly.invoke(null, errorArray));
+            assertSame(freeError, ite.getCause(), "non-AbstractMethodError Error from Array.free() must propagate");
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable, R> R sneakyThrow(final Throwable t) throws E {
+        throw (E) t;
+    }
+
     @Nested
     class ExecutionParameterCleanup {
         @Test
@@ -1031,6 +1186,917 @@ class JdbcUtilResourceCleanupTest extends JdbcUtilTestSupport {
                 case 3 -> JdbcUtil.execute(stmt);
                 default -> throw new AssertionError("Unknown operation: " + operation);
             };
+        }
+    }
+
+    // ---- Execution Cleanup Error Precedence (SQL Log Handler & Parameter/Batch Clear) ----
+
+    @Nested
+    class ExecutionCleanupPrecedence {
+
+        enum ExecutionOp {
+            QUERY, UPDATE, LARGE_UPDATE, EXECUTE, BATCH, LARGE_BATCH;
+
+            boolean isBatch() {
+                return this == BATCH || this == LARGE_BATCH;
+            }
+
+            void stubExecutionFailure(final PreparedStatement stmt, final Throwable failure) throws SQLException {
+                switch (this) {
+                    case QUERY -> when(stmt.executeQuery()).thenThrow(failure);
+                    case UPDATE -> when(stmt.executeUpdate()).thenThrow(failure);
+                    case LARGE_UPDATE -> when(stmt.executeLargeUpdate()).thenThrow(failure);
+                    case EXECUTE -> when(stmt.execute()).thenThrow(failure);
+                    case BATCH -> when(stmt.executeBatch()).thenThrow(failure);
+                    case LARGE_BATCH -> when(stmt.executeLargeBatch()).thenThrow(failure);
+                }
+            }
+
+            void stubSuccess(final PreparedStatement stmt, final ResultSet rs) throws SQLException {
+                switch (this) {
+                    case QUERY -> when(stmt.executeQuery()).thenReturn(rs);
+                    case UPDATE -> when(stmt.executeUpdate()).thenReturn(1);
+                    case LARGE_UPDATE -> when(stmt.executeLargeUpdate()).thenReturn(1L);
+                    case EXECUTE -> when(stmt.execute()).thenReturn(false);
+                    case BATCH -> when(stmt.executeBatch()).thenReturn(new int[] { 1 });
+                    case LARGE_BATCH -> when(stmt.executeLargeBatch()).thenReturn(new long[] { 1L });
+                }
+            }
+
+            void stubCleanupFailure(final PreparedStatement stmt, final Throwable failure) throws SQLException {
+                if (isBatch()) {
+                    doThrow(failure).when(stmt).clearBatch();
+                } else {
+                    doThrow(failure).when(stmt).clearParameters();
+                }
+            }
+
+            void verifyCleanup(final PreparedStatement stmt) throws SQLException {
+                if (isBatch()) {
+                    verify(stmt).clearBatch();
+                } else {
+                    verify(stmt).clearParameters();
+                }
+            }
+
+            Object run(final PreparedStatement stmt) throws SQLException {
+                return switch (this) {
+                    case QUERY -> JdbcUtil.executeQuery(stmt);
+                    case UPDATE -> JdbcUtil.executeUpdate(stmt);
+                    case LARGE_UPDATE -> JdbcUtil.executeLargeUpdate(stmt);
+                    case EXECUTE -> JdbcUtil.execute(stmt);
+                    case BATCH -> JdbcUtil.executeBatch(stmt);
+                    case LARGE_BATCH -> JdbcUtil.executeLargeBatch(stmt);
+                };
+            }
+        }
+
+        static java.util.stream.Stream<Arguments> executionOpsWithAndWithoutSqlLogHandling() {
+            return Arrays.stream(ExecutionOp.values()).flatMap(op -> java.util.stream.Stream.of(Arguments.of(op, true), Arguments.of(op, false)));
+        }
+
+        static java.util.stream.Stream<Arguments> executeQueryCleanupFailures() {
+            return java.util.stream.Stream.of(Arguments.of(true, true), Arguments.of(false, true), Arguments.of(false, false));
+        }
+
+        private static void withSqlLogHandling(final TriConsumer<String, Long, Long> handler, final Throwables.Runnable<Exception> action) throws Exception {
+            final TriConsumer<String, Long, Long> previousHandler = JdbcUtil.getSqlLogHandler();
+            final SqlLogConfig previousPerfLogConfig = JdbcUtil.sqlPerfLogThresholdMillis_TL.get();
+
+            JdbcUtilTestSupport.restoreSqlLogHandler(handler);
+
+            if (handler == null) {
+                JdbcUtil.setSqlPerfLogThresholdMillis(-1);
+            }
+
+            try {
+                assertEquals(handler != null, JdbcUtil.isToHandleSqlLog(JdbcUtil.sqlPerfLogConfig()));
+                action.run();
+            } finally {
+                JdbcUtilTestSupport.restoreSqlLogHandler(previousHandler);
+
+                if (previousPerfLogConfig == null) {
+                    JdbcUtil.sqlPerfLogThresholdMillis_TL.remove();
+                } else {
+                    JdbcUtil.sqlPerfLogThresholdMillis_TL.set(previousPerfLogConfig);
+                }
+            }
+        }
+
+        @ParameterizedTest
+        @EnumSource(ExecutionOp.class)
+        void sqlLogHandlerErrorDoesNotMaskPrimaryExecutionFailureOrSkipCleanup(final ExecutionOp op) throws Exception {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            final SQLException primary = new SQLException("driver execution failed");
+            final AssertionError handlerError = new AssertionError("handler boom");
+            op.stubExecutionFailure(stmt, primary);
+
+            withSqlLogHandling((sql, start, end) -> {
+                throw handlerError;
+            }, () -> {
+                final SQLException caught = assertThrows(SQLException.class, () -> op.run(stmt));
+                assertSame(primary, caught);
+                assertArrayEquals(new Throwable[] { handlerError }, caught.getSuppressed());
+                op.verifyCleanup(stmt);
+            });
+        }
+
+        @ParameterizedTest(name = "{0}, sqlLogHandling={1}")
+        @MethodSource("executionOpsWithAndWithoutSqlLogHandling")
+        void cleanupErrorDoesNotMaskPrimaryExecutionFailure(final ExecutionOp op, final boolean sqlLogHandling) throws Exception {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            final SQLException primary = new SQLException("driver execution failed");
+            final AssertionError cleanupError = new AssertionError("clear boom");
+            final AtomicInteger handled = new AtomicInteger();
+            op.stubExecutionFailure(stmt, primary);
+            op.stubCleanupFailure(stmt, cleanupError);
+
+            withSqlLogHandling(sqlLogHandling ? (sql, start, end) -> handled.incrementAndGet() : null, () -> {
+                final SQLException caught = assertThrows(SQLException.class, () -> op.run(stmt));
+                assertSame(primary, caught);
+                assertArrayEquals(new Throwable[] { cleanupError }, caught.getSuppressed());
+                op.verifyCleanup(stmt);
+            });
+
+            assertEquals(sqlLogHandling ? 1 : 0, handled.get());
+        }
+
+        @ParameterizedTest
+        @EnumSource(ExecutionOp.class)
+        void sqlLogHandlerAndCleanupErrorsAreBothSuppressedOnPrimaryExecutionFailure(final ExecutionOp op) throws Exception {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            final SQLException primary = new SQLException("driver execution failed");
+            final AssertionError handlerError = new AssertionError("handler boom");
+            final AssertionError cleanupError = new AssertionError("clear boom");
+            op.stubExecutionFailure(stmt, primary);
+            op.stubCleanupFailure(stmt, cleanupError);
+
+            withSqlLogHandling((sql, start, end) -> {
+                throw handlerError;
+            }, () -> {
+                assertSame(primary, assertThrows(SQLException.class, () -> op.run(stmt)));
+                assertArrayEquals(new Throwable[] { handlerError, cleanupError }, primary.getSuppressed());
+            });
+        }
+
+        @ParameterizedTest
+        @EnumSource(ExecutionOp.class)
+        void sqlLogHandlerErrorStaysPrimaryOverCleanupErrorAfterSuccessfulExecution(final ExecutionOp op) throws Exception {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            final ResultSet rs = mock(ResultSet.class);
+            final LinkageError handlerError = new LinkageError("handler boom");
+            final AssertionError cleanupError = new AssertionError("clear boom");
+            op.stubSuccess(stmt, rs);
+            op.stubCleanupFailure(stmt, cleanupError);
+
+            withSqlLogHandling((sql, start, end) -> {
+                throw handlerError;
+            }, () -> {
+                assertSame(handlerError, assertThrows(Error.class, () -> op.run(stmt)));
+                assertArrayEquals(new Throwable[] { cleanupError }, handlerError.getSuppressed());
+                op.verifyCleanup(stmt);
+                verify(rs, times(op == ExecutionOp.QUERY ? 1 : 0)).close();
+            });
+        }
+
+        @ParameterizedTest
+        @EnumSource(ExecutionOp.class)
+        void sqlLogHandlerErrorAfterSuccessfulExecutionKeepsOnlyANonErrorBatchClearingFailure(final ExecutionOp op) throws Exception {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            final ResultSet rs = mock(ResultSet.class);
+            final LinkageError handlerError = new LinkageError("handler boom");
+            final SQLException cleanupFailure = new SQLException("clear failed");
+            op.stubSuccess(stmt, rs);
+            op.stubCleanupFailure(stmt, cleanupFailure);
+
+            withSqlLogHandling((sql, start, end) -> {
+                throw handlerError;
+            }, () -> {
+                assertSame(handlerError, assertThrows(Error.class, () -> op.run(stmt)));
+                assertArrayEquals(op.isBatch() ? new Throwable[] { cleanupFailure } : new Throwable[0], handlerError.getSuppressed());
+                op.verifyCleanup(stmt);
+                verify(rs, times(op == ExecutionOp.QUERY ? 1 : 0)).close();
+            });
+        }
+
+        @ParameterizedTest
+        @EnumSource(ExecutionOp.class)
+        void nonErrorCleanupFailuresAfterFailedExecutionAreLoggedExceptTheBatchClearings(final ExecutionOp op) throws Exception {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            final SQLException primary = new SQLException("driver execution failed");
+            final SQLException cleanupFailure = new SQLException("clear failed");
+            final AtomicInteger handled = new AtomicInteger();
+            op.stubExecutionFailure(stmt, primary);
+            op.stubCleanupFailure(stmt, cleanupFailure);
+
+            withSqlLogHandling((sql, start, end) -> {
+                handled.incrementAndGet();
+                throw new IllegalStateException("handler runtime failure");
+            }, () -> {
+                assertSame(primary, assertThrows(SQLException.class, () -> op.run(stmt)));
+                assertArrayEquals(op.isBatch() ? new Throwable[] { cleanupFailure } : new Throwable[0], primary.getSuppressed());
+                op.verifyCleanup(stmt);
+            });
+
+            assertEquals(1, handled.get());
+        }
+
+        @ParameterizedTest(name = "handlerFails={0}, sqlLogHandling={1}")
+        @MethodSource("executeQueryCleanupFailures")
+        void executeQueryClosesResultSetWhenCleanupFailsAfterSuccessfulExecution(final boolean handlerFails, final boolean sqlLogHandling) throws Exception {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            final ResultSet rs = mock(ResultSet.class);
+            final AssertionError cleanupError = new AssertionError("cleanup boom");
+            when(stmt.executeQuery()).thenReturn(rs);
+
+            if (!handlerFails) {
+                doThrow(cleanupError).when(stmt).clearParameters();
+            }
+
+            final TriConsumer<String, Long, Long> handler = handlerFails ? (sql, start, end) -> {
+                throw cleanupError;
+            } : (sql, start, end) -> {
+            };
+
+            withSqlLogHandling(sqlLogHandling ? handler : null, () -> {
+                assertSame(cleanupError, assertThrows(AssertionError.class, () -> JdbcUtil.executeQuery(stmt)));
+                assertEquals(0, cleanupError.getSuppressed().length);
+                verify(stmt).clearParameters();
+                verify(rs).close();
+            });
+        }
+
+        @ParameterizedTest
+        @MethodSource("executeQueryCleanupFailures")
+        void executeReleasesUndeliveredResultsAndPreservesTheReusableStatement(final boolean handlerFails, final boolean sqlLogHandling) throws Exception {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            final ResultSet rows = mock(ResultSet.class);
+            final AssertionError failure = new AssertionError("after execute");
+            when(stmt.execute()).thenReturn(true, false);
+            when(stmt.getResultSet()).thenReturn(rows);
+            when(stmt.getUpdateCount()).thenReturn(-1);
+            if (!handlerFails) {
+                doThrow(failure).doNothing().when(stmt).clearParameters();
+            }
+
+            try (PreparedQuery query = new PreparedQuery(stmt).closeAfterExecution(false)) {
+                withSqlLogHandling(sqlLogHandling ? (sql, start, end) -> {
+                    if (handlerFails) {
+                        throw failure;
+                    }
+                } : null, () -> assertSame(failure, assertThrows(AssertionError.class, query::execute)));
+
+                verify(rows).close();
+                verify(stmt).getMoreResults();
+                verify(stmt, never()).close();
+                assertFalse(query.execute());
+            }
+            verify(stmt).close();
+        }
+
+        @Test
+        void executeKeepsTheCleanupErrorPrimaryWhenClosingTheCursorFails() throws SQLException {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            final ResultSet rows = mock(ResultSet.class);
+            final AssertionError cleanup = new AssertionError("clear");
+            final AssertionError close = new AssertionError("cursor");
+            when(stmt.execute()).thenReturn(true);
+            when(stmt.getResultSet()).thenReturn(rows);
+            doThrow(cleanup).when(stmt).clearParameters();
+            doThrow(close).when(rows).close();
+
+            assertSame(cleanup, assertThrows(AssertionError.class, () -> JdbcUtil.execute(stmt)));
+            assertArrayEquals(new Throwable[] { close }, cleanup.getSuppressed());
+            verify(stmt, never()).getMoreResults();
+            verify(stmt, never()).close();
+        }
+
+        @ParameterizedTest
+        @ValueSource(ints = { -1, 0, 7 })
+        void executeCleanupRecoversAnUnreadUpdateCountOnAReusableStatement(final int count) throws SQLException {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            final AssertionError primary = new AssertionError("clear");
+            final SQLException lookup = new SQLException("lookup");
+            when(stmt.execute()).thenReturn(false);
+            when(stmt.getUpdateCount()).thenThrow(lookup).thenReturn(count, -1);
+            doThrow(primary).doNothing().when(stmt).clearParameters();
+            try (PreparedQuery query = new PreparedQuery(stmt).closeAfterExecution(false)) {
+                assertSame(primary, assertThrows(AssertionError.class, query::execute));
+                assertArrayEquals(new Throwable[] { lookup }, primary.getSuppressed());
+                verify(stmt, times(count < 0 ? 2 : 3)).getUpdateCount();
+                verify(stmt, times(count < 0 ? 0 : 1)).getMoreResults();
+                verify(stmt, never()).close();
+                assertFalse(query.execute());
+            }
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = { false, true })
+        void executeDoesNotAdvanceAfterTheEndOrADriverFailure(final boolean failedExecution) throws SQLException {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            final SQLException execution = new SQLException("execute");
+            final AssertionError cleanup = new AssertionError("clear");
+            if (failedExecution) {
+                when(stmt.execute()).thenThrow(execution);
+            } else {
+                when(stmt.execute()).thenReturn(false);
+                when(stmt.getUpdateCount()).thenReturn(-1);
+            }
+            doThrow(cleanup).when(stmt).clearParameters();
+
+            try (PreparedQuery query = new PreparedQuery(stmt).closeAfterExecution(false)) {
+                if (failedExecution) {
+                    assertSame(execution, assertThrows(SQLException.class, query::execute));
+                    assertArrayEquals(new Throwable[] { cleanup }, execution.getSuppressed());
+                    verify(stmt, never()).getUpdateCount();
+                } else {
+                    assertSame(cleanup, assertThrows(AssertionError.class, query::execute));
+                }
+                verify(stmt, never()).getResultSet();
+                verify(stmt, never()).getMoreResults();
+            }
+        }
+
+        @ParameterizedTest(name = "sqlLogHandling={0}")
+        @ValueSource(booleans = { true, false })
+        void executeQueryKeepsCleanupErrorPrimaryWhenClosingTheResultSetFails(final boolean sqlLogHandling) throws Exception {
+            final AssertionError cleanupError = new AssertionError("clear boom");
+            final TriConsumer<String, Long, Long> handler = sqlLogHandling ? (sql, start, end) -> {
+            } : null;
+
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            final ResultSet closeErrorRs = mock(ResultSet.class);
+            final AssertionError closeError = new AssertionError("close boom");
+            when(stmt.executeQuery()).thenReturn(closeErrorRs);
+            doThrow(cleanupError).when(stmt).clearParameters();
+            doThrow(closeError).when(closeErrorRs).close();
+
+            withSqlLogHandling(handler, () -> {
+                assertSame(cleanupError, assertThrows(AssertionError.class, () -> JdbcUtil.executeQuery(stmt)));
+                assertArrayEquals(new Throwable[] { closeError }, cleanupError.getSuppressed());
+            });
+
+            final PreparedStatement stmt2 = mock(PreparedStatement.class);
+            final ResultSet interruptedRs = mock(ResultSet.class);
+            final AssertionError cleanupError2 = new AssertionError("clear boom");
+            when(stmt2.executeQuery()).thenReturn(interruptedRs);
+            doThrow(cleanupError2).when(stmt2).clearParameters();
+            doAnswer(inv -> {
+                throw new InterruptedException("undeclared interrupt from close");
+            }).when(interruptedRs).close();
+
+            try {
+                withSqlLogHandling(handler, () -> {
+                    assertSame(cleanupError2, assertThrows(AssertionError.class, () -> JdbcUtil.executeQuery(stmt2)));
+                    assertEquals(0, cleanupError2.getSuppressed().length);
+                    assertTrue(Thread.currentThread().isInterrupted(), "the interrupt reported by the close must not be lost");
+                });
+            } finally {
+                Thread.interrupted();
+            }
+        }
+
+        @ParameterizedTest(name = "sqlLogHandling={0}")
+        @ValueSource(booleans = { true, false })
+        void executeQueryReturnsOpenResultSetWhenParameterClearingFailsWithAnException(final boolean sqlLogHandling) throws Exception {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            final ResultSet rs = mock(ResultSet.class);
+            when(stmt.executeQuery()).thenReturn(rs);
+            when(rs.getInt(1)).thenReturn(42);
+            doThrow(new SQLException("clearParameters failed")).when(stmt).clearParameters();
+
+            withSqlLogHandling(sqlLogHandling ? (sql, start, end) -> {
+            } : null, () -> {
+                final ResultSet result = JdbcUtil.executeQuery(stmt);
+                assertEquals(42, result.getInt(1));
+                verify(rs, never()).close();
+            });
+        }
+    }
+
+    // ---- Undeclared Checked Exceptions & Close Errors During Cleanup ----
+
+    @Nested
+    class UndeclaredCheckedCleanup {
+
+        @SuppressWarnings("unchecked")
+        private static <E extends Throwable> void sneakyThrow(final Throwable e) throws E {
+            throw (E) e;
+        }
+
+        @Test
+        void sqlLogHandlerUndeclaredCheckedFailureKeepsQueryResultAndClearsParameters() throws Exception {
+            JdbcUtil.setSqlLogHandler((sql, start, end) -> sneakyThrow(new IOException("handler failure")));
+
+            try (ResultSet result = JdbcUtil.executeQuery(mockPreparedStatement)) {
+                assertNotNull(result);
+            }
+
+            verify(mockPreparedStatement).clearParameters();
+            verify(mockResultSet).close();
+        }
+
+        @ParameterizedTest(name = "large={0}")
+        @ValueSource(booleans = { false, true })
+        void sqlLogHandlerUndeclaredCheckedFailureKeepsBatchFailurePrimaryAndClearsBatch(final boolean large) throws Exception {
+            final SQLException primary = new SQLException("batch failed");
+            doThrow(primary).when(mockStatement).executeBatch();
+            doThrow(primary).when(mockStatement).executeLargeBatch();
+            JdbcUtil.setSqlLogHandler((sql, start, end) -> sneakyThrow(new IOException("handler failure")));
+
+            assertSame(primary, assertThrows(SQLException.class, () -> {
+                if (large) {
+                    JdbcUtil.executeLargeBatch(mockStatement);
+                } else {
+                    JdbcUtil.executeBatch(mockStatement);
+                }
+            }));
+
+            verify(mockStatement).clearBatch();
+        }
+
+        @Test
+        void undeclaredCheckedParameterCleanupFailureKeepsResultAndPrimaryFailure() throws Exception {
+            doAnswer(invocation -> {
+                throw new IOException("clear failed");
+            }).when(mockPreparedStatement).clearParameters();
+            when(mockPreparedStatement.executeUpdate()).thenReturn(7);
+
+            assertEquals(7, JdbcUtil.executeUpdate(mockPreparedStatement));
+
+            final SQLException primary = new SQLException("execution failed");
+            doThrow(primary).when(mockPreparedStatement).execute();
+
+            assertSame(primary, assertThrows(SQLException.class, () -> JdbcUtil.execute(mockPreparedStatement)));
+        }
+
+        @Test
+        void closeWithLookupFailureAttachesRawUndeclaredCheckedCloseFailure() throws Exception {
+            final SQLException lookupFailure = new SQLException("getStatement failed");
+            final IOException closeFailure = new IOException("close failed");
+            when(mockResultSet.getStatement()).thenThrow(lookupFailure);
+            doAnswer(invocation -> {
+                throw closeFailure;
+            }).when(mockResultSet).close();
+
+            final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, () -> JdbcUtil.close(mockResultSet, true, false));
+
+            assertSame(lookupFailure, thrown.getCause());
+            assertArrayEquals(new Throwable[] { closeFailure }, lookupFailure.getSuppressed());
+        }
+
+        @Test
+        void closeWithoutLookupFailureStillWrapsUndeclaredCheckedCloseFailure() throws Exception {
+            final IOException closeFailure = new IOException("close failed");
+            when(mockResultSet.getStatement()).thenReturn(mockStatement);
+            doAnswer(invocation -> {
+                throw closeFailure;
+            }).when(mockResultSet).close();
+
+            final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> JdbcUtil.close(mockResultSet, true, false));
+
+            assertSame(closeFailure, thrown.getCause());
+            verify(mockStatement).close();
+        }
+
+        @SuppressWarnings("deprecation")
+        @Test
+        void singleResourceCloseWrapsUndeclaredCheckedFailureAsMultiResourceOverloadsDo() throws Exception {
+            final IOException rsFailure = new IOException("rs close failed");
+            final IOException stmtFailure = new IOException("stmt close failed");
+            final IOException connFailure = new IOException("conn close failed");
+            doAnswer(invocation -> {
+                throw rsFailure;
+            }).when(mockResultSet).close();
+            doAnswer(invocation -> {
+                throw stmtFailure;
+            }).when(mockStatement).close();
+            doAnswer(invocation -> {
+                throw connFailure;
+            }).when(mockConnection).close();
+
+            assertSame(rsFailure, assertThrows(IllegalStateException.class, () -> JdbcUtil.close(mockResultSet)).getCause());
+            assertSame(stmtFailure, assertThrows(IllegalStateException.class, () -> JdbcUtil.close(mockStatement)).getCause());
+            assertSame(connFailure, assertThrows(IllegalStateException.class, () -> JdbcUtil.close(mockConnection)).getCause());
+            assertSame(rsFailure, assertThrows(IllegalStateException.class, () -> JdbcUtil.close(mockResultSet, (Statement) null)).getCause());
+        }
+
+        @SuppressWarnings("deprecation")
+        @Test
+        void singleResourceCloseKeepsSqlAndUncheckedFailureMapping() throws Exception {
+            final SQLException sqlFailure = new SQLException("close failed");
+            final IllegalArgumentException runtimeFailure = new IllegalArgumentException("close failed");
+            final LinkageError error = new LinkageError("close failed");
+            doThrow(sqlFailure).when(mockResultSet).close();
+            doThrow(runtimeFailure).when(mockStatement).close();
+            doThrow(error).when(mockConnection).close();
+
+            assertSame(sqlFailure, assertThrows(UncheckedSQLException.class, () -> JdbcUtil.close(mockResultSet)).getCause());
+            assertSame(runtimeFailure, assertThrows(IllegalArgumentException.class, () -> JdbcUtil.close(mockStatement)));
+            assertSame(error, assertThrows(LinkageError.class, () -> JdbcUtil.close(mockConnection)));
+        }
+
+        @SuppressWarnings("deprecation")
+        @Test
+        void getColumnValueByLabelRejectsNullOrEmptyLabelBeforeReachingTheDriver() {
+            assertThrows(IllegalArgumentException.class, () -> JdbcUtil.getColumnValue(mockResultSet, (String) null));
+            assertThrows(IllegalArgumentException.class, () -> JdbcUtil.getColumnValue(mockResultSet, ""));
+            assertThrows(IllegalArgumentException.class, () -> JdbcUtil.getColumnValue(mockResultSet, (String) null, String.class));
+            assertThrows(IllegalArgumentException.class, () -> JdbcUtil.getColumnValue(mockResultSet, "", String.class));
+
+            verifyNoInteractions(mockResultSet);
+        }
+
+        @ParameterizedTest(name = "operation={0}")
+        @ValueSource(ints = { 0, 1, 2 })
+        void closeErrorDoesNotReplaceExecutionFailure(final int operation) throws Exception {
+            final SQLException primary = new SQLException("execution failed");
+            final LinkageError closeError = new LinkageError("close failed");
+            doThrow(primary).when(mockPreparedStatement).executeQuery();
+            doThrow(primary).when(mockPreparedStatement).executeUpdate();
+            doThrow(primary).when(mockPreparedStatement).execute();
+            doThrow(closeError).when(mockPreparedStatement).close();
+
+            final Throwables.Runnable<SQLException> command = switch (operation) {
+                case 0 -> () -> JdbcUtil.executeQuery(mockConnection, "SELECT 1");
+                case 1 -> () -> JdbcUtil.executeUpdate(mockConnection, "UPDATE t SET a = 1");
+                default -> () -> JdbcUtil.execute(mockConnection, "UPDATE t SET a = 1");
+            };
+
+            assertSame(primary, assertThrows(SQLException.class, command::run));
+            assertArrayEquals(new Throwable[] { closeError }, primary.getSuppressed());
+            verify(mockPreparedStatement).close();
+        }
+
+        @ParameterizedTest(name = "variant={0}")
+        @ValueSource(ints = { 0, 1, 2, 3 })
+        void closeErrorDoesNotReplaceBatchFailure(final int variant) throws Exception {
+            final boolean large = variant % 2 == 1;
+            final boolean autoCommit = variant >= 2;
+            final SQLException primary = new SQLException("batch failed");
+            final LinkageError closeError = new LinkageError("close failed");
+            when(mockConnection.getAutoCommit()).thenReturn(autoCommit);
+            doThrow(primary).when(mockPreparedStatement).executeBatch();
+            doThrow(primary).when(mockPreparedStatement).executeLargeBatch();
+            doThrow(closeError).when(mockPreparedStatement).close();
+            final List<Object[]> rows = List.of(new Object[] { 1 }, new Object[] { 2 });
+
+            assertSame(primary, assertThrows(SQLException.class, () -> {
+                if (large) {
+                    JdbcUtil.executeLargeBatchUpdate(mockConnection, "UPDATE t SET a = ?", rows, 10);
+                } else {
+                    JdbcUtil.executeBatchUpdate(mockConnection, "UPDATE t SET a = ?", rows, 10);
+                }
+            }));
+            assertArrayEquals(new Throwable[] { closeError }, primary.getSuppressed());
+            verify(mockPreparedStatement).close();
+
+            if (autoCommit) {
+                verify(mockConnection).rollback();
+                verify(mockConnection).setAutoCommit(true);
+            }
+        }
+
+        @Test
+        void closeErrorStillPropagatesAfterSuccessfulUpdate() throws Exception {
+            final LinkageError closeError = new LinkageError("close failed");
+            when(mockPreparedStatement.executeUpdate()).thenReturn(1);
+            doThrow(closeError).when(mockPreparedStatement).close();
+
+            assertSame(closeError, assertThrows(LinkageError.class, () -> JdbcUtil.executeUpdate(mockConnection, "UPDATE t SET a = 1")));
+        }
+
+        @Test
+        void closeErrorDoesNotReplaceColumnNameProbeFailure() throws Exception {
+            final SQLException primary = new SQLException("metadata failed");
+            final LinkageError closeError = new LinkageError("close failed");
+            when(mockResultSetMetaData.getColumnCount()).thenThrow(primary);
+            doThrow(closeError).when(mockPreparedStatement).close();
+
+            assertSame(primary, assertThrows(SQLException.class, () -> JdbcUtil.getColumnNames(mockConnection, "plain_tbl")));
+            assertArrayEquals(new Throwable[] { closeError }, primary.getSuppressed());
+            verify(mockConnection).prepareStatement("SELECT * FROM plain_tbl WHERE 1 > 2");
+        }
+
+        @Test
+        void closeWithLookupFailureAttachesDriverIllegalStateExceptionAsIs() throws Exception {
+            final SQLException lookupFailure = new SQLException("getStatement failed");
+            final IllegalStateException closeFailure = new IllegalStateException("Unexpected JDBC resource close failure", new IOException("cause"));
+            when(mockResultSet.getStatement()).thenThrow(lookupFailure);
+            doThrow(closeFailure).when(mockResultSet).close();
+
+            assertSame(lookupFailure, assertThrows(UncheckedSQLException.class, () -> JdbcUtil.close(mockResultSet, true, true)).getCause());
+            assertArrayEquals(new Throwable[] { closeFailure }, lookupFailure.getSuppressed());
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "handler", "extractor", "parameters", "batch" })
+        void cleanupRethrowingTheExecutionInterruptionLeavesItForTheCaller(final String site) throws SQLException {
+            final InterruptedException failure = new InterruptedException(site);
+            final boolean[] cleanupRan = { false };
+            final Runnable cleanup = () -> {
+                cleanupRan[0] = true;
+                sneakyThrow(failure);
+            };
+            doAnswer(call -> {
+                throw failure;
+            }).when(mockPreparedStatement).executeUpdate();
+            doAnswer(call -> {
+                throw failure;
+            }).when(mockPreparedStatement).executeBatch();
+            switch (site) {
+                case "handler" -> JdbcUtil.setSqlLogHandler((sql, start, end) -> cleanup.run());
+                case "extractor" -> {
+                    JdbcUtil.setSqlLogHandler((sql, start, end) -> {
+                    });
+                    JdbcUtil.setSqlExtractor(stmt -> {
+                        cleanup.run();
+                        return null;
+                    });
+                }
+                case "parameters" -> doAnswer(call -> {
+                    cleanup.run();
+                    return null;
+                }).when(mockPreparedStatement).clearParameters();
+                case "batch" -> doAnswer(call -> {
+                    cleanup.run();
+                    return null;
+                }).when(mockPreparedStatement).clearBatch();
+                default -> throw new AssertionError(site);
+            }
+
+            try {
+                assertSame(failure, assertThrows(InterruptedException.class, () -> {
+                    if ("batch".equals(site)) {
+                        JdbcUtil.executeBatch(mockPreparedStatement);
+                    } else {
+                        JdbcUtil.executeUpdate(mockPreparedStatement);
+                    }
+                }));
+                assertTrue(cleanupRan[0]);
+                assertEquals(0, failure.getSuppressed().length);
+                assertFalse(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+        }
+
+        @ParameterizedTest(name = "site={0}")
+        @ValueSource(ints = { 0, 1, 2, 3, 4, 5, 6, 7 })
+        void swallowedOrWrappedUndeclaredInterruptRestoresInterruptFlag(final int site) throws Exception {
+            final InterruptedException interrupt = new InterruptedException("interrupted");
+            when(mockPreparedStatement.executeUpdate()).thenReturn(3);
+            when(mockStatement.executeBatch()).thenReturn(new int[] { 1 });
+            when(mockStatement.executeLargeBatch()).thenReturn(new long[] { 1L });
+
+            try {
+                switch (site) {
+                    case 0 -> {
+                        JdbcUtil.setSqlLogHandler((sql, start, end) -> sneakyThrow(interrupt));
+                        assertEquals(3, JdbcUtil.executeUpdate(mockPreparedStatement));
+                    }
+                    case 1 -> {
+                        JdbcUtil.setSqlLogHandler((sql, start, end) -> {
+                        });
+                        JdbcUtil.setSqlExtractor(stmt -> {
+                            sneakyThrow(interrupt);
+                            return null;
+                        });
+                        assertEquals(3, JdbcUtil.executeUpdate(mockPreparedStatement));
+                    }
+                    case 2 -> {
+                        doAnswer(invocation -> {
+                            throw interrupt;
+                        }).when(mockPreparedStatement).clearParameters();
+                        assertEquals(3, JdbcUtil.executeUpdate(mockPreparedStatement));
+                    }
+                    case 3, 4 -> {
+                        doAnswer(invocation -> {
+                            throw interrupt;
+                        }).when(mockStatement).clearBatch();
+
+                        if (site == 3) {
+                            assertArrayEquals(new int[] { 1 }, JdbcUtil.executeBatch(mockStatement));
+                        } else {
+                            assertArrayEquals(new long[] { 1L }, JdbcUtil.executeLargeBatch(mockStatement));
+                        }
+                    }
+                    case 5 -> {
+                        doAnswer(invocation -> {
+                            throw interrupt;
+                        }).when(mockResultSet).close();
+                        JdbcUtil.closeQuietly(mockResultSet);
+                    }
+                    case 6 -> {
+                        when(mockResultSet.getStatement()).thenAnswer(invocation -> {
+                            throw interrupt;
+                        });
+                        JdbcUtil.closeQuietly(mockResultSet, true);
+                        verify(mockResultSet).close();
+                    }
+                    default -> {
+                        doAnswer(invocation -> {
+                            throw interrupt;
+                        }).when(mockResultSet).close();
+                        assertSame(interrupt, assertThrows(IllegalStateException.class, () -> JdbcUtil.close(mockResultSet)).getCause());
+                    }
+                }
+
+                assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+        }
+
+        @ParameterizedTest(name = "large={0}")
+        @ValueSource(booleans = { false, true })
+        void rawThrowableFromBatchCleanupKeepsBatchOutcome(final boolean large) throws Exception {
+            final Throwable raw = new Throwable("raw clear failure");
+            doAnswer(invocation -> {
+                throw raw;
+            }).when(mockStatement).clearBatch();
+            when(mockStatement.executeBatch()).thenReturn(new int[] { 2 });
+            when(mockStatement.executeLargeBatch()).thenReturn(new long[] { 2L });
+
+            if (large) {
+                assertArrayEquals(new long[] { 2L }, JdbcUtil.executeLargeBatch(mockStatement));
+            } else {
+                assertArrayEquals(new int[] { 2 }, JdbcUtil.executeBatch(mockStatement));
+            }
+
+            final SQLException primary = new SQLException("batch failed");
+            doThrow(primary).when(mockStatement).executeBatch();
+            doThrow(primary).when(mockStatement).executeLargeBatch();
+
+            assertSame(primary, assertThrows(SQLException.class, () -> {
+                if (large) {
+                    JdbcUtil.executeLargeBatch(mockStatement);
+                } else {
+                    JdbcUtil.executeBatch(mockStatement);
+                }
+            }));
+            assertArrayEquals(new Throwable[] { raw }, primary.getSuppressed());
+        }
+
+        @Test
+        void rawThrowableFromParameterCleanupOrSqlLogHandlerKeepsStatementOutcome() throws Exception {
+            final Throwable raw = new Throwable("raw failure");
+            doAnswer(invocation -> {
+                throw raw;
+            }).when(mockPreparedStatement).clearParameters();
+            JdbcUtil.setSqlLogHandler((sql, start, end) -> sneakyThrow(raw));
+            when(mockPreparedStatement.executeUpdate()).thenReturn(4);
+
+            assertEquals(4, JdbcUtil.executeUpdate(mockPreparedStatement));
+
+            final SQLException primary = new SQLException("execution failed");
+            doThrow(primary).when(mockPreparedStatement).execute();
+
+            assertSame(primary, assertThrows(SQLException.class, () -> JdbcUtil.execute(mockPreparedStatement)));
+
+            JdbcUtil.setSqlLogHandler((sql, start, end) -> {
+            });
+            JdbcUtil.setSqlExtractor(stmt -> {
+                sneakyThrow(raw);
+                return null;
+            });
+
+            assertEquals(4, JdbcUtil.executeUpdate(mockPreparedStatement));
+        }
+
+        @ParameterizedTest(name = "operation={0}")
+        @ValueSource(ints = { 0, 1, 2, 3, 4, 5, 6, 7 })
+        void connectionCloseErrorDoesNotReplaceDataSourceOperationFailure(final int operation) throws Exception {
+            final SQLException primary = new SQLException("operation failed");
+            final Error closeError = operation % 2 == 0 ? new LinkageError("close failed") : new AssertionError("close failed");
+            doThrow(primary).when(mockPreparedStatement).executeQuery();
+            doThrow(primary).when(mockPreparedStatement).executeUpdate();
+            doThrow(primary).when(mockPreparedStatement).execute();
+            doThrow(primary).when(mockPreparedStatement).executeBatch();
+            doThrow(primary).when(mockPreparedStatement).executeLargeBatch();
+            doThrow(closeError).when(mockConnection).close();
+            final List<Object[]> oneRow = List.<Object[]> of(new Object[] { 1 });
+
+            if (operation == 5 || operation == 7) {
+                when(mockConnection.prepareStatement(anyString())).thenThrow(primary);
+                when(mockConnection.prepareStatement(anyString(), anyInt(), anyInt())).thenThrow(primary);
+            } else if (operation == 6) {
+                when(mockConnection.prepareCall(anyString())).thenThrow(primary);
+                when(mockConnection.prepareCall(anyString(), anyInt(), anyInt())).thenThrow(primary);
+            }
+
+            final Throwables.Runnable<SQLException> command = switch (operation) {
+                case 0 -> () -> JdbcUtil.executeQuery(mockDataSource, "SELECT 1");
+                case 1 -> () -> JdbcUtil.executeUpdate(mockDataSource, "UPDATE t SET a = 1");
+                case 2 -> () -> JdbcUtil.execute(mockDataSource, "UPDATE t SET a = 1");
+                case 3 -> () -> JdbcUtil.executeBatchUpdate(mockDataSource, "UPDATE t SET a = ?", oneRow);
+                case 4 -> () -> JdbcUtil.executeLargeBatchUpdate(mockDataSource, "UPDATE t SET a = ?", oneRow);
+                case 5 -> () -> JdbcUtil.prepareQuery(mockDataSource, "SELECT 1");
+                case 6 -> () -> JdbcUtil.prepareCallableQuery(mockDataSource, "{call p()}");
+                default -> () -> JdbcUtil.prepareNamedQuery(mockDataSource, "SELECT * FROM t WHERE a = :a");
+            };
+
+            assertSame(primary, assertThrows(SQLException.class, () -> JdbcUtil.runIgnoringSpringTransaction(command)));
+            assertArrayEquals(new Throwable[] { closeError }, primary.getSuppressed());
+            verify(mockConnection).close();
+        }
+
+        @ParameterizedTest(name = "tableExists={0}")
+        @ValueSource(booleans = { false, true })
+        void connectionCloseErrorDoesNotReplaceDataSourceMetadataFailure(final boolean tableExists) throws Exception {
+            final SQLException primary = new SQLException("metadata failed");
+            final LinkageError closeError = new LinkageError("close failed");
+            when(mockConnection.getMetaData()).thenThrow(primary);
+            doThrow(closeError).when(mockConnection).close();
+
+            final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, () -> JdbcUtil.runIgnoringSpringTransaction(() -> {
+                if (tableExists) {
+                    JdbcUtil.tableExists(mockDataSource, "users");
+                } else {
+                    JdbcUtil.getDBProductInfo(mockDataSource);
+                }
+            }));
+
+            assertSame(primary, thrown.getCause());
+            assertArrayEquals(new Throwable[] { closeError }, thrown.getSuppressed());
+            verify(mockConnection).close();
+        }
+
+        @Test
+        void connectionCloseErrorStillPropagatesAfterSuccessfulDataSourceUpdate() throws Exception {
+            final LinkageError closeError = new LinkageError("close failed");
+            when(mockPreparedStatement.executeUpdate()).thenReturn(1);
+            doThrow(closeError).when(mockConnection).close();
+
+            assertSame(closeError, assertThrows(LinkageError.class,
+                    () -> JdbcUtil.runIgnoringSpringTransaction(() -> JdbcUtil.executeUpdate(mockDataSource, "UPDATE t SET a = 1"))));
+        }
+
+        @Test
+        void closeErrorDoesNotReplaceOutParameterResultSetReadFailure() throws Exception {
+            final SQLException primary = new SQLException("read failed");
+            final LinkageError closeError = new LinkageError("close failed");
+            when(mockCallableStatement.getObject(1)).thenReturn(mockResultSet);
+            when(mockResultSet.getMetaData()).thenThrow(primary);
+            doThrow(closeError).when(mockResultSet).close();
+
+            assertSame(primary,
+                    assertThrows(SQLException.class, () -> JdbcUtil.getOutParameters(mockCallableStatement, List.of(Jdbc.OutParam.of(1, Types.REF_CURSOR)))));
+            assertArrayEquals(new Throwable[] { closeError }, primary.getSuppressed());
+            verify(mockResultSet).close();
+        }
+
+        @ParameterizedTest(name = "variant={0}")
+        @ValueSource(ints = { 0, 1, 2, 3 })
+        void closeErrorDoesNotReplaceBatchCompletionFailure(final int variant) throws Exception {
+            final boolean large = variant % 2 == 1;
+            final boolean commitFails = variant >= 2;
+            final SQLException primary = new SQLException(commitFails ? "commit failed" : "restore failed");
+            final LinkageError closeError = new LinkageError("close failed");
+            when(mockConnection.getAutoCommit()).thenReturn(true);
+            when(mockPreparedStatement.executeBatch()).thenReturn(new int[] { 1, 1 });
+            when(mockPreparedStatement.executeLargeBatch()).thenReturn(new long[] { 1L, 1L });
+
+            if (commitFails) {
+                doThrow(primary).when(mockConnection).commit();
+            } else {
+                doThrow(primary).when(mockConnection).setAutoCommit(true);
+            }
+
+            doThrow(closeError).when(mockPreparedStatement).close();
+            final List<Object[]> rows = List.of(new Object[] { 1 }, new Object[] { 2 });
+
+            assertSame(primary, assertThrows(SQLException.class, () -> {
+                if (large) {
+                    JdbcUtil.executeLargeBatchUpdate(mockConnection, "UPDATE t SET a = ?", rows, 10);
+                } else {
+                    JdbcUtil.executeBatchUpdate(mockConnection, "UPDATE t SET a = ?", rows, 10);
+                }
+            }));
+            assertArrayEquals(new Throwable[] { closeError }, primary.getSuppressed());
+            verify(mockPreparedStatement).close();
+            verify(mockConnection).setAutoCommit(true);
+
+            if (commitFails) {
+                verify(mockConnection).rollback();
+            }
+        }
+
+        @Test
+        void closeWithLookupFailureAttachesNestedCloseFailures() throws Exception {
+            final SQLException lookupFailure = new SQLException("getConnection failed");
+            final SQLException rsFailure = new SQLException("rs close failed");
+            final IOException stmtFailure = new IOException("stmt close failed");
+            when(mockResultSet.getStatement()).thenReturn(mockStatement);
+            when(mockStatement.getConnection()).thenThrow(lookupFailure);
+            doThrow(rsFailure).when(mockResultSet).close();
+            doAnswer(invocation -> {
+                throw stmtFailure;
+            }).when(mockStatement).close();
+
+            assertSame(lookupFailure, assertThrows(UncheckedSQLException.class, () -> JdbcUtil.close(mockResultSet, true, true)).getCause());
+            assertArrayEquals(new Throwable[] { rsFailure }, lookupFailure.getSuppressed());
+            assertArrayEquals(new Throwable[] { stmtFailure }, rsFailure.getSuppressed());
         }
     }
 }

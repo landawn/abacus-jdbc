@@ -1,17 +1,34 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.sql.Blob;
+import java.sql.CallableStatement;
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
@@ -19,20 +36,33 @@ import java.sql.SQLException;
 import java.sql.SQLXML;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import javax.sql.DataSource;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.annotation.Column;
+import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.Holder;
+import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.stream.ObjIteratorEx;
 import com.landawn.abacus.util.stream.Stream;
 
@@ -726,7 +756,7 @@ class AbstractQueryStreamTest extends AbstractQueryTestSupport {
 
         // No rows, so the consumer must never be invoked and the delegation must not throw.
         final boolean[] consumed = { false };
-        assertDoesNotThrow(() -> query.foreach(AbstractQueryInvalidClassArgumentCloseTest.DatasetRow.class, arr -> consumed[0] = true));
+        assertDoesNotThrow(() -> query.foreach(AbstractQueryLifecycleTest.DatasetRow.class, arr -> consumed[0] = true));
         verify(preparedStatement).executeQuery();
         assertFalse(consumed[0]);
     }
@@ -759,5 +789,1324 @@ class AbstractQueryStreamTest extends AbstractQueryTestSupport {
     public void testForeach_NullEntityClass_ThrowsIllegalArgumentException() {
         assertThrows(IllegalArgumentException.class, () -> query.foreach(null, arr -> {
         }));
+    }
+
+    // -------------------------------------------------------------------------
+    // Stream terminal failure suppression, laziness & pre-traversal close checks
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testResultSetStreamExtractorFailureKeepsReusableDrainFailureSuppressed() throws SQLException {
+        for (final boolean withColumnLabels : new boolean[] { false, true }) {
+            final PreparedStatement statement = mock(PreparedStatement.class);
+            final ResultSet rs = mock(ResultSet.class);
+            final SQLException extractionFailure = new SQLException("result extraction failed");
+            final SQLException drainFailure = new SQLException("remaining result drain failed");
+            final TestQuery streamQuery = new TestQuery(statement).closeAfterExecution(false);
+            when(statement.execute()).thenReturn(true);
+            when(statement.getResultSet()).thenReturn(rs);
+            when(statement.getMoreResults(Statement.KEEP_CURRENT_RESULT)).thenReturn(false);
+            when(statement.getMoreResults()).thenThrow(drainFailure);
+            when(rs.getMetaData()).thenReturn(mock(ResultSetMetaData.class));
+            final Jdbc.ResultExtractor<String> extractor = result -> {
+                throw extractionFailure;
+            };
+            final Jdbc.BiResultExtractor<String> biExtractor = (result, labels) -> {
+                throw extractionFailure;
+            };
+
+            try (Stream<String> results = withColumnLabels ? streamQuery.streamAllResultSets(biExtractor) : streamQuery.streamAllResultSets(extractor)) {
+                final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, results::toList);
+                assertSame(extractionFailure, thrown.getCause());
+                assertEquals(1, thrown.getSuppressed().length);
+                assertTrue(thrown.getSuppressed()[0] instanceof UncheckedSQLException);
+                assertSame(drainFailure, thrown.getSuppressed()[0].getCause());
+            }
+
+            verify(rs).close();
+            verify(statement).getMoreResults();
+            verify(statement, never()).close();
+            assertFalse(streamQuery.isClosed);
+        }
+    }
+
+    @Test
+    public void testResultSetStreamReadFailureKeepsCloseHandlerFailureSuppressed() throws SQLException {
+        for (final boolean withColumnLabels : new boolean[] { false, true }) {
+            final PreparedStatement statement = mock(PreparedStatement.class);
+            final ResultSet rs = mock(ResultSet.class);
+            final SQLException readFailure = new SQLException("advancing result sets failed");
+            final IllegalStateException closeFailure = new IllegalStateException("query close handler failed");
+            final TestQuery streamQuery = new TestQuery(statement).onClose(() -> {
+                throw closeFailure;
+            });
+            when(statement.execute()).thenReturn(true);
+            when(statement.getResultSet()).thenReturn(rs);
+            when(statement.getMoreResults(Statement.KEEP_CURRENT_RESULT)).thenThrow(readFailure);
+            when(rs.getMetaData()).thenReturn(mock(ResultSetMetaData.class));
+
+            try (Stream<String> results = withColumnLabels ? streamQuery.streamAllResultSets((Jdbc.BiResultExtractor<String>) (result, labels) -> "value")
+                    : streamQuery.streamAllResultSets((Jdbc.ResultExtractor<String>) result -> "value")) {
+                final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, results::toList);
+                assertSame(readFailure, thrown.getCause());
+                assertArrayEquals(new Throwable[] { closeFailure }, thrown.getSuppressed());
+            }
+
+            verify(rs).close();
+            verify(statement).close();
+            assertTrue(streamQuery.isClosed);
+        }
+    }
+
+    @Test
+    public void testResultSetStreamsRejectQueryClosedBeforeTraversal() throws SQLException {
+        for (final boolean closeAfterExecution : new boolean[] { false, true }) {
+            for (final boolean withColumnLabels : new boolean[] { false, true }) {
+                final PreparedStatement statement = mock(PreparedStatement.class);
+                final TestQuery streamQuery = new TestQuery(statement).closeAfterExecution(closeAfterExecution);
+                when(statement.getUpdateCount()).thenReturn(-1);
+
+                try (Stream<String> results = withColumnLabels ? streamQuery.streamAllResultSets((Jdbc.BiResultExtractor<String>) (rs, labels) -> "value")
+                        : streamQuery.streamAllResultSets((Jdbc.ResultExtractor<String>) rs -> "value")) {
+                    streamQuery.close();
+
+                    final IllegalStateException failure = assertThrows(IllegalStateException.class, results::toList);
+                    assertTrue(failure.getMessage().contains("already been closed"));
+                }
+
+                verify(statement, never()).execute();
+                verify(statement, never()).getMoreResults();
+                verify(statement).close();
+            }
+        }
+    }
+
+    @Test
+    public void testRowStreamCountSkipAndArrayKeepCleanupFailuresSuppressed() throws SQLException {
+        for (int terminalVariant = 0; terminalVariant < 3; terminalVariant++) {
+            final PreparedStatement statement = mock(PreparedStatement.class);
+            final ResultSet rs = mock(ResultSet.class);
+            final SQLException readFailure = new SQLException("row read failed");
+            final IllegalStateException closeFailure = new IllegalStateException("query close handler failed");
+            final TestQuery streamQuery = new TestQuery(statement).onClose(() -> {
+                throw closeFailure;
+            });
+            when(statement.executeQuery()).thenReturn(rs);
+            when(rs.next()).thenThrow(readFailure);
+            final int operation = terminalVariant;
+
+            try (Stream<String> rows = streamQuery.stream((Jdbc.RowMapper<String>) row -> "value")) {
+                final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, () -> {
+                    switch (operation) {
+                        case 0 -> rows.count();
+                        case 1 -> rows.skip(2).toArray();
+                        default -> rows.toArray(String[]::new);
+                    }
+                });
+
+                assertSame(readFailure, thrown.getCause());
+                assertArrayEquals(new Throwable[] { closeFailure }, thrown.getSuppressed());
+            }
+
+            verify(rs).close();
+            verify(statement).close();
+            assertTrue(streamQuery.isClosed);
+        }
+    }
+
+    @Test
+    public void testRowStreamFailuresKeepCleanupSuppressed() throws SQLException {
+        for (final boolean failWhileReading : new boolean[] { false, true }) {
+            for (int mapperVariant = 0; mapperVariant < 4; mapperVariant++) {
+                final PreparedStatement statement = mock(PreparedStatement.class);
+                final ResultSet rs = mock(ResultSet.class);
+                final SQLException readFailure = new SQLException("row read failed");
+                final IllegalArgumentException mapperFailure = new IllegalArgumentException("row mapping failed");
+                final IllegalStateException closeFailure = new IllegalStateException("query close handler failed");
+                final AtomicInteger closeHandlerCalls = new AtomicInteger();
+                final TestQuery streamQuery = new TestQuery(statement).onClose(() -> {
+                    closeHandlerCalls.incrementAndGet();
+                    throw closeFailure;
+                });
+                when(statement.executeQuery()).thenReturn(rs);
+                when(rs.getMetaData()).thenReturn(mock(ResultSetMetaData.class));
+
+                if (failWhileReading) {
+                    when(rs.next()).thenThrow(readFailure);
+                } else {
+                    when(rs.next()).thenReturn(true, false);
+                }
+
+                final Jdbc.RowMapper<String> rowMapper = row -> {
+                    throw mapperFailure;
+                };
+                final Jdbc.BiRowMapper<String> biRowMapper = (row, labels) -> {
+                    throw mapperFailure;
+                };
+
+                try (Stream<String> rows = switch (mapperVariant) {
+                    case 0 -> streamQuery.stream(rowMapper);
+                    case 1 -> streamQuery.stream(biRowMapper);
+                    case 2 -> streamQuery.stream(row -> true, rowMapper);
+                    default -> streamQuery.stream((row, labels) -> true, biRowMapper);
+                }) {
+                    final RuntimeException thrown = assertThrows(RuntimeException.class, rows::toList);
+                    if (failWhileReading) {
+                        assertTrue(thrown instanceof UncheckedSQLException);
+                        assertSame(readFailure, thrown.getCause());
+                    } else {
+                        assertSame(mapperFailure, thrown);
+                    }
+                    assertArrayEquals(new Throwable[] { closeFailure }, thrown.getSuppressed());
+                }
+
+                verify(rs).close();
+                verify(statement).close();
+                assertEquals(1, closeHandlerCalls.get());
+                assertTrue(streamQuery.isClosed);
+            }
+        }
+    }
+
+    @Test
+    public void testRowStreamsRejectQueryClosedBeforeTraversal() throws SQLException {
+        for (final boolean closeAfterExecution : new boolean[] { false, true }) {
+            for (int mapperVariant = 0; mapperVariant < 4; mapperVariant++) {
+                final PreparedStatement statement = mock(PreparedStatement.class);
+                final TestQuery streamQuery = new TestQuery(statement).closeAfterExecution(closeAfterExecution);
+
+                try (Stream<String> rows = switch (mapperVariant) {
+                    case 0 -> streamQuery.stream((Jdbc.RowMapper<String>) rs -> "value");
+                    case 1 -> streamQuery.stream((Jdbc.BiRowMapper<String>) (rs, labels) -> "value");
+                    case 2 -> streamQuery.stream(rs -> true, rs -> "value");
+                    default -> streamQuery.stream((rs, labels) -> true, (rs, labels) -> "value");
+                }) {
+                    streamQuery.close();
+
+                    final IllegalStateException failure = assertThrows(IllegalStateException.class, rows::toList);
+                    assertTrue(failure.getMessage().contains("already been closed"));
+                }
+
+                verify(statement, never()).getFetchDirection();
+                verify(statement, never()).executeQuery();
+                verify(statement).close();
+            }
+        }
+    }
+
+    @Test
+    public void testRowStreamTerminalPathsRemainLazyAndCloseOnce() throws SQLException {
+        for (final boolean closeAfterExecution : new boolean[] { false, true }) {
+            for (int mapperVariant = 0; mapperVariant < 4; mapperVariant++) {
+                for (int terminalVariant = 0; terminalVariant < 4; terminalVariant++) {
+                    final PreparedStatement statement = mock(PreparedStatement.class);
+                    final ResultSet rs = mock(ResultSet.class);
+                    final AtomicInteger mappedRows = new AtomicInteger();
+                    final AtomicInteger closeHandlerCalls = new AtomicInteger();
+                    final TestQuery streamQuery = new TestQuery(statement).closeAfterExecution(closeAfterExecution).onClose(closeHandlerCalls::incrementAndGet);
+                    when(statement.executeQuery()).thenReturn(rs);
+                    when(rs.next()).thenReturn(true, true, true, false);
+                    when(rs.getMetaData()).thenReturn(mock(ResultSetMetaData.class));
+                    final Jdbc.RowMapper<Integer> rowMapper = row -> mappedRows.incrementAndGet();
+                    final Jdbc.BiRowMapper<Integer> biRowMapper = (row, labels) -> mappedRows.incrementAndGet();
+
+                    try (Stream<Integer> rows = switch (mapperVariant) {
+                        case 0 -> streamQuery.stream(rowMapper);
+                        case 1 -> streamQuery.stream(biRowMapper);
+                        case 2 -> streamQuery.stream(row -> true, rowMapper);
+                        default -> streamQuery.stream((row, labels) -> true, biRowMapper);
+                    }) {
+                        Mockito.verifyNoInteractions(statement, rs);
+
+                        switch (terminalVariant) {
+                            case 0 -> assertEquals(3, rows.count());
+                            case 1 -> assertArrayEquals(new Object[] { 3 }, rows.skip(2).toArray());
+                            case 2 -> assertArrayEquals(new Integer[] { 1, 2, 3 }, rows.toArray(Integer[]::new));
+                            default -> assertEquals(0, rows.limit(0).count());
+                        }
+                    }
+
+                    assertEquals(terminalVariant == 3 ? 0 : 3, mappedRows.get());
+                    verify(statement, times(terminalVariant == 3 ? 0 : 1)).executeQuery();
+                    verify(rs, times(terminalVariant == 3 ? 0 : 4)).next();
+                    verify(rs, times(terminalVariant == 3 ? 0 : 1)).close();
+                    verify(statement, times(closeAfterExecution ? 1 : 0)).close();
+                    assertEquals(closeAfterExecution ? 1 : 0, closeHandlerCalls.get());
+                    assertEquals(closeAfterExecution, streamQuery.isClosed);
+                    streamQuery.close();
+                    verify(statement).close();
+                    assertEquals(1, closeHandlerCalls.get());
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Dataset stream cancellation & metadata single-read checks
+    // -------------------------------------------------------------------------
+
+    private static PreparedStatement statementOf(final ResultSet rows) throws SQLException {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        when(statement.execute()).thenReturn(true);
+        when(statement.getResultSet()).thenReturn(rows);
+        when(statement.getUpdateCount()).thenReturn(-1);
+        return statement;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "metadata", "count", "label", "name" })
+    void biDatasetStream_closingDuringMetadataStopsBeforeAnyRowIsRead(final String stage) throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        final PreparedStatement statement = statementOf(rows);
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(2);
+
+        try (PreparedQuery pq = new PreparedQuery(statement);
+             Stream<Dataset> stream = pq.streamAllResultSets(Jdbc.BiResultExtractor.TO_DATASET)) {
+            switch (stage) {
+                case "metadata" -> when(rows.getMetaData()).thenAnswer(invocation -> {
+                    stream.close();
+                    return metadata;
+                });
+                case "count" -> when(metadata.getColumnCount()).thenAnswer(invocation -> {
+                    stream.close();
+                    return 2;
+                });
+                case "label" -> when(metadata.getColumnLabel(1)).thenAnswer(invocation -> {
+                    stream.close();
+                    return "";
+                });
+                case "name" -> when(metadata.getColumnName(1)).thenAnswer(invocation -> {
+                    stream.close();
+                    return "id";
+                });
+                default -> throw new AssertionError(stage);
+            }
+
+            final Iterator<Dataset> iterator = Stream.iteratorWithoutCloseWarning(stream);
+            assertThrows(NoSuchElementException.class, iterator::next);
+            assertFalse(iterator.hasNext());
+            verify(metadata, times(stage.equals("metadata") ? 0 : 1)).getColumnCount();
+            verify(metadata, times(stage.equals("metadata") || stage.equals("count") ? 0 : 1)).getColumnLabel(1);
+            verify(metadata, times(stage.equals("name") ? 1 : 0)).getColumnName(1);
+            verify(metadata, never()).getColumnLabel(2);
+            verify(rows, never()).next();
+            verify(rows).close();
+            verify(statement).close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "metadata", "count", "label", "name" })
+    void resultExtractorToDatasetStopsBeforeReadingAnyRowWhenClosedDuringMetadata(final String stage) throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        final PreparedStatement statement = statementOf(rows);
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(2);
+
+        try (PreparedQuery pq = new PreparedQuery(statement);
+             Stream<Dataset> stream = pq.streamAllResultSets()) {
+            switch (stage) {
+                case "metadata" -> when(rows.getMetaData()).thenAnswer(invocation -> {
+                    stream.close();
+                    return metadata;
+                });
+                case "count" -> when(metadata.getColumnCount()).thenAnswer(invocation -> {
+                    stream.close();
+                    return 2;
+                });
+                case "label" -> when(metadata.getColumnLabel(1)).thenAnswer(invocation -> {
+                    stream.close();
+                    return "";
+                });
+                case "name" -> when(metadata.getColumnName(1)).thenAnswer(invocation -> {
+                    stream.close();
+                    return "id";
+                });
+                default -> throw new AssertionError(stage);
+            }
+
+            final Iterator<Dataset> iterator = Stream.iteratorWithoutCloseWarning(stream);
+            assertThrows(NoSuchElementException.class, iterator::next);
+            assertFalse(iterator.hasNext());
+            verify(rows, never()).next();
+            verify(rows).close();
+            verify(statement).close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void biDatasetStream_anOpenStreamReadsTheMetadataOnce(final boolean viaQuery) throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnLabel(1)).thenReturn("id");
+        when(rows.getObject(1)).thenReturn(7);
+
+        final List<Dataset> datasets;
+        if (viaQuery) {
+            try (PreparedQuery pq = new PreparedQuery(statementOf(rows))) {
+                datasets = pq.streamAllResultSets(Jdbc.BiResultExtractor.TO_DATASET).toList();
+            }
+        } else {
+            try (Stream<Dataset> stream = AbstractQuery.extractResults(Stream.of(rows), Jdbc.BiResultExtractor.TO_DATASET)) {
+                datasets = stream.toList();
+            }
+        }
+
+        assertEquals(1, datasets.size());
+        assertEquals(List.of("id"), datasets.get(0).columnNames());
+        assertEquals(7, (Integer) datasets.get(0).get(0, 0));
+        verify(rows, times(1)).getMetaData();
+        if (!viaQuery) {
+            verify(metadata, times(1)).getColumnCount();
+        }
+    }
+
+    @Test
+    void wrapResultSetIteratorClosesIteratorWhenClosed() throws Exception {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        when(stmt.getUpdateCount()).thenReturn(-1);
+        final AtomicBoolean closed = new AtomicBoolean();
+        try (PreparedQuery pq = new PreparedQuery(stmt).closeAfterExecution(false)) {
+            final ObjIteratorEx<ResultSet> iter = new ObjIteratorEx<>() {
+                @Override
+                public boolean hasNext() {
+                    return false;
+                }
+
+                @Override
+                public ResultSet next() {
+                    throw new NoSuchElementException();
+                }
+
+                @Override
+                public void closeResource() {
+                    closed.set(true);
+                }
+            };
+            try (Stream<ResultSet> s = pq.wrapResultSetIterator(iter)) {
+                assertNotNull(s);
+            }
+            assertTrue(closed.get());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Reused streaming drain behavior
+    // -------------------------------------------------------------------------
+
+    @Test
+    void reusedStreamingStatement_isNotAdvancedAgainAfterTheStreamingDrain() throws SQLException {
+        mockConnectorJStreaming();
+        final ResultSet rs1 = mockSimpleResultSet();
+        final ResultSet rs2 = mockSimpleResultSet();
+        when(preparedStatement.execute()).thenReturn(true);
+        when(preparedStatement.getResultSet()).thenReturn(rs1, rs2);
+        when(preparedStatement.getMoreResults()).thenReturn(true, false);
+        query.closeAfterExecution(false);
+
+        final Tuple2<String, String> results = query.query2ResultSets((rs, labels) -> "first", (rs, labels) -> "second");
+
+        assertEquals("first", results._1);
+        assertEquals("second", results._2);
+        verify(preparedStatement, times(2)).getMoreResults();
+        verify(preparedStatement, times(1)).getUpdateCount();
+        verify(rs2, atLeastOnce()).next();
+        assertFalse(query.isClosed);
+        verify(preparedStatement, never()).close();
+    }
+
+    @Test
+    void retriedStreamingCountFailure_keepsFinalCursorCloseFailureAfterUnwrapping() throws SQLException {
+        mockConnectorJStreaming();
+        final ResultSet rows = mockSimpleResultSet();
+        final SQLException read = new SQLException("update count");
+        final SQLException retry = new SQLException("update count retry");
+        final AssertionError close = new AssertionError("last cursor");
+        when(preparedStatement.execute()).thenReturn(true);
+        when(preparedStatement.getResultSet()).thenReturn(rows);
+        when(preparedStatement.getMoreResults()).thenReturn(false);
+        when(preparedStatement.getUpdateCount()).thenThrow(read, retry);
+        doThrow(close).when(rows).close();
+
+        try (var reusable = query.closeAfterExecution(false)) {
+            assertSame(read, assertThrows(SQLException.class, () -> reusable.query2ResultSets((rs, labels) -> "first", (rs, labels) -> "second")));
+            assertArrayEquals(new Throwable[] { retry }, read.getSuppressed());
+            assertArrayEquals(new Throwable[] { close }, retry.getSuppressed());
+            verify(preparedStatement, times(2)).getUpdateCount();
+            verify(rows).close();
+            assertFalse(reusable.isClosed);
+        }
+        verify(preparedStatement).close();
+    }
+
+    @Test
+    void reusedNonStreamingStatement_isStillDrained() throws SQLException {
+        final Connection connection = mock(Connection.class);
+        final DatabaseMetaData databaseMetaData = mock(DatabaseMetaData.class);
+        when(preparedStatement.getConnection()).thenReturn(connection);
+        when(connection.getMetaData()).thenReturn(databaseMetaData);
+        when(databaseMetaData.supportsMultipleOpenResults()).thenReturn(false);
+        final ResultSet rs1 = mockSimpleResultSet();
+        final ResultSet rs2 = mockSimpleResultSet();
+        when(preparedStatement.execute()).thenReturn(true);
+        when(preparedStatement.getResultSet()).thenReturn(rs1, rs2);
+        when(preparedStatement.getMoreResults()).thenReturn(true, false);
+        when(preparedStatement.getUpdateCount()).thenReturn(-1);
+        query.closeAfterExecution(false);
+
+        final Tuple2<String, String> results = query.query2ResultSets((rs, labels) -> "first", (rs, labels) -> "second");
+
+        assertEquals("first", results._1);
+        assertEquals("second", results._2);
+        verify(preparedStatement, times(2)).getMoreResults();
+        verify(preparedStatement, times(1)).getUpdateCount();
+        assertFalse(query.isClosed);
+        verify(preparedStatement, never()).close();
+    }
+
+    @Test
+    void streamingStatementClosedAfterExecution_isNotDrained() throws SQLException {
+        mockConnectorJStreaming();
+        final ResultSet rs1 = mockSimpleResultSet();
+        when(preparedStatement.execute()).thenReturn(true);
+        when(preparedStatement.getResultSet()).thenReturn(rs1);
+        when(preparedStatement.getMoreResults()).thenReturn(false);
+
+        query.query2ResultSets((rs, labels) -> "first", (rs, labels) -> "second");
+
+        verify(preparedStatement, times(1)).getMoreResults();
+        verify(preparedStatement, times(1)).getUpdateCount();
+        verify(preparedStatement).close();
+    }
+
+    private void mockConnectorJStreaming() throws SQLException {
+        final Connection connection = mock(Connection.class);
+        final DatabaseMetaData databaseMetaData = mock(DatabaseMetaData.class);
+        when(preparedStatement.getConnection()).thenReturn(connection);
+        when(connection.getMetaData()).thenReturn(databaseMetaData);
+        when(databaseMetaData.getDriverName()).thenReturn("MySQL Connector/J");
+        when(preparedStatement.getFetchSize()).thenReturn(Integer.MIN_VALUE);
+        when(preparedStatement.getResultSetType()).thenReturn(ResultSet.TYPE_FORWARD_ONLY);
+        when(preparedStatement.getResultSetConcurrency()).thenReturn(ResultSet.CONCUR_READ_ONLY);
+        when(preparedStatement.getUpdateCount()).thenReturn(-1);
+    }
+
+    private static ResultSet mockSimpleResultSet() throws SQLException {
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        when(rs.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnLabel(1)).thenReturn("c");
+        return rs;
+    }
+
+    // -------------------------------------------------------------------------
+    // Cross-thread stream close & concurrency
+    // -------------------------------------------------------------------------
+
+    private static void closeOnAnotherThread(final Stream<?> stream) throws InterruptedException {
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final Thread closer = new Thread(() -> {
+            try {
+                stream.close();
+            } catch (final Throwable e) {
+                failure.set(e);
+            }
+        }, "query-stream-closer");
+        closer.start();
+        closer.join();
+        assertNull(failure.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void closeFromAnotherThreadDuringMappingIsCompletedWhenTheDriverCallReturns(final boolean allResults) throws SQLException {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        when(statement.executeQuery()).thenReturn(rows);
+        when(statement.execute()).thenReturn(true);
+        when(statement.getResultSet()).thenReturn(rows);
+        when(statement.getUpdateCount()).thenReturn(-1);
+        when(rows.next()).thenReturn(true, false);
+
+        try (PreparedQuery pq = new PreparedQuery(statement);
+             Stream<Integer> stream = allResults ? pq.streamAllResultSets(rs -> rs.next() ? rs.getInt(1) : null) : pq.stream(rs -> rs.getInt(1))) {
+            when(rows.getInt(1)).thenAnswer(invocation -> {
+                closeOnAnotherThread(stream);
+                verify(rows, never()).close();
+                verify(statement, never()).close();
+                return 42;
+            });
+
+            final Iterator<Integer> iterator = Stream.iteratorWithoutCloseWarning(stream);
+            assertEquals(42, iterator.next());
+            verify(rows).close();
+            verify(statement).close();
+            assertFalse(iterator.hasNext());
+            assertThrows(NoSuchElementException.class, iterator::next);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void closeFromAnotherThreadDuringExecutionIsCompletedWhenTheDriverCallReturns(final boolean allResults) throws SQLException {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        when(statement.getResultSet()).thenReturn(rows);
+        when(statement.getUpdateCount()).thenReturn(-1);
+        when(rows.next()).thenReturn(true, false);
+
+        try (PreparedQuery pq = new PreparedQuery(statement);
+             Stream<Integer> stream = allResults ? pq.streamAllResultSets(rs -> 1) : pq.stream(rs -> 1)) {
+            if (allResults) {
+                when(statement.execute()).thenAnswer(invocation -> {
+                    closeOnAnotherThread(stream);
+                    verify(statement, never()).close();
+                    return true;
+                });
+            } else {
+                when(statement.executeQuery()).thenAnswer(invocation -> {
+                    closeOnAnotherThread(stream);
+                    verify(statement, never()).close();
+                    return rows;
+                });
+            }
+
+            final Iterator<Integer> iterator = Stream.iteratorWithoutCloseWarning(stream);
+            assertFalse(iterator.hasNext());
+            verify(rows).close();
+            verify(rows, never()).next();
+            verify(statement).close();
+            assertThrows(NoSuchElementException.class, iterator::next);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void aCloseLeftToAFinishedTraversalIsPerformedByTheNextCall(final boolean directNext) throws Exception {
+        final AtomicInteger sourceCloses = new AtomicInteger();
+        final ObjIteratorEx<Integer> traversal = newQueryIterator();
+        final Stream<Integer> stream = wrapQueryIterator(traversal, Stream.of(1, 2, 3).onClose(sourceCloses::incrementAndGet));
+
+        setTraversing(traversal, true);
+        stream.close();
+        setTraversing(traversal, false);
+        assertEquals(0, sourceCloses.get(), "a close during a traversal is left to the traversal");
+
+        if (directNext) {
+            assertThrows(NoSuchElementException.class, traversal::next);
+        } else {
+            assertFalse(traversal.hasNext());
+        }
+        assertEquals(1, sourceCloses.get());
+
+        assertFalse(traversal.hasNext());
+        assertThrows(NoSuchElementException.class, traversal::next);
+        assertEquals(1, sourceCloses.get());
+    }
+
+    @Test
+    void aCallFromInsideTheTraversalAfterTheCloseKeepsThePhysicalCloseDeferred() throws Exception {
+        final AtomicInteger sourceCloses = new AtomicInteger();
+        final AtomicReference<ObjIteratorEx<Integer>> self = new AtomicReference<>();
+        final AtomicReference<Stream<Integer>> outer = new AtomicReference<>();
+        final ObjIteratorEx<Integer> traversal = newQueryIterator();
+        self.set(traversal);
+        final Stream<Integer> source = Stream.of(1, 2).map(value -> {
+            outer.get().close();
+            assertFalse(self.get().hasNext());
+            assertEquals(0, sourceCloses.get());
+            return value * 10;
+        }).onClose(sourceCloses::incrementAndGet);
+        outer.set(wrapQueryIterator(traversal, source));
+
+        assertEquals(10, traversal.next());
+        assertEquals(1, sourceCloses.get());
+        assertFalse(traversal.hasNext());
+        assertEquals(1, sourceCloses.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void concurrentCloseDoesNotRaceWithResultSetRowIterator(final boolean useBiMapper) throws Exception {
+        for (int trial = 0; trial < 20; trial++) {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            final ResultSet rows = mock(ResultSet.class);
+            final ResultSetMetaData meta = mock(ResultSetMetaData.class);
+            final AtomicInteger rowIdx = new AtomicInteger();
+            when(stmt.executeQuery()).thenReturn(rows);
+            when(rows.getMetaData()).thenReturn(meta);
+            when(meta.getColumnCount()).thenReturn(1);
+            when(meta.getColumnLabel(1)).thenReturn("v");
+            when(rows.next()).thenAnswer(inv -> rowIdx.incrementAndGet() <= 500);
+            when(rows.getInt(1)).thenAnswer(inv -> rowIdx.get());
+
+            final AtomicBoolean started = new AtomicBoolean();
+            final AtomicReference<Throwable> closerErr = new AtomicReference<>();
+            final AtomicReference<Throwable> readerErr = new AtomicReference<>();
+
+            try (PreparedQuery pq = new PreparedQuery(stmt);
+                 Stream<Integer> stream = useBiMapper ? pq.stream((rs, labels) -> true, (rs, labels) -> rs.getInt(1))
+                         : pq.stream(rs -> true, rs -> rs.getInt(1))) {
+                final Thread closer = new Thread(() -> {
+                    while (!started.get()) {
+                        Thread.onSpinWait();
+                    }
+                    try {
+                        stream.close();
+                    } catch (final Throwable t) {
+                        closerErr.set(t);
+                    }
+                }, "stream-closer");
+                closer.start();
+
+                try {
+                    final Iterator<Integer> iter = Stream.iteratorWithoutCloseWarning(stream);
+                    while (iter.hasNext()) {
+                        started.set(true);
+                        iter.next();
+                    }
+                } catch (final Throwable t) {
+                    readerErr.set(t);
+                } finally {
+                    started.set(true);
+                    closer.join();
+                }
+
+                assertNull(closerErr.get());
+                assertTrue(readerErr.get() == null || readerErr.get() instanceof NoSuchElementException, () -> "Unexpected reader error: " + readerErr.get());
+                verify(rows, times(1)).close();
+                verify(stmt, times(1)).close();
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static ObjIteratorEx<Integer> newQueryIterator() throws Exception {
+        final Class<?> cls = Class.forName(AbstractQuery.class.getName() + "$QueryIterator");
+        final Constructor<?> constructor = cls.getDeclaredConstructor(Jdbc.ResultShape.class, AbstractQuery.class);
+        constructor.setAccessible(true);
+        return (ObjIteratorEx<Integer>) constructor.newInstance(Jdbc.ResultShape.OTHER, null);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Stream<Integer> wrapQueryIterator(final ObjIteratorEx<Integer> traversal, final Stream<Integer> source) throws Exception {
+        final Method wrap = traversal.getClass().getDeclaredMethod("wrap", Stream.class);
+        wrap.setAccessible(true);
+        return (Stream<Integer>) wrap.invoke(traversal, source);
+    }
+
+    private static void setTraversing(final ObjIteratorEx<Integer> traversal, final boolean value) throws Exception {
+        final Field traversingThread = traversal.getClass().getDeclaredField("traversingThread");
+        traversingThread.setAccessible(true);
+        traversingThread.set(traversal, value ? new Thread("query-stream-traversal") : null);
+    }
+
+    // -------------------------------------------------------------------------
+    // Stream iterator lifecycle & cleanup interrupt preservation
+    // -------------------------------------------------------------------------
+
+    @ParameterizedTest
+    @CsvSource({ "false,metadata", "false,count", "false,label", "false,name", "true,metadata", "true,count", "true,label", "true,name" })
+    void closingDuringLabelDiscoveryStopsBeforeTheNextMetadataCall(final boolean multiple, final String stage) throws SQLException {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        when(statement.execute()).thenReturn(true);
+        when(statement.getResultSet()).thenReturn(rows);
+        when(statement.executeQuery()).thenReturn(rows);
+        when(statement.getUpdateCount()).thenReturn(-1);
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(2);
+        try (PreparedQuery pq = new PreparedQuery(statement);
+             Stream<Integer> stream = multiple ? pq.streamAllResultSets((row, labels) -> row.getInt(1)) : pq.stream((row, labels) -> row.getInt(1))) {
+            switch (stage) {
+                case "metadata" -> when(rows.getMetaData()).thenAnswer(invocation -> {
+                    stream.close();
+                    return metadata;
+                });
+                case "count" -> when(metadata.getColumnCount()).thenAnswer(invocation -> {
+                    stream.close();
+                    return 2;
+                });
+                case "label" -> when(metadata.getColumnLabel(1)).thenAnswer(invocation -> {
+                    stream.close();
+                    return "";
+                });
+                case "name" -> when(metadata.getColumnName(1)).thenAnswer(invocation -> {
+                    stream.close();
+                    return "id";
+                });
+                default -> throw new AssertionError(stage);
+            }
+            final Iterator<Integer> iterator = Stream.iteratorWithoutCloseWarning(stream);
+            assertThrows(NoSuchElementException.class, iterator::next);
+            assertFalse(iterator.hasNext());
+            verify(metadata, times(stage.equals("metadata") ? 0 : 1)).getColumnCount();
+            verify(metadata, times(stage.equals("metadata") || stage.equals("count") ? 0 : 1)).getColumnLabel(1);
+            verify(metadata, times(stage.equals("name") ? 1 : 0)).getColumnName(1);
+            verify(metadata, never()).getColumnLabel(2);
+            verify(rows, never()).getInt(1);
+            verify(rows).close();
+            verify(statement).close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void iteratorCannotStartExecutionAfterItsStreamCloses(final boolean allResults) throws SQLException {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        when(statement.getUpdateCount()).thenReturn(-1);
+        try (PreparedQuery pq = new PreparedQuery(statement).closeAfterExecution(false)) {
+            final Iterator<Integer> iterator;
+            try (Stream<Integer> stream = allResults ? pq.streamAllResultSets(rs -> 1) : pq.stream(rs -> 1)) {
+                iterator = Stream.iteratorWithoutCloseWarning(stream);
+            }
+
+            assertFalse(iterator.hasNext());
+            assertThrows(NoSuchElementException.class, iterator::next);
+            verify(statement, never()).executeQuery();
+            verify(statement, never()).execute();
+            verify(statement, never()).close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void closingDuringMappingReleasesTheCursorAfterTheCurrentValueIsRead(final boolean allResults) throws SQLException {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        when(statement.executeQuery()).thenReturn(rows);
+        when(statement.execute()).thenReturn(true);
+        when(statement.getResultSet()).thenReturn(rows);
+        when(statement.getUpdateCount()).thenReturn(-1);
+        when(rows.next()).thenReturn(true, false);
+
+        try (PreparedQuery pq = new PreparedQuery(statement);
+             Stream<Integer> stream = allResults ? pq.streamAllResultSets(rs -> rs.next() ? rs.getInt(1) : null) : pq.stream(rs -> rs.getInt(1))) {
+            when(rows.getInt(1)).thenAnswer(invocation -> {
+                stream.close();
+                verify(rows, never()).close();
+                verify(statement, never()).close();
+                return 42;
+            });
+
+            final Iterator<Integer> iterator = Stream.iteratorWithoutCloseWarning(stream);
+            assertEquals(42, iterator.next());
+            verify(rows).close();
+            verify(statement).close();
+            assertFalse(iterator.hasNext());
+            assertThrows(NoSuchElementException.class, iterator::next);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void closingDuringExecutionReleasesTheResultThatHasNotYetReachedTheIterator(final boolean allResults) throws SQLException {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        when(statement.getResultSet()).thenReturn(rows);
+        when(statement.getUpdateCount()).thenReturn(-1);
+        when(rows.next()).thenReturn(true, false);
+        try (PreparedQuery pq = new PreparedQuery(statement).closeAfterExecution(false);
+             Stream<Integer> stream = allResults ? pq.streamAllResultSets(rs -> 1) : pq.stream(rs -> 1)) {
+            if (allResults) {
+                when(statement.execute()).thenAnswer(invocation -> {
+                    stream.close();
+                    return true;
+                });
+            } else {
+                when(statement.executeQuery()).thenAnswer(invocation -> {
+                    stream.close();
+                    return rows;
+                });
+            }
+            final Iterator<Integer> iterator = Stream.iteratorWithoutCloseWarning(stream);
+            assertFalse(iterator.hasNext());
+            verify(rows).close();
+            verify(rows, never()).next();
+            if (allResults) {
+                verify(statement).getMoreResults();
+            }
+            assertFalse(iterator.hasNext());
+            assertThrows(NoSuchElementException.class, iterator::next);
+            verify(statement, never()).close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { -1, 0, 2 })
+    void closingDuringExecutionHonorsTheFirstUpdateCount(final int count) throws SQLException {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        when(statement.getUpdateCount()).thenReturn(count, -1);
+        try (PreparedQuery pq = new PreparedQuery(statement).closeAfterExecution(false);
+             Stream<Integer> results = pq.streamAllResultSets(row -> 1)) {
+            when(statement.execute()).thenAnswer(invocation -> {
+                results.close();
+                return false;
+            });
+            assertFalse(Stream.iteratorWithoutCloseWarning(results).hasNext());
+            verify(statement, times(count < 0 ? 0 : 1)).getMoreResults();
+            verify(statement, never()).getResultSet();
+            verify(statement, never()).close();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "true, true", "true, false", "false, true", "false, false" })
+    void closingDuringCursorLookupDoesNotRepeatTheLookupOrExtractFromTheClosedCursor(final boolean viaQuery, final boolean directNext) throws SQLException {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        when(statement.execute()).thenReturn(true);
+        when(statement.getUpdateCount()).thenReturn(-1);
+        final Jdbc.ResultExtractor<Integer> extractor = row -> row.getInt(1);
+        try (PreparedQuery pq = new PreparedQuery(statement).closeAfterExecution(false);
+             Stream<Integer> results = viaQuery ? pq.streamAllResultSets(extractor) : JdbcUtil.streamAllResultSets(statement, extractor)) {
+            when(statement.getResultSet()).thenAnswer(invocation -> {
+                results.close();
+                return rows;
+            }).thenThrow(new SQLException("looked up a cursor twice"));
+            final Iterator<Integer> iterator = Stream.iteratorWithoutCloseWarning(results);
+            if (!directNext) {
+                assertFalse(iterator.hasNext());
+            }
+            assertThrows(NoSuchElementException.class, iterator::next);
+            assertFalse(iterator.hasNext());
+            verify(statement).getResultSet();
+            verify(rows).close();
+            verify(rows, never()).getInt(1);
+            verify(statement, never()).close();
+            if (viaQuery) {
+                verify(statement).getMoreResults();
+            } else {
+                verify(statement, never()).getMoreResults();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "true, true", "true, false", "false, true", "false, false" })
+    void closingDuringResultMetadataLookupCannotAdvanceOrExtractEarly(final boolean viaQuery, final boolean directNext) throws SQLException {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        when(statement.execute()).thenReturn(true);
+        when(statement.getResultSet()).thenReturn(rows);
+        when(statement.getUpdateCount()).thenReturn(-1);
+        final Jdbc.BiResultExtractor<Integer> extractor = (row, labels) -> row.getInt(1);
+        try (PreparedQuery pq = new PreparedQuery(statement).closeAfterExecution(false);
+             Stream<Integer> results = viaQuery ? pq.streamAllResultSets(extractor) : JdbcUtil.streamAllResultSets(statement, extractor)) {
+            when(rows.getMetaData()).thenAnswer(invocation -> {
+                results.close();
+                verify(statement, never()).getMoreResults();
+                verify(rows, never()).close();
+                return null;
+            });
+            final Iterator<Integer> iterator = Stream.iteratorWithoutCloseWarning(results);
+            if (!directNext) {
+                assertTrue(iterator.hasNext());
+            }
+            assertThrows(NoSuchElementException.class, iterator::next);
+            assertFalse(iterator.hasNext());
+            verify(rows, never()).getInt(1);
+            verify(rows).close();
+            verify(statement, times(viaQuery ? 1 : 0)).getMoreResults();
+            verify(statement, never()).close();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "execute,true", "execute,false", "claim,true", "claim,false", "row,true", "row,false", "filter,true", "filter,false", "metadata,true",
+            "metadata,false", "direct,true", "direct,false" })
+    void closingSingleResultStreamWaitsForTheDriverBeforeDraining(final String stage, final boolean autoClose) throws SQLException {
+        final CallableStatement statement = mock(CallableStatement.class);
+        final Connection connection = mock(Connection.class);
+        final DatabaseMetaData database = mock(DatabaseMetaData.class);
+        when(statement.getFetchSize()).thenReturn(Integer.MIN_VALUE);
+        when(statement.getResultSetType()).thenReturn(ResultSet.TYPE_FORWARD_ONLY);
+        when(statement.getResultSetConcurrency()).thenReturn(ResultSet.CONCUR_READ_ONLY);
+        when(statement.getConnection()).thenReturn(connection);
+        when(connection.getMetaData()).thenReturn(database);
+        when(database.getDriverName()).thenReturn("MySQL Connector/J");
+        final ResultSet rows = mock(ResultSet.class);
+        when(statement.execute()).thenReturn(true);
+        when(statement.getResultSet()).thenReturn(rows);
+        when(statement.getUpdateCount()).thenReturn(-1);
+        final AtomicBoolean inCallback = new AtomicBoolean();
+        try (CallableQuery cq = new CallableQuery(statement).closeAfterExecution(autoClose);
+             Stream<Integer> results = stage.equals("metadata") ? cq.stream((row, labels) -> row.getInt(1))
+                     : cq.stream(row -> row.getBoolean(1), row -> row.getInt(1))) {
+            final Runnable cancel = () -> {
+                inCallback.set(true);
+                results.close();
+                inCallback.set(false);
+            };
+            when(statement.getMoreResults()).thenAnswer(invocation -> {
+                assertFalse(inCallback.get());
+                return false;
+            });
+            when(rows.next()).thenAnswer(invocation -> {
+                if (stage.equals("row") || stage.equals("direct")) {
+                    cancel.run();
+                }
+                return true;
+            }).thenAnswer(invocation -> {
+                assertFalse(inCallback.get(), "Do not call next() recursively while draining a streaming cursor");
+                return false;
+            });
+            switch (stage) {
+                case "execute" -> when(statement.execute()).thenAnswer(invocation -> {
+                    cancel.run();
+                    return true;
+                });
+                case "claim" -> when(statement.getResultSet()).thenAnswer(invocation -> {
+                    cancel.run();
+                    return rows;
+                });
+                case "filter" -> when(rows.getBoolean(1)).thenAnswer(invocation -> {
+                    cancel.run();
+                    return false;
+                });
+                case "metadata" -> when(rows.getMetaData()).thenAnswer(invocation -> {
+                    cancel.run();
+                    return null;
+                });
+                default -> {
+                }
+            }
+            final Iterator<Integer> iterator = Stream.iteratorWithoutCloseWarning(results);
+            if (!stage.equals("direct")) {
+                assertEquals(stage.equals("metadata"), iterator.hasNext());
+            }
+            assertThrows(NoSuchElementException.class, iterator::next);
+            assertFalse(iterator.hasNext());
+            verify(rows, times(stage.equals("filter") ? 1 : 0)).getBoolean(1);
+            verify(rows, never()).getInt(1);
+            verify(rows, times(2)).next();
+            verify(rows).close();
+            verify(statement).getMoreResults();
+            verify(statement, times(autoClose ? 1 : 0)).close();
+        }
+    }
+
+    @Test
+    void checkingForRowsDuringExecutionCannotExecuteTheStatementTwice() throws SQLException {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getInt(1)).thenReturn(42);
+        try (PreparedQuery pq = new PreparedQuery(statement);
+             Stream<Integer> stream = pq.stream(rs -> rs.getInt(1))) {
+            final Iterator<Integer> iterator = Stream.iteratorWithoutCloseWarning(stream);
+            when(statement.executeQuery()).thenAnswer(invocation -> {
+                assertFalse(iterator.hasNext());
+                verify(rows, never()).next();
+                return rows;
+            }).thenThrow(new SQLException("recursive execution"));
+
+            assertEquals(42, iterator.next());
+            assertFalse(iterator.hasNext());
+            assertFalse(iterator.hasNext());
+            verify(rows).close();
+        }
+        verify(statement).executeQuery();
+        verify(rows, times(2)).next();
+        verify(rows).close();
+        verify(statement).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void reentrantCursorCloseAtEndOfRowsPreservesTheStatementFailure(final boolean directNext) throws SQLException {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        final SQLException failure = new SQLException("statement failed after the last row");
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getInt(1)).thenReturn(42);
+        try (PreparedQuery pq = new PreparedQuery(statement);
+             Stream<Integer> stream = pq.stream(rs -> rs.getInt(1))) {
+            final Iterator<Integer> iterator = Stream.iteratorWithoutCloseWarning(stream);
+            final ResultSetProxy cursor = ResultSetProxy.wrap(rows, false, () -> {
+                assertFalse(iterator.hasNext());
+                rows.close();
+                throw failure;
+            });
+            when(statement.executeQuery()).thenReturn(cursor);
+
+            assertEquals(42, iterator.next());
+            final UncheckedSQLException thrown = directNext ? assertThrows(UncheckedSQLException.class, iterator::next)
+                    : assertThrows(UncheckedSQLException.class, iterator::hasNext);
+            assertSame(failure, thrown.getCause());
+            assertFalse(iterator.hasNext());
+            assertThrows(NoSuchElementException.class, iterator::next);
+            verify(statement).close();
+        }
+        verify(statement).executeQuery();
+        verify(rows, times(2)).next();
+        verify(rows).close();
+        verify(statement).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 0, 1, 2, 3 })
+    void exhaustionClosesEachCursorOnceAndLeavesTheReusableQueryOpen(final int overload) throws SQLException {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final ResultSet first = mock(ResultSet.class);
+        final ResultSet second = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        when(statement.executeQuery()).thenReturn(first, second);
+        when(first.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnLabel(1)).thenReturn("id");
+        when(first.next()).thenReturn(true, false);
+        when(first.getInt(1)).thenReturn(42);
+        when(second.next()).thenReturn(true, false);
+        when(second.getInt(1)).thenReturn(7);
+
+        try (PreparedQuery pq = new PreparedQuery(statement).closeAfterExecution(false)) {
+            try (Stream<Integer> stream = switch (overload) {
+                case 0 -> pq.stream(rs -> rs.getInt(1));
+                case 1 -> pq.stream((rs, labels) -> rs.getInt(labels.size()));
+                case 2 -> pq.stream(rs -> true, rs -> rs.getInt(1));
+                default -> pq.stream((rs, labels) -> labels.size() == 1, (rs, labels) -> rs.getInt(1));
+            }) {
+                final Iterator<Integer> iterator = Stream.iteratorWithoutCloseWarning(stream);
+                verify(statement, never()).executeQuery();
+                assertEquals(42, iterator.next());
+                assertFalse(iterator.hasNext());
+                verify(first).close();
+                verify(statement, never()).close();
+            }
+
+            verify(first).close();
+            try (Stream<Integer> stream = pq.stream(rs -> rs.getInt(1))) {
+                assertEquals(7, stream.first().get());
+            }
+            verify(second).close();
+            verify(statement, never()).close();
+        }
+        verify(statement).close();
+    }
+
+    @Test
+    void closingTheStreamInvalidatesAPrefetchedRow() throws SQLException {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        when(statement.executeQuery()).thenReturn(rows);
+        when(rows.next()).thenReturn(true);
+        try (PreparedQuery pq = new PreparedQuery(statement).closeAfterExecution(false)) {
+            final Iterator<Integer> iterator;
+            try (Stream<Integer> stream = pq.stream(rs -> rs.getInt(1))) {
+                iterator = Stream.iteratorWithoutCloseWarning(stream);
+                assertTrue(iterator.hasNext());
+            }
+
+            verify(rows).close();
+            assertThrows(NoSuchElementException.class, iterator::next);
+            assertFalse(iterator.hasNext());
+            verify(rows, never()).getInt(1);
+        }
+    }
+
+    @Test
+    void streamMappingFailurePreservesInterruptFromCloseHandler() throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final ResultSet rs = mock(ResultSet.class);
+        when(stmt.executeQuery()).thenReturn(rs);
+        when(rs.next()).thenReturn(true, false);
+        final InterruptedException cleanup = new InterruptedException("cleanup");
+        final IllegalStateException mapping = new IllegalStateException("mapping");
+        final PreparedQuery pq = new PreparedQuery(stmt).onClose(() -> throwUndeclared(cleanup));
+
+        try {
+            final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> pq.stream(row -> {
+                throw mapping;
+            }).toList());
+            assertSame(mapping, thrown);
+            assertEquals(1, thrown.getSuppressed().length);
+            assertSame(cleanup, assertInstanceOf(UncheckedInterruptedException.class, thrown.getSuppressed()[0]).getCause());
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        verify(stmt).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void cursorClosePreservesInterruptOnExhaustionAndEarlyClose(final boolean exhaust) throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final ResultSet rs = mock(ResultSet.class);
+        final InterruptedException cleanup = new InterruptedException("cursor cleanup");
+        when(stmt.executeQuery()).thenReturn(ResultSetProxy.wrap(rs, false, () -> {
+            rs.close();
+            throwUndeclared(cleanup);
+        }));
+        when(rs.next()).thenReturn(true, false);
+        try (PreparedQuery pq = new PreparedQuery(stmt);
+             Stream<Integer> stream = pq.stream(row -> 1)) {
+            final Iterator<Integer> rows = Stream.iteratorWithoutCloseWarning(stream);
+            assertEquals(1, rows.next());
+            final UncheckedInterruptedException failure = exhaust ? assertThrows(UncheckedInterruptedException.class, rows::hasNext)
+                    : assertThrows(UncheckedInterruptedException.class, stream::close);
+            assertSame(cleanup, failure.getCause());
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        verify(rs).close();
+        verify(stmt).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void failedRowIteratorSetupClosesTheAcquiredCursorBeforeTheStatement(final boolean fatalClose) throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSet cursor = ResultSetProxy.wrap(rs);
+        when(stmt.executeQuery()).thenReturn(cursor);
+        final IllegalStateException setup = new IllegalStateException("create row iterator");
+        final Throwable cleanup = fatalClose ? new InternalError("close") : new SQLException("close");
+        doThrow(cleanup).when(rs).close();
+        final Jdbc.RowMapper<Integer> mapper = row -> row.getInt(1);
+
+        try (PreparedQuery pq = new PreparedQuery(stmt);
+             Stream<Integer> stream = pq.stream(mapper);
+             var jdbc = mockStatic(JdbcUtil.class, CALLS_REAL_METHODS)) {
+            jdbc.when(() -> JdbcUtil.iterate(cursor, mapper, null)).thenThrow(setup);
+            final Iterator<Integer> rows = Stream.iteratorWithoutCloseWarning(stream);
+            final Throwable expected = fatalClose ? cleanup : setup;
+            assertSame(expected, assertThrows(expected.getClass(), rows::hasNext));
+            assertEquals(List.of(fatalClose ? setup : cleanup), List.of(expected.getSuppressed()));
+            assertFalse(rows.hasNext());
+            final var order = inOrder(rs, stmt);
+            order.verify(rs).close();
+            order.verify(stmt).close();
+        }
+        verify(rs, never()).next();
+        verify(rs).close();
+        verify(stmt).close();
+    }
+
+    @Test
+    void concurrentStreamCloseCancelsRejectingRowFilterImmediately() throws Exception {
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        final PreparedStatement ps = mock(PreparedStatement.class);
+        final ResultSet rs = mock(ResultSet.class);
+        when(ds.getConnection()).thenReturn(conn);
+        when(conn.prepareStatement(anyString())).thenReturn(ps);
+        when(ps.executeQuery()).thenReturn(rs);
+
+        final AtomicInteger nextCalls = new AtomicInteger();
+        when(rs.next()).thenAnswer(inv -> nextCalls.incrementAndGet() <= 100);
+
+        final CountDownLatch enteredFilter = new CountDownLatch(1);
+        final CountDownLatch closeReturned = new CountDownLatch(1);
+        final AtomicInteger filterCalls = new AtomicInteger();
+        final AtomicReference<Throwable> closerError = new AtomicReference<>();
+
+        final Stream<Object> stream = JdbcUtil.prepareQuery(ds, "SELECT 1").stream(r -> {
+            if (filterCalls.incrementAndGet() == 1) {
+                enteredFilter.countDown();
+                try {
+                    assertTrue(closeReturned.await(5, TimeUnit.SECONDS));
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return false;
+        }, r -> r.getObject(1));
+
+        final Thread closer = new Thread(() -> {
+            try {
+                assertTrue(enteredFilter.await(5, TimeUnit.SECONDS));
+                stream.close();
+            } catch (final Throwable t) {
+                closerError.set(t);
+            } finally {
+                closeReturned.countDown();
+            }
+        });
+        closer.start();
+
+        assertFalse(stream.iterator().hasNext());
+        closer.join(5000);
+        assertNull(closerError.get());
+        assertEquals(1, filterCalls.get(), "Rejecting filter must stop immediately after concurrent close");
+        assertEquals(1, nextCalls.get(), "ResultSet.next() must not keep scanning after concurrent close");
+        verify(rs).close();
+        verify(ps).close();
+        verify(conn).close();
+    }
+
+    @Test
+    void concurrentStreamCloseCancelsRejectingBiRowFilterImmediately() throws Exception {
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        final PreparedStatement ps = mock(PreparedStatement.class);
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData rsmd = mock(ResultSetMetaData.class);
+        when(ds.getConnection()).thenReturn(conn);
+        when(conn.prepareStatement(anyString())).thenReturn(ps);
+        when(ps.executeQuery()).thenReturn(rs);
+        when(rs.getMetaData()).thenReturn(rsmd);
+        when(rsmd.getColumnCount()).thenReturn(1);
+        when(rsmd.getColumnLabel(1)).thenReturn("v");
+
+        final AtomicInteger nextCalls = new AtomicInteger();
+        when(rs.next()).thenAnswer(inv -> nextCalls.incrementAndGet() <= 100);
+
+        final CountDownLatch enteredFilter = new CountDownLatch(1);
+        final CountDownLatch closeReturned = new CountDownLatch(1);
+        final AtomicInteger filterCalls = new AtomicInteger();
+        final AtomicReference<Throwable> closerError = new AtomicReference<>();
+
+        final Stream<Map<String, Object>> stream = JdbcUtil.prepareQuery(ds, "SELECT 1 AS v").stream((r, labels) -> {
+            if (filterCalls.incrementAndGet() == 1) {
+                enteredFilter.countDown();
+                try {
+                    assertTrue(closeReturned.await(5, TimeUnit.SECONDS));
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return false;
+        }, Jdbc.BiRowMapper.TO_MAP);
+
+        final Thread closer = new Thread(() -> {
+            try {
+                assertTrue(enteredFilter.await(5, TimeUnit.SECONDS));
+                stream.close();
+            } catch (final Throwable t) {
+                closerError.set(t);
+            } finally {
+                closeReturned.countDown();
+            }
+        });
+        closer.start();
+
+        assertFalse(stream.iterator().hasNext());
+        closer.join(5000);
+        assertNull(closerError.get());
+        assertEquals(1, filterCalls.get());
+        assertEquals(1, nextCalls.get());
+        verify(rs).close();
+        verify(ps).close();
+        verify(conn).close();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <X extends Throwable> void throwUndeclared(final Throwable failure) throws X {
+        throw (X) failure;
     }
 }

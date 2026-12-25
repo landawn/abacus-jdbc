@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.Method;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -47,15 +48,20 @@ import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.exception.DuplicateResultException;
 import com.landawn.abacus.jdbc.annotation.Bind;
+import com.landawn.abacus.jdbc.annotation.CacheResult;
 import com.landawn.abacus.jdbc.annotation.NonDBOperation;
 import com.landawn.abacus.jdbc.annotation.PerfLog;
 import com.landawn.abacus.jdbc.annotation.Query;
+import com.landawn.abacus.jdbc.annotation.RefreshCache;
 import com.landawn.abacus.jdbc.annotation.SqlFragment;
 import com.landawn.abacus.jdbc.annotation.SqlLogEnabled;
 import com.landawn.abacus.jdbc.annotation.Transactional;
 import com.landawn.abacus.jdbc.dao.CrudDao;
+import com.landawn.abacus.jdbc.dao.NonUpdateCrudDao;
 import com.landawn.abacus.query.Filters;
+import com.landawn.abacus.util.ImmutableList;
 import com.landawn.abacus.util.Throwables;
+import com.landawn.abacus.util.Tuple.Tuple3;
 
 @Tag("integration")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
@@ -2327,5 +2333,83 @@ class DaoImplTransactionIntegrationTest extends TestBase {
         public void setId(final Long id) {
             this.id = id;
         }
+    }
+
+    public interface NeverCachedDao extends NonUpdateCrudDao<Record, Long, NeverCachedDao> {
+        AtomicInteger CALLS = new AtomicInteger();
+
+        @CacheResult
+        @Transactional(propagation = Propagation.NEVER)
+        default String getNeverValue(final String key) {
+            return key + "#" + CALLS.incrementAndGet();
+        }
+    }
+
+    @Test
+    void cachedNeverStillRejectsActiveTransaction() throws SQLException {
+        NeverCachedDao.CALLS.set(0);
+        final NeverCachedDao dao = JdbcUtil.createDao(NeverCachedDao.class, dataSource,
+                JdbcUtil.DaoCreationOptions.builder().cache(Jdbc.DaoCache.createByMap()).build());
+
+        assertEquals("k#1", dao.getNeverValue("k"));
+        assertEquals("k#1", dao.getNeverValue("k"));
+
+        final SqlTransaction tx = JdbcUtil.beginTransaction(dataSource);
+        try {
+            assertThrows(IllegalStateException.class, () -> dao.getNeverValue("k"));
+        } finally {
+            tx.rollbackIfNotCommitted();
+        }
+    }
+
+    @CacheResult(enabled = true, filter = { "get" })
+    public interface RequiresNewRefreshDao extends NonUpdateCrudDao<GeneratedRecord, Long, RequiresNewRefreshDao> {
+        @RefreshCache(enabled = true)
+        @Transactional(propagation = Propagation.REQUIRES_NEW)
+        @Query("INSERT INTO generated_record (name) VALUES (:name)")
+        Long insertInNewTx(GeneratedRecord entity) throws SQLException;
+    }
+
+    @Test
+    void refreshCacheWithRequiresNewInsideOuterTransaction_invalidatesOnceNotTwice() throws SQLException {
+        final AtomicInteger updateCount = new AtomicInteger();
+        final Jdbc.DaoCache countingCache = new Jdbc.DaoCache() {
+            private final Jdbc.DaoCache delegate = Jdbc.DaoCache.createByMap();
+
+            @Override
+            public Object get(final String k, final Object p, final Object[] a, final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> s) {
+                return delegate.get(k, p, a, s);
+            }
+
+            @Override
+            public boolean put(final String k, final Object r, final Object p, final Object[] a, final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> s) {
+                return delegate.put(k, r, p, a, s);
+            }
+
+            @Override
+            public boolean put(final String k, final Object r, final long l, final long i, final Object p, final Object[] a,
+                    final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> s) {
+                return delegate.put(k, r, l, i, p, a, s);
+            }
+
+            @Override
+            public void update(final String k, final Object r, final Object p, final Object[] a, final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> s) {
+                updateCount.incrementAndGet();
+                delegate.update(k, r, p, a, s);
+            }
+        };
+
+        final RequiresNewRefreshDao dao = JdbcUtil.createDao(RequiresNewRefreshDao.class, dataSource,
+                JdbcUtil.DaoCreationOptions.builder().cache(countingCache).build());
+
+        try (SqlTransaction outer = JdbcUtil.beginTransaction(dataSource)) {
+            final GeneratedRecord rec = new GeneratedRecord();
+            rec.setName("rn");
+            dao.insertInNewTx(rec);
+            assertEquals(1, updateCount.get(), "REQUIRES_NEW write invalidates immediately");
+            outer.commit();
+        }
+
+        assertEquals(1, updateCount.get(), "Outer transaction commit must not trigger a spurious second invalidation");
     }
 }

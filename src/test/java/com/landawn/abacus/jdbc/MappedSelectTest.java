@@ -17,15 +17,29 @@ package com.landawn.abacus.jdbc;
 
 import static com.landawn.abacus.query.Dsl.PSC;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
+import java.sql.SQLException;
 import java.util.AbstractCollection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
+
+import javax.sql.DataSource;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -36,6 +50,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.annotation.Column;
+import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.annotation.Table;
+import com.landawn.abacus.jdbc.dao.CrudDao;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.query.AbstractQueryBuilder.SP;
@@ -43,6 +60,8 @@ import com.landawn.abacus.query.Dsl;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.SqlBuilder;
 import com.landawn.abacus.query.SqlDialect;
+import com.landawn.abacus.query.condition.Condition;
+import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.ImmutableList;
 
 @Tag("base-test")
@@ -584,6 +603,26 @@ class MappedSelectTest {
         }
     }
 
+    public record MySqlTailItem(long ownerCode) {
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { ")", "(" })
+    void unbalancedDecoyInALiteralDoesNotCaptureTheOuterProjection(final String unmatched) {
+        final Dsl dsl = dslFor("MySQL", "8");
+        final BeanInfo bean = ParserUtil.getBeanInfo(MySqlTailItem.class);
+        // With NO_BACKSLASH_ESCAPES the backslash ends a path. In the other reading the note
+        // exposes an identical SELECT, but the rest of that apparent query has unmatched parentheses.
+        final String prefix = "WITH c AS (SELECT 'C:\\' AS path, ' ) SELECT 1 FROM items " + unmatched + " # ' AS note) ";
+        final String predicate = " WHERE (`id` = ? AND \"tag\" = ')')";
+        final SP result = MappedSelect.build(dsl, bean, List.of("1", "OWNERCODE"), builder -> builder.from("items"),
+                builder -> new SP(prefix + builder.build().query() + predicate, ImmutableList.of(7L)));
+
+        final String mapped = MappedSelect.column(dsl, bean, "OWNERCODE").from("items").build().query();
+        assertEquals(prefix + "SELECT 1, " + mapped.substring("SELECT ".length()) + predicate, result.query());
+        assertEquals(List.of(7L), result.parameters());
+    }
+
     @Test
     void unspecifiedDialectRejectsCteSuffixDecoyAndRecoversOracleMysqlAndNestedCommentCtes() {
         final String mapped = stripSelectFrom(MappedSelect.column(PSC, ITEM_BEAN, "OWNERCODE").from("items").build().query(), " FROM items");
@@ -915,6 +954,69 @@ class MappedSelectTest {
         final SP pgResult = MappedSelect.build(pgDsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
                 sb -> new SP(sb.build().query().replace("COUNT(*)", oracleLiteral), ImmutableList.empty()));
         assertNotEquals("SELECT " + oracleLiteral + ", " + pgCol1 + " FROM items", pgResult.query());
+    }
+
+    @Table(name = "h2_array_row")
+    public static class H2ArrayRow {
+        @Id
+        public int id;
+    }
+
+    public interface H2ArrayDao extends CrudDao<H2ArrayRow, Integer, H2ArrayDao> {
+    }
+
+    private static DataSource mockProductDataSource(final String productName, final AtomicReference<String> preparedSql) throws SQLException {
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        final DatabaseMetaData dbmd = mock(DatabaseMetaData.class);
+        final PreparedStatement ps = mock(PreparedStatement.class);
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData rsmd = mock(ResultSetMetaData.class);
+        when(ds.getConnection()).thenReturn(conn);
+        when(conn.getMetaData()).thenReturn(dbmd);
+        when(dbmd.getDatabaseProductName()).thenReturn(productName);
+        when(conn.prepareStatement(anyString())).thenAnswer(inv -> {
+            preparedSql.set(inv.getArgument(0));
+            return ps;
+        });
+        when(ps.executeQuery()).thenReturn(rs);
+        when(rs.getMetaData()).thenReturn(rsmd);
+        when(rsmd.getColumnCount()).thenReturn(1);
+        when(rsmd.getColumnLabel(1)).thenReturn("id");
+        when(rs.next()).thenReturn(false);
+        return ds;
+    }
+
+    @Test
+    void h2DaoPaginateAndMappedSelectUseDialectDollarQuoteModeInArraySubscript() throws SQLException {
+        final Condition unicodeWhitespaceDollarCond = Filters.expr("arr[CASE WHEN $\u00A0$ = ']' THEN 2 ELSE 1 END] >= 10 ORDER BY id");
+        final Condition taggedDollarCond = Filters.expr("arr[CASE WHEN $tag$ = ']' THEN 2 ELSE 1 END] >= 10 ORDER BY id");
+
+        final AtomicReference<String> h2SqlCaptured = new AtomicReference<>();
+        final H2ArrayDao h2Dao = JdbcUtil.createDao(H2ArrayDao.class, mockProductDataSource("H2", h2SqlCaptured));
+        try (com.landawn.abacus.util.stream.Stream<Dataset> pages = h2Dao.paginate(List.of("id"), unicodeWhitespaceDollarCond, 10, (q, prev) -> {
+        })) {
+            assertFalse(pages.iterator().hasNext());
+        }
+        assertNotNull(h2SqlCaptured.get());
+        assertTrue(h2SqlCaptured.get().contains("ORDER BY id"), h2SqlCaptured.get());
+
+        h2SqlCaptured.set(null);
+        try (com.landawn.abacus.util.stream.Stream<Dataset> pages = h2Dao.paginate(List.of("id"), taggedDollarCond, 10, (q, prev) -> {
+        })) {
+            assertFalse(pages.iterator().hasNext());
+        }
+        assertNotNull(h2SqlCaptured.get());
+        assertTrue(h2SqlCaptured.get().contains("ORDER BY id"), h2SqlCaptured.get());
+
+        final H2ArrayDao pgDao = JdbcUtil.createDao(H2ArrayDao.class, mockProductDataSource("PostgreSQL", new AtomicReference<>()));
+        assertThrows(IllegalArgumentException.class, () -> pgDao.paginate(List.of("id"), taggedDollarCond, 10, (q, prev) -> {
+        }));
+
+        final SqlDialect h2Dialect = SqlDialect.builder().productInfo(SqlDialect.ProductInfo.of("H2", "2")).build();
+        final var sp = MappedSelect.build(Dsl.forDialect(h2Dialect), ParserUtil.getBeanInfo(H2ArrayRow.class),
+                List.of("arr[$a\u00A0$b + CASE WHEN ']' = '' THEN 0 ELSE 1 END]", "ID"), b -> b.from("h2_array_row"), b -> b.build());
+        assertTrue(sp.query().contains("FROM h2_array_row"));
     }
 
     private static void assertMixedWithPredicate(final Dsl dsl, final String expression, final String rendered) {

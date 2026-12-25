@@ -10,33 +10,47 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.math.BigDecimal;
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import javax.sql.DataSource;
 
+import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestInstance.Lifecycle;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.annotation.Column;
 import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.annotation.JoinedBy;
 import com.landawn.abacus.annotation.ReadOnly;
 import com.landawn.abacus.annotation.Table;
+import com.landawn.abacus.annotation.Transient;
 import com.landawn.abacus.exception.DuplicateResultException;
 import com.landawn.abacus.jdbc.annotation.DaoConfig;
 import com.landawn.abacus.jdbc.annotation.FetchColumnByEntityClass;
@@ -46,13 +60,16 @@ import com.landawn.abacus.jdbc.dao.CrudDao;
 import com.landawn.abacus.jdbc.dao.Dao;
 import com.landawn.abacus.jdbc.dao.NonUpdateCrudDao;
 import com.landawn.abacus.jdbc.dao.UncheckedCrudDao;
+import com.landawn.abacus.jdbc.dao.UncheckedDao;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.SqlDialect;
 import com.landawn.abacus.query.SqlDialect.ProductInfo;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.query.condition.Criteria;
 import com.landawn.abacus.util.Dataset;
+import com.landawn.abacus.util.EntityId;
 import com.landawn.abacus.util.ImmutableList;
+import com.landawn.abacus.util.NamingPolicy;
 import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.Tuple.Tuple3;
 import com.landawn.abacus.util.u;
@@ -65,6 +82,9 @@ import com.landawn.abacus.util.u.OptionalInt;
 import com.landawn.abacus.util.u.OptionalLong;
 import com.landawn.abacus.util.u.OptionalShort;
 import com.landawn.abacus.util.stream.Stream;
+
+import lombok.Getter;
+import lombok.Setter;
 
 /**
  * End-to-end integration coverage for the dynamically generated DAO implementation
@@ -4326,6 +4346,946 @@ public class DaoImplIntegrationTest extends TestBase {
             assertEquals(UserAccount.class, ((List<?>) cachedList).get(0).getClass());
             assertEquals("LC1", cachedList.get(0).getFirstName());
             assertEquals("LC2", cachedList.get(1).getFirstName());
+        }
+    }
+
+    // ---- Column mapping & long column alias resolution ----
+
+    @Getter
+    @Setter
+    public static class MappedKeyBean {
+        @Id
+        @Column("SEQ_NO")
+        private Long userId;
+        @Column("DB_OTHER")
+        private Long other;
+    }
+
+    @Getter
+    @Setter
+    public static class MappedComposite extends MappedKeyBean {
+        @Id
+        private Long part;
+    }
+
+    @Getter
+    @Setter
+    public static class MappedKey {
+        private Long userId;
+        private Long part;
+    }
+
+    private static final String LONG_AMOUNT_COLUMN = "a_very_long_physical_column_name_that_must_be_resolved_through_the_column_map_"
+            + "even_when_its_mixed_case_spelling_exceeds_the_property_lookup_length_limit";
+
+    @Getter
+    @Setter
+    @Table("amounts")
+    public static class Amount {
+        @Id
+        private long id;
+        private Long aB;
+        @Column(LONG_AMOUNT_COLUMN)
+        private Long total;
+    }
+
+    interface CheckedAmountDao extends CrudDao<Amount, Long, CheckedAmountDao> {
+    }
+
+    interface UncheckedAmountDao extends UncheckedCrudDao<Amount, Long, UncheckedAmountDao> {
+    }
+
+    @Nested
+    class ColumnMappingTests {
+        @Test
+        void mappedIdsTakePrecedenceAndOtherGeneratedPropertiesAreIgnored() throws SQLException {
+            final var single = JdbcUtil.getIdGeneratorGetterSetter(CrudDao.class, MappedKeyBean.class, NamingPolicy.SNAKE_CASE, Long.class)._1;
+            final var composite = JdbcUtil.getIdGeneratorGetterSetter(CrudDao.class, MappedComposite.class, NamingPolicy.SNAKE_CASE, EntityId.class)._1;
+            final var bean = JdbcUtil.getIdGeneratorGetterSetter(CrudDao.class, MappedComposite.class, NamingPolicy.SNAKE_CASE, MappedKey.class)._1;
+            final JdbcDataSource source = new JdbcDataSource();
+            source.setURL("jdbc:h2:mem:" + UUID.randomUUID());
+            try (Connection connection = source.getConnection();
+                 Statement statement = connection.createStatement();
+                 ResultSet results = statement.executeQuery("SELECT 11, 22, 33")) {
+                assertTrue(results.next());
+                assertEquals(11L, single.apply(results, List.of("USER_ID")));
+                assertEquals(11L, single.apply(results, List.of("MappedKeyBean.userId")));
+                assertNull(single.apply(results, List.of("other")));
+                assertTrue(((EntityId) composite.apply(results, List.of("other"))).keySet().isEmpty());
+                assertEquals(Long.valueOf(11), (Long) ((EntityId) composite.apply(results, List.of("USER_ID"))).get("userId"));
+                final List<String> labels = List.of("userId", "SEQ_NO", "part");
+                final EntityId id = (EntityId) composite.apply(results, labels);
+                assertEquals(Long.valueOf(22), (Long) id.get("userId"));
+                final MappedKey key = (MappedKey) bean.apply(results, labels);
+                assertEquals(22L, key.getUserId());
+                assertEquals(33L, key.getPart());
+            }
+        }
+
+        @Test
+        void expressionsUseJdbcResultTypesAndLongColumnAliasesUseMappedTypes() throws SQLException {
+            final JdbcDataSource source = new JdbcDataSource();
+            source.setURL("jdbc:h2:mem:" + UUID.randomUUID());
+            try (Connection connection = source.getConnection();
+                 Statement statement = connection.createStatement()) {
+                statement.execute("CREATE TABLE amounts(id BIGINT PRIMARY KEY, a DECIMAL(10,2), b DECIMAL(10,2), " + LONG_AMOUNT_COLUMN + " INTEGER)");
+                statement.execute("INSERT INTO amounts VALUES(1, 10.50, 3.25, 41)");
+                final CheckedAmountDao checked = JdbcUtil.createDao(CheckedAmountDao.class, source);
+                final UncheckedAmountDao unchecked = JdbcUtil.createDao(UncheckedAmountDao.class, source);
+                final var where = Filters.gt("id", 0);
+                final String spelling = "A" + LONG_AMOUNT_COLUMN.substring(1);
+                assertEquals(List.of(new BigDecimal("7.25")), checked.list("a - b", where));
+                assertEquals(List.of(new BigDecimal("7.25")), unchecked.list("a - b", where));
+                assertEquals(List.of(41L), checked.list(spelling, where));
+                assertEquals(List.of(41L), unchecked.list(spelling, where));
+                try (var stream = checked.stream(spelling, where)) {
+                    assertEquals(List.of(41L), stream.toList());
+                }
+            }
+        }
+    }
+
+    // ---- Lenient property-name spelling normalization on writes ----
+
+    public interface SpellingPersonDao extends UncheckedCrudDao<SpellingPerson, Long, SpellingPersonDao> {
+    }
+
+    public interface CheckedSpellingPersonDao extends CrudDao<SpellingPerson, Long, CheckedSpellingPersonDao> {
+    }
+
+    static final AtomicLong NEXT_SPELLING_GENERATED_ID = new AtomicLong();
+
+    @DaoConfig(callGenerateIdForInsertIfIdNotSet = true)
+    public interface GeneratingSpellingPersonDao extends UncheckedCrudDao<SpellingPerson, Long, GeneratingSpellingPersonDao> {
+        @Override
+        default Long generateId() {
+            return NEXT_SPELLING_GENERATED_ID.getAndIncrement();
+        }
+    }
+
+    public interface AliasedSpellingDao extends UncheckedCrudDao<AliasedSpelling, Long, AliasedSpellingDao> {
+    }
+
+    @Table("psn_person")
+    public static class SpellingPerson {
+        @Id
+        private Long id;
+        private String firstName;
+        private String code;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getFirstName() {
+            return firstName;
+        }
+
+        public void setFirstName(final String firstName) {
+            this.firstName = firstName;
+        }
+
+        public String getCode() {
+            return code;
+        }
+
+        public void setCode(final String code) {
+            this.code = code;
+        }
+    }
+
+    @Table("psn_aliased")
+    public static class AliasedSpelling {
+        @Id
+        private Long id;
+        @Column("fname")
+        private String firstName;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getFirstName() {
+            return firstName;
+        }
+
+        public void setFirstName(final String firstName) {
+            this.firstName = firstName;
+        }
+    }
+
+    @Nested
+    @TestInstance(Lifecycle.PER_CLASS)
+    class PropNameSpellingTests {
+        private static final List<String> SPELLINGS = List.of("FIRSTNAME", "first_name", "First_Name", "firstName");
+
+        private final JdbcDataSource dataSource = new JdbcDataSource();
+        private final AtomicInteger connectionCount = new AtomicInteger();
+        private Connection keeper;
+        private SpellingPersonDao personDao;
+        private CheckedSpellingPersonDao checkedDao;
+        private GeneratingSpellingPersonDao generatingDao;
+        private AliasedSpellingDao aliasedDao;
+
+        @BeforeAll
+        void createDatabase() throws SQLException {
+            dataSource.setURL("jdbc:h2:mem:dao_impl_prop_name_spelling_" + System.nanoTime());
+            keeper = dataSource.getConnection();
+
+            try (Statement statement = keeper.createStatement()) {
+                statement.execute("CREATE TABLE psn_person (id BIGINT GENERATED BY DEFAULT AS IDENTITY(START WITH 100) PRIMARY KEY,"
+                        + " first_name VARCHAR(50), code VARCHAR(50), visits INT DEFAULT 0)");
+                statement.execute("CREATE TABLE psn_aliased (id BIGINT PRIMARY KEY, fname VARCHAR(50), first_name VARCHAR(50))");
+            }
+
+            final DataSource countingDataSource = (DataSource) Proxy.newProxyInstance(DaoImplIntegrationTest.class.getClassLoader(),
+                    new Class<?>[] { DataSource.class }, (proxy, method, args) -> {
+                        if ("getConnection".equals(method.getName())) {
+                            connectionCount.incrementAndGet();
+                        }
+
+                        try {
+                            return method.invoke(dataSource, args);
+                        } catch (final InvocationTargetException e) {
+                            throw e.getCause();
+                        }
+                    });
+
+            personDao = JdbcUtil.createDao(SpellingPersonDao.class, countingDataSource);
+            checkedDao = JdbcUtil.createDao(CheckedSpellingPersonDao.class, countingDataSource);
+            generatingDao = JdbcUtil.createDao(GeneratingSpellingPersonDao.class, countingDataSource);
+            aliasedDao = JdbcUtil.createDao(AliasedSpellingDao.class, countingDataSource);
+        }
+
+        @AfterAll
+        void closeDatabase() throws SQLException {
+            if (keeper != null) {
+                try (Statement statement = keeper.createStatement()) {
+                    statement.execute("SHUTDOWN");
+                } finally {
+                    keeper.close();
+                }
+            }
+        }
+
+        @BeforeEach
+        void resetRows() throws SQLException {
+            try (Statement statement = keeper.createStatement()) {
+                statement.execute("DELETE FROM psn_person");
+                statement.execute("DELETE FROM psn_aliased");
+                statement.execute("INSERT INTO psn_person (id, first_name, code) VALUES (1, 'old-1', 'c1'), (2, 'old-2', 'c2')");
+            }
+        }
+
+        private SpellingPerson person(final Long id, final String firstName, final String code) {
+            final SpellingPerson person = new SpellingPerson();
+            person.setId(id);
+            person.setFirstName(firstName);
+            person.setCode(code);
+            return person;
+        }
+
+        private String row(final long id) throws SQLException {
+            return JdbcUtil.prepareQuery(keeper, "SELECT first_name || '/' || COALESCE(code, 'null') FROM psn_person WHERE id = ?")
+                    .setLong(1, id)
+                    .queryForString()
+                    .orElse(null);
+        }
+
+        private String rowByFirstName(final String firstName) throws SQLException {
+            return JdbcUtil.prepareQuery(keeper, "SELECT first_name || '/' || COALESCE(code, 'null') FROM psn_person WHERE first_name = ?")
+                    .setString(1, firstName)
+                    .queryForString()
+                    .orElse(null);
+        }
+
+        private String aliasedRow(final long id) throws SQLException {
+            return JdbcUtil.prepareQuery(keeper, "SELECT fname || '/' || COALESCE(first_name, 'null') FROM psn_aliased WHERE id = ?")
+                    .setLong(1, id)
+                    .queryForString()
+                    .orElse(null);
+        }
+
+        @Test
+        void insertAndSave_writeThePropertysColumnForEverySpelling() throws SQLException {
+            for (final String spelling : SPELLINGS) {
+                final Long id = personDao.insert(person(null, "ins-" + spelling, "ignored"), List.of(spelling));
+                assertEquals("ins-" + spelling + "/null", row(id), spelling);
+
+                final Long checkedId = checkedDao.insert(person(null, "cins-" + spelling, "ignored"), List.of(spelling));
+                assertEquals("cins-" + spelling + "/null", row(checkedId), spelling);
+
+                personDao.save(person(null, "save-" + spelling, "ignored"), List.of(spelling));
+                assertEquals("save-" + spelling + "/null", rowByFirstName("save-" + spelling), spelling);
+
+                checkedDao.save(person(null, "csave-" + spelling, "ignored"), List.of(spelling));
+                assertEquals("csave-" + spelling + "/null", rowByFirstName("csave-" + spelling), spelling);
+            }
+        }
+
+        @Test
+        void batchInsertAndBatchSave_writeThePropertysColumnForEverySpelling() throws SQLException {
+            for (final String spelling : SPELLINGS) {
+                final List<Long> ids = personDao.batchInsert(List.of(person(null, "b1-" + spelling, "x"), person(null, "b2-" + spelling, "y")),
+                        List.of(spelling, "CODE"));
+
+                assertEquals(2, ids.size(), spelling);
+                assertEquals("b1-" + spelling + "/x", row(ids.get(0)), spelling);
+                assertEquals("b2-" + spelling + "/y", row(ids.get(1)), spelling);
+
+                final List<Long> chunkedIds = checkedDao.batchInsert(List.of(person(null, "c1-" + spelling, "x"), person(null, "c2-" + spelling, "y")),
+                        List.of(spelling), 1);
+                assertEquals("c1-" + spelling + "/null", row(chunkedIds.get(0)), spelling);
+                assertEquals("c2-" + spelling + "/null", row(chunkedIds.get(1)), spelling);
+
+                personDao.batchSave(List.of(person(null, "s1-" + spelling, "x"), person(null, "s2-" + spelling, "y")), List.of(spelling));
+                assertEquals("s1-" + spelling + "/null", rowByFirstName("s1-" + spelling), spelling);
+                assertEquals("s2-" + spelling + "/null", rowByFirstName("s2-" + spelling), spelling);
+
+                checkedDao.batchSave(List.of(person(null, "t1-" + spelling, "x")), List.of(spelling), 1);
+                assertEquals("t1-" + spelling + "/null", rowByFirstName("t1-" + spelling), spelling);
+            }
+        }
+
+        @Test
+        void updates_writeThePropertysColumnForEverySpelling() throws SQLException {
+            for (final String spelling : SPELLINGS) {
+                assertEquals(1, personDao.update(person(1L, "upd-" + spelling, "ignored"), List.of(spelling)), spelling);
+                assertEquals("upd-" + spelling + "/c1", row(1), spelling);
+
+                assertEquals(1, checkedDao.update(person(1L, "cupd-" + spelling, "ignored"), List.of(spelling)), spelling);
+                assertEquals("cupd-" + spelling + "/c1", row(1), spelling);
+
+                assertEquals(1, personDao.update(person(null, "cond-" + spelling, "ignored"), List.of(spelling), Filters.eq("id", 2L)), spelling);
+                assertEquals("cond-" + spelling + "/c2", row(2), spelling);
+
+                assertEquals(1, checkedDao.update(person(null, "ccond-" + spelling, "ignored"), List.of(spelling), Filters.eq("id", 2L)), spelling);
+                assertEquals("ccond-" + spelling + "/c2", row(2), spelling);
+
+                assertEquals(2,
+                        personDao.batchUpdate(List.of(person(1L, "bu1-" + spelling, "ignored"), person(2L, "bu2-" + spelling, "ignored")), List.of(spelling)),
+                        spelling);
+                assertEquals("bu1-" + spelling + "/c1", row(1), spelling);
+                assertEquals("bu2-" + spelling + "/c2", row(2), spelling);
+
+                assertEquals(2, checkedDao.batchUpdate(List.of(person(1L, "cb1-" + spelling, "ignored"), person(2L, "cb2-" + spelling, "ignored")),
+                        List.of(spelling), 1), spelling);
+                assertEquals("cb1-" + spelling + "/c1", row(1), spelling);
+                assertEquals("cb2-" + spelling + "/c2", row(2), spelling);
+            }
+        }
+
+        @Test
+        void updateWithARawSetExpression_keepsTheExpressionAndResolvesTheOtherNames() throws SQLException {
+            assertEquals(1, personDao.update(person(1L, "raw", "ignored"), List.of("FIRSTNAME", "visits = visits + 5")));
+            assertEquals("raw/c1", row(1));
+            assertEquals(5, JdbcUtil.prepareQuery(keeper, "SELECT visits FROM psn_person WHERE id = 1").queryForInt().orElseThrow());
+
+            assertEquals(1, personDao.update(person(null, "raw-cond", "ignored"), List.of("visits = visits + 1", "first_name"), Filters.eq("id", 1L)));
+            assertEquals("raw-cond/c1", row(1));
+            assertEquals(6, JdbcUtil.prepareQuery(keeper, "SELECT visits FROM psn_person WHERE id = 1").queryForInt().orElseThrow());
+
+            assertEquals(1, personDao.update(person(2L, "with-id", "ignored"), List.of("ID", "FIRSTNAME")));
+            assertEquals("with-id/c2", row(2));
+            assertEquals(1, personDao.batchUpdate(List.of(person(2L, "with-id-batch", "ignored")), List.of("ID", "first_name")));
+            assertEquals("with-id-batch/c2", row(2));
+        }
+
+        @Test
+        void insertNamingTheIdPropertyByAnotherSpelling_generatesTheId() throws SQLException {
+            final List<String> idSpellings = List.of("id", "ID", "Id");
+
+            for (int i = 0; i < idSpellings.size(); i++) {
+                final String idSpelling = idSpellings.get(i);
+                final long expectedId = 7000 + i * 10;
+                NEXT_SPELLING_GENERATED_ID.set(expectedId);
+
+                final SpellingPerson single = person(null, "gen-" + idSpelling, null);
+
+                assertEquals(expectedId, generatingDao.insert(single, List.of(idSpelling, "firstName")), idSpelling);
+                assertEquals(expectedId, single.getId(), idSpelling);
+                assertEquals("gen-" + idSpelling + "/null", row(expectedId), idSpelling);
+
+                final SpellingPerson first = person(null, "genb1-" + idSpelling, null);
+                final SpellingPerson second = person(null, "genb2-" + idSpelling, null);
+
+                assertEquals(List.of(expectedId + 1, expectedId + 2), generatingDao.batchInsert(List.of(first, second), List.of("FIRSTNAME", idSpelling)),
+                        idSpelling);
+                assertEquals("genb1-" + idSpelling + "/null", row(expectedId + 1), idSpelling);
+                assertEquals("genb2-" + idSpelling + "/null", row(expectedId + 2), idSpelling);
+            }
+
+            NEXT_SPELLING_GENERATED_ID.set(9000);
+            final Long assigned = generatingDao.insert(person(null, "not-generated", null), List.of("FIRSTNAME"));
+            assertTrue(assigned != 9000, "the ID must come from the database: " + assigned);
+            assertEquals(9000, NEXT_SPELLING_GENERATED_ID.get(), "generateId() must not be called");
+        }
+
+        @Test
+        void unknownName_isRejectedBeforeAnySql() {
+            final List<String> unknown = List.of("firstName", "noSuchProp");
+            final List<SpellingPerson> none = new ArrayList<>();
+            final List<SpellingPerson> one = List.of(person(1L, "x", "y"));
+            final List<Executable> calls = List.of(() -> personDao.insert(person(null, "x", "y"), unknown),
+                    () -> personDao.save(person(null, "x", "y"), unknown), () -> personDao.batchInsert(one, unknown),
+                    () -> personDao.batchInsert(none, unknown), () -> personDao.batchSave(one, unknown), () -> personDao.batchSave(none, unknown),
+                    () -> personDao.update(person(1L, "x", "y"), unknown), () -> personDao.update(person(1L, "x", "y"), unknown, Filters.eq("id", 1L)),
+                    () -> personDao.batchUpdate(one, unknown), () -> personDao.batchUpdate(none, unknown),
+                    () -> checkedDao.insert(person(null, "x", "y"), unknown), () -> checkedDao.batchInsert(none, unknown),
+                    () -> checkedDao.batchSave(none, unknown), () -> checkedDao.batchUpdate(none, unknown));
+
+            final int connectionsBefore = connectionCount.get();
+
+            for (int i = 0; i < calls.size(); i++) {
+                final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, calls.get(i), "call " + i);
+                assertTrue(e.getMessage().contains("No property found with name: noSuchProp"), "call " + i + ": " + e.getMessage());
+            }
+
+            assertEquals(connectionsBefore, connectionCount.get(), "a rejected call must not obtain a connection");
+        }
+
+        @Test
+        void callersNames_areNotModified() throws SQLException {
+            final List<String> names = new ArrayList<>(Arrays.asList("FIRSTNAME", "CODE"));
+
+            final Long id = personDao.insert(person(null, "kept", "k"), names);
+            assertEquals("kept/k", row(id));
+            assertEquals(1, personDao.update(person(id, "kept-2", "k2"), names));
+            assertEquals("kept-2/k2", row(id));
+            assertEquals(1, personDao.batchUpdate(List.of(person(id, "kept-3", "k3")), names));
+            assertEquals("kept-3/k3", row(id));
+            assertEquals(Arrays.asList("FIRSTNAME", "CODE"), names);
+        }
+
+        @Test
+        void anotherSpellingOfAColumnMappedProperty_isWrittenToThePropertysColumn() throws SQLException {
+            final AliasedSpelling aliased = new AliasedSpelling();
+            aliased.setId(1L);
+            aliased.setFirstName("v1");
+
+            aliasedDao.insert(aliased, List.of("id", "first_name"));
+            assertEquals("v1/null", aliasedRow(1));
+
+            aliased.setFirstName("v2");
+            assertEquals(1, aliasedDao.update(aliased, List.of("FIRSTNAME")));
+            assertEquals("v2/null", aliasedRow(1));
+
+            aliased.setFirstName("v3");
+            assertEquals(1, aliasedDao.update(aliased, List.of("fname")));
+            assertEquals("v3/null", aliasedRow(1));
+            assertNull(JdbcUtil.prepareQuery(keeper, "SELECT first_name FROM psn_aliased WHERE id = 1").queryForString().orElse(null));
+        }
+
+        @Test
+        void mapKeysUseTheMappedColumnForLiteralsExpressionsAndNulls() throws SQLException {
+            JdbcUtil.executeUpdate(keeper, "INSERT INTO psn_aliased (id, fname, first_name) VALUES (1, 'original', 'keep')");
+            final Map<String, Object> changes = new LinkedHashMap<>();
+            changes.put("first_name", "changed");
+
+            assertEquals(1, aliasedDao.update(changes, 1L));
+            assertEquals("changed/keep", aliasedRow(1));
+            assertEquals(Map.of("first_name", "changed"), changes);
+
+            assertEquals(1, aliasedDao.update("FIRSTNAME", Filters.expr("UPPER(fname)"), Filters.eq("id", 1L)));
+            assertEquals("CHANGED/keep", aliasedRow(1));
+
+            assertEquals(1, aliasedDao.update("first_name", null, 1L));
+            assertNull(JdbcUtil.prepareQuery(keeper, "SELECT fname FROM psn_aliased WHERE id = 1").queryForString().get());
+            assertEquals("keep", JdbcUtil.prepareQuery(keeper, "SELECT first_name FROM psn_aliased WHERE id = 1").queryForString().get());
+        }
+
+        @Test
+        void checkedAndUncheckedMapUpdatesStillAcceptUnmappedDatabaseColumns() throws SQLException {
+            assertEquals(1, checkedDao.update(Map.of("FIRSTNAME", "renamed", "visits", 9), Filters.eq("id", 1L)));
+            assertEquals("renamed/c1", row(1));
+            assertEquals(9, JdbcUtil.prepareQuery(keeper, "SELECT visits FROM psn_person WHERE id = 1").queryForInt().orElseThrow());
+
+            assertEquals(1, personDao.update("FIRSTNAME", "again", 1L));
+            assertEquals("again/c1", row(1));
+        }
+
+        @Test
+        void conflictingMapKeysAreRejectedBeforePreparingTheUpdate() {
+            final Map<String, Object> changes = new LinkedHashMap<>();
+            changes.put("firstName", null);
+            changes.put("first_name", "other");
+
+            final int before = connectionCount.get();
+            assertThrows(IllegalArgumentException.class, () -> checkedDao.update(changes, 1L));
+            assertThrows(IllegalArgumentException.class, () -> personDao.update(changes, Filters.eq("id", 1L)));
+            assertEquals(before, connectionCount.get(), "a null value is still an assignment");
+        }
+
+        @Test
+        void rawAssignmentsCannotRepeatTheSameColumn() {
+            final SpellingPerson target = person(1L, "new", "code");
+            final int before = connectionCount.get();
+            for (final List<String> repeated : List.of(List.of("code", "code = 'duplicate'"), List.of("code = 'x'", "code = 'y'"),
+                    List.of("first_name = 'duplicate'", "FIRSTNAME"), List.of("firstName", "firstName = 'duplicate'"))) {
+                assertThrows(IllegalArgumentException.class, () -> personDao.update(target, repeated));
+                assertThrows(IllegalArgumentException.class, () -> checkedDao.update(target, repeated, Filters.eq("id", 1L)));
+                assertThrows(IllegalArgumentException.class, () -> personDao.batchUpdate(List.of(), repeated));
+            }
+            assertThrows(IllegalArgumentException.class, () -> aliasedDao.batchUpdate(List.of(), List.of("firstName", "fname = 'duplicate'")));
+            assertEquals(before, connectionCount.get());
+        }
+
+        @Test
+        void rawAssignmentToADifferentPhysicalColumnStillWorks() throws SQLException {
+            JdbcUtil.executeUpdate(keeper, "INSERT INTO psn_aliased (id, fname, first_name) VALUES (1, 'original', 'old')");
+            final AliasedSpelling target = new AliasedSpelling();
+            target.setId(1L);
+            target.setFirstName("changed");
+            assertEquals(1, aliasedDao.update(target, List.of("firstName", "first_name = 'other'")));
+            assertEquals("changed/other", aliasedRow(1));
+        }
+
+        @Test
+        void duplicateWriteNamesAreRejectedEvenForEmptyBatches() {
+            final SpellingPerson target = person(1L, "new", "code");
+            final List<SpellingPerson> none = List.of();
+            final int before = connectionCount.get();
+
+            for (final List<String> repeated : List.of(List.of("firstName", "firstName"), List.of("first_name", "FIRSTNAME"))) {
+                assertThrows(IllegalArgumentException.class, () -> personDao.insert(target, repeated));
+                assertThrows(IllegalArgumentException.class, () -> checkedDao.save(target, repeated));
+                assertThrows(IllegalArgumentException.class, () -> personDao.batchSave(none, repeated));
+                assertThrows(IllegalArgumentException.class, () -> checkedDao.batchInsert(none, repeated));
+                assertThrows(IllegalArgumentException.class, () -> personDao.update(target, repeated));
+                assertThrows(IllegalArgumentException.class, () -> checkedDao.update(target, repeated, Filters.eq("id", 1L)));
+                assertThrows(IllegalArgumentException.class, () -> personDao.batchUpdate(none, repeated));
+            }
+
+            assertEquals(before, connectionCount.get(), "validation must precede statement preparation");
+        }
+    }
+
+    // ---- Unmapped property names rejected on write overloads ----
+
+    @Table("pu_item")
+    public static class PuItem {
+        @Id
+        private long id;
+        private String firstName;
+        @Transient
+        private String scratch;
+        @JoinedBy("id=itemId")
+        private List<PuPart> parts;
+
+        public long getId() {
+            return id;
+        }
+
+        public void setId(final long id) {
+            this.id = id;
+        }
+
+        public String getFirstName() {
+            return firstName;
+        }
+
+        public void setFirstName(final String firstName) {
+            this.firstName = firstName;
+        }
+
+        public String getScratch() {
+            return scratch;
+        }
+
+        public void setScratch(final String scratch) {
+            this.scratch = scratch;
+        }
+
+        public List<PuPart> getParts() {
+            return parts;
+        }
+
+        public void setParts(final List<PuPart> parts) {
+            this.parts = parts;
+        }
+    }
+
+    @Table("pu_part")
+    public static class PuPart {
+        @Id
+        private long id;
+        private long itemId;
+
+        public long getId() {
+            return id;
+        }
+
+        public void setId(final long id) {
+            this.id = id;
+        }
+
+        public long getItemId() {
+            return itemId;
+        }
+
+        public void setItemId(final long itemId) {
+            this.itemId = itemId;
+        }
+    }
+
+    public interface PuItemDao extends CrudDao<PuItem, Long, PuItemDao> {
+    }
+
+    @Nested
+    class PropNamesUnmappedPropertyTests {
+        private JdbcDataSource h2Ds;
+
+        @BeforeEach
+        void setUp() throws SQLException {
+            h2Ds = new JdbcDataSource();
+            h2Ds.setURL("jdbc:h2:mem:prop_names_unmapped_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1");
+
+            try (Connection conn = h2Ds.getConnection();
+                 Statement st = conn.createStatement()) {
+                st.execute("CREATE TABLE pu_item (id BIGINT PRIMARY KEY, first_name VARCHAR(50), scratch VARCHAR(50), parts VARCHAR(50))");
+                st.execute("INSERT INTO pu_item (id, first_name, scratch, parts) VALUES (1, 'f', 's', 'p')");
+            }
+        }
+
+        @AfterEach
+        void tearDown() throws SQLException {
+            try (Connection conn = h2Ds.getConnection();
+                 Statement st = conn.createStatement()) {
+                st.execute("SHUTDOWN");
+            }
+        }
+
+        private long rowCount() throws SQLException {
+            try (Connection conn = h2Ds.getConnection();
+                 Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM pu_item")) {
+                assertTrue(rs.next());
+                return rs.getLong(1);
+            }
+        }
+
+        @Test
+        void writesNamingUnmappedPropertiesAreRejected() throws SQLException {
+            final PuItemDao itemDao = JdbcUtil.createDao(PuItemDao.class, h2Ds);
+            final PuItem item = new PuItem();
+            item.setId(2L);
+            item.setFirstName("n");
+            item.setScratch("x");
+
+            assertThrows(IllegalArgumentException.class, () -> itemDao.save(item, List.of("id", "scratch")));
+            assertThrows(IllegalArgumentException.class, () -> itemDao.insert(item, List.of("id", "parts")));
+            assertThrows(IllegalArgumentException.class, () -> itemDao.batchSave(List.of(item), List.of("id", "scratch")));
+            assertThrows(IllegalArgumentException.class, () -> itemDao.batchInsert(List.of(item), List.of("id", "scratch")));
+            assertEquals(1, rowCount());
+
+            final PuItem stored = itemDao.get(1L).orElseThrow();
+            assertThrows(IllegalArgumentException.class, () -> itemDao.update(stored, List.of("scratch")));
+            assertThrows(IllegalArgumentException.class, () -> itemDao.update(stored, List.of("parts"), Filters.eq("id", 1L)));
+            assertThrows(IllegalArgumentException.class, () -> itemDao.batchUpdate(List.of(stored), List.of("scratch")));
+        }
+
+        @Test
+        void batchOverloadsRejectUnmappedPropertyWithoutEntities() {
+            final PuItemDao itemDao = JdbcUtil.createDao(PuItemDao.class, h2Ds);
+
+            assertThrows(IllegalArgumentException.class, () -> itemDao.batchSave(List.of(), List.of("scratch")));
+            assertThrows(IllegalArgumentException.class, () -> itemDao.batchInsert(List.of(), List.of("parts")));
+            assertThrows(IllegalArgumentException.class, () -> itemDao.batchUpdate(List.of(), List.of("scratch")));
+        }
+    }
+
+    // ---- Upsert edge cases (nullable composite IDs, generated identities, ordinal enum IDs) ----
+
+    @Table("nullable_row")
+    public static class UpsertNullableRow {
+        @Id
+        private Long tenantId;
+        @Id
+        private Long rowId;
+        private String matchKey;
+        private String payload;
+
+        public Long getTenantId() {
+            return tenantId;
+        }
+
+        public void setTenantId(final Long tenantId) {
+            this.tenantId = tenantId;
+        }
+
+        public Long getRowId() {
+            return rowId;
+        }
+
+        public void setRowId(final Long rowId) {
+            this.rowId = rowId;
+        }
+
+        public String getMatchKey() {
+            return matchKey;
+        }
+
+        public void setMatchKey(final String matchKey) {
+            this.matchKey = matchKey;
+        }
+
+        public String getPayload() {
+            return payload;
+        }
+
+        public void setPayload(final String payload) {
+            this.payload = payload;
+        }
+    }
+
+    public interface UpsertNullableDao extends CrudDao<UpsertNullableRow, EntityId, UpsertNullableDao> {
+    }
+
+    public interface UncheckedUpsertNullableDao extends UncheckedCrudDao<UpsertNullableRow, EntityId, UncheckedUpsertNullableDao> {
+    }
+
+    public interface PlainUpsertNullableDao extends Dao<UpsertNullableRow, PlainUpsertNullableDao> {
+    }
+
+    public interface UncheckedPlainUpsertNullableDao extends UncheckedDao<UpsertNullableRow, UncheckedPlainUpsertNullableDao> {
+    }
+
+    @Table("identity_row")
+    public static class UpsertIdentityRow {
+        @Id
+        private Long id;
+        private String name;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    public interface UpsertIdentityDao extends CrudDao<UpsertIdentityRow, Long, UpsertIdentityDao> {
+    }
+
+    public interface PlainUpsertIdentityDao extends Dao<UpsertIdentityRow, PlainUpsertIdentityDao> {
+    }
+
+    public interface UncheckedPlainUpsertIdentityDao extends UncheckedDao<UpsertIdentityRow, UncheckedPlainUpsertIdentityDao> {
+    }
+
+    public enum UpsertLevel {
+        LOW, MID, HIGH
+    }
+
+    @Table("ordinal_row")
+    public static class UpsertOrdinalRow {
+        @Id
+        @com.landawn.abacus.annotation.Type(enumerated = com.landawn.abacus.util.EnumType.ORDINAL)
+        private UpsertLevel level;
+        private String name;
+
+        public UpsertLevel getLevel() {
+            return level;
+        }
+
+        public void setLevel(final UpsertLevel level) {
+            this.level = level;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    public interface UpsertOrdinalDao extends CrudDao<UpsertOrdinalRow, UpsertLevel, UpsertOrdinalDao> {
+    }
+
+    @Table("id_only_row")
+    public static class IdOnlyRow {
+        @Id
+        private Long id;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+    }
+
+    public interface IdOnlyDao extends CrudDao<IdOnlyRow, Long, IdOnlyDao> {
+    }
+
+    @Nested
+    class UpsertTests {
+        private JdbcDataSource h2Ds;
+        private Connection keeper;
+
+        @BeforeEach
+        void openDatabase() throws SQLException {
+            h2Ds = new JdbcDataSource();
+            h2Ds.setURL("jdbc:h2:mem:upsert_regression_" + UUID.randomUUID());
+            keeper = h2Ds.getConnection();
+        }
+
+        @AfterEach
+        void closeDatabase() throws SQLException {
+            keeper.close();
+        }
+
+        private void execute(final String sql) throws SQLException {
+            try (Statement stmt = keeper.createStatement()) {
+                stmt.execute(sql);
+            }
+        }
+
+        private CrudDao<UpsertNullableRow, EntityId, ?> nullableDao(final boolean unchecked) {
+            return unchecked ? JdbcUtil.createDao(UncheckedUpsertNullableDao.class, h2Ds) : JdbcUtil.createDao(UpsertNullableDao.class, h2Ds);
+        }
+
+        private UpsertNullableRow row(final Long tenant, final Long id, final String key, final String payload) {
+            final UpsertNullableRow row = new UpsertNullableRow();
+            row.setTenantId(tenant);
+            row.setRowId(id);
+            row.setMatchKey(key);
+            row.setPayload(payload);
+            return row;
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = { false, true })
+        void singleUpsertKeepsOriginalMatchEvenWhenAMatchPropertyChanges(final boolean unchecked) throws SQLException {
+            execute("CREATE TABLE nullable_row(tenant_id BIGINT, row_id BIGINT, match_key VARCHAR UNIQUE, payload VARCHAR, UNIQUE(tenant_id,row_id))");
+            execute("INSERT INTO nullable_row VALUES(1,NULL,'a','old-a'),(1,NULL,'b','old-b')");
+            final CrudDao<UpsertNullableRow, EntityId, ?> localDao = nullableDao(unchecked);
+
+            localDao.upsert(row(1L, null, "renamed", "new-a"), Filters.eq("matchKey", "a"));
+
+            assertEquals("new-a", localDao.findOnlyOne(Filters.eq("matchKey", "renamed")).get().getPayload());
+            assertEquals("old-b", localDao.findOnlyOne(Filters.eq("matchKey", "b")).get().getPayload());
+            assertEquals(2, localDao.count(Filters.expr("1 = 1")));
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = { false, true })
+        void plainDaoUpsertOfANullIdRowUpdatesOnlyTheMatchedRow(final boolean unchecked) throws SQLException {
+            execute("CREATE TABLE nullable_row(tenant_id BIGINT, row_id BIGINT, match_key VARCHAR, payload VARCHAR)");
+            execute("INSERT INTO nullable_row VALUES(1,NULL,'a','old-a'),(1,NULL,'b','old-b')");
+            final Dao<UpsertNullableRow, ?> localDao = unchecked ? JdbcUtil.createDao(UncheckedPlainUpsertNullableDao.class, h2Ds)
+                    : JdbcUtil.createDao(PlainUpsertNullableDao.class, h2Ds);
+
+            localDao.upsert(row(1L, null, "a", "new-a"), List.of("matchKey"));
+
+            assertEquals(List.of("a/new-a", "b/old-b"),
+                    localDao.list(Filters.expr("1 = 1 ORDER BY match_key")).stream().map(it -> it.getMatchKey() + "/" + it.getPayload()).toList());
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = { false, true })
+        void batchUpsertKeepsMatchPropertiesForRowsSharingAnAllNullId(final boolean unchecked) throws SQLException {
+            execute("CREATE TABLE nullable_row(tenant_id BIGINT, row_id BIGINT, match_key VARCHAR UNIQUE, payload VARCHAR, UNIQUE(tenant_id,row_id))");
+            execute("INSERT INTO nullable_row VALUES(NULL,NULL,'a','old-a'),(NULL,NULL,'b','old-b'),(1,2,'c','old-c')");
+            final CrudDao<UpsertNullableRow, EntityId, ?> localDao = nullableDao(unchecked);
+
+            final List<UpsertNullableRow> result = localDao
+                    .batchUpsert(List.of(row(null, null, "a", "new-a"), row(1L, 2L, "c", "new-c"), row(2L, 3L, "d", "new-d")), List.of("matchKey"), 1);
+
+            assertEquals(List.of("a", "c", "d"), result.stream().map(UpsertNullableRow::getMatchKey).toList());
+            assertEquals(List.of("new-a", "old-b", "new-c", "new-d"),
+                    localDao.list(Filters.expr("1 = 1 ORDER BY match_key")).stream().map(UpsertNullableRow::getPayload).toList());
+        }
+
+        @Test
+        void nullableUpsertsNeverAssignTheGeneratedIdComponent() throws SQLException {
+            execute("CREATE TABLE nullable_row(tenant_id BIGINT, row_id BIGINT GENERATED ALWAYS AS IDENTITY, match_key VARCHAR UNIQUE, payload VARCHAR)");
+            execute("INSERT INTO nullable_row(tenant_id,match_key,payload) VALUES(NULL,'a','old')");
+            final UpsertNullableDao localDao = JdbcUtil.createDao(UpsertNullableDao.class, h2Ds);
+
+            localDao.upsert(row(null, null, "a", "single"), Filters.eq("matchKey", "a"));
+            localDao.batchUpsert(List.of(row(null, null, "a", "batch")), List.of("matchKey"));
+
+            final UpsertNullableRow saved = localDao.findOnlyOne(Filters.eq("matchKey", "a")).get();
+            assertEquals(1L, saved.getRowId());
+            assertNull(saved.getTenantId());
+            assertEquals("batch", saved.getPayload());
+        }
+
+        @Test
+        void ordinaryUpsertNeverAssignsAGeneratedIdentity() throws SQLException {
+            execute("CREATE TABLE identity_row(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name VARCHAR)");
+            execute("INSERT INTO identity_row(name) VALUES('old')");
+            final UpsertIdentityDao localDao = JdbcUtil.createDao(UpsertIdentityDao.class, h2Ds);
+            final UpsertIdentityRow row = new UpsertIdentityRow();
+            row.setId(1L);
+            row.setName("new");
+
+            localDao.upsert(row);
+
+            assertEquals("new", localDao.get(1L).get().getName());
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = { false, true })
+        void plainDaoUpsertNeverAssignsAGeneratedIdentity(final boolean unchecked) throws SQLException {
+            execute("CREATE TABLE identity_row(id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name VARCHAR)");
+            execute("INSERT INTO identity_row(name) VALUES('old')");
+            final Dao<UpsertIdentityRow, ?> localDao = unchecked ? JdbcUtil.createDao(UncheckedPlainUpsertIdentityDao.class, h2Ds)
+                    : JdbcUtil.createDao(PlainUpsertIdentityDao.class, h2Ds);
+            final UpsertIdentityRow row = new UpsertIdentityRow();
+            row.setId(1L);
+            row.setName("new");
+
+            localDao.upsert(row, Filters.eq("name", "old"));
+
+            assertEquals("new", localDao.findOnlyOne(Filters.eq("id", 1L)).get().getName());
+        }
+
+        @Test
+        void upsertPreservesTheIdsDeclaredBindingType() throws SQLException {
+            execute("CREATE TABLE ordinal_row(level INT PRIMARY KEY, name VARCHAR)");
+            execute("INSERT INTO ordinal_row VALUES(1,'old')");
+            final UpsertOrdinalDao localDao = JdbcUtil.createDao(UpsertOrdinalDao.class, h2Ds);
+            final UpsertOrdinalRow row = new UpsertOrdinalRow();
+            row.setLevel(UpsertLevel.MID);
+            row.setName("new");
+
+            localDao.upsert(row, Filters.eq("name", "old"));
+
+            assertEquals("new", localDao.get(UpsertLevel.MID).get().getName());
+            assertEquals(1, localDao.count(Filters.expr("1 = 1")));
+        }
+
+        @Test
+        void idOnlyNullableUpsertsRemainNoOps() throws SQLException {
+            execute("CREATE TABLE id_only_row(id BIGINT)");
+            execute("INSERT INTO id_only_row VALUES(NULL)");
+            final IdOnlyDao localDao = JdbcUtil.createDao(IdOnlyDao.class, h2Ds);
+
+            assertNull(localDao.upsert(new IdOnlyRow()).getId());
+            assertNull(localDao.batchUpsert(List.of(new IdOnlyRow())).get(0).getId());
+            assertEquals(1, localDao.count(Filters.expr("1 = 1")));
         }
     }
 }

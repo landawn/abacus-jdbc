@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mockConstruction;
@@ -117,6 +118,36 @@ class JdbcUtilDataSourceFactoryTest {
             FailingLogAppender.withLoggerThrowingErrorOn(JdbcUtil.class, "Created C3P0", new AtomicInteger(), () -> failure,
                     () -> assertSame(failure, assertThrows(AssertionError.class, () -> createPool(sized))));
             verify(pools.constructed().getFirst()).close();
+        }
+    }
+
+    @Test
+    void poolSizeBoundsValidation_rejectsNegativeOrInvertedBounds() {
+        assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createHikariDataSource("jdbc:h2:mem:bad_hikari", "sa", "", 6, 5));
+        assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createC3p0DataSource("jdbc:h2:mem:bad_c3p0_neg_min", "sa", "", -1, 5));
+        assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createC3p0DataSource("jdbc:h2:mem:bad_c3p0_gt_max", "sa", "", 6, 5));
+    }
+
+    @Test
+    void c3p0Factory_validatesMinPoolSizeBeforeMaxPoolSize() {
+        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                () -> JdbcUtil.createC3p0DataSource("jdbc:h2:mem:c3p0_validation_order", "sa", "", -1, 0));
+        assertTrue(ex.getMessage().contains("minPoolSize"), () -> "Expected minPoolSize error, got: " + ex.getMessage());
+    }
+
+    @Test
+    void c3p0Factory_clampsInitialPoolSizeIntoMinMaxRange() {
+        final ComboPooledDataSource smallPool = (ComboPooledDataSource) JdbcUtil.createC3p0DataSource("jdbc:h2:mem:c3p0_small", "sa", "", 0, 2);
+        final ComboPooledDataSource largePool = (ComboPooledDataSource) JdbcUtil.createC3p0DataSource("jdbc:h2:mem:c3p0_large", "sa", "", 5, 10);
+        final ComboPooledDataSource defaultRangePool = (ComboPooledDataSource) JdbcUtil.createC3p0DataSource("jdbc:h2:mem:c3p0_mid", "sa", "", 1, 8);
+        try {
+            assertEquals(2, smallPool.getInitialPoolSize());
+            assertEquals(5, largePool.getInitialPoolSize());
+            assertEquals(3, defaultRangePool.getInitialPoolSize());
+        } finally {
+            smallPool.close();
+            largePool.close();
+            defaultRangePool.close();
         }
     }
 

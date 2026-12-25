@@ -7,21 +7,31 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -31,83 +41,48 @@ import java.util.function.Consumer;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.InOrder;
 import org.mockito.Mockito;
+import org.mockito.stubbing.Answer;
 
-import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray;
 import com.landawn.abacus.util.Throwables;
-import com.landawn.abacus.util.stream.Stream;
 
 class AbstractQueryTest extends AbstractQueryTestSupport {
 
-    // Custom batch actions bypass the default PreparedStatement.addBatch call.
-    @Test
-    public void testConfigAddBatchAction() throws SQLException {
-        query.configAddBatchAction((it, stmt) -> stmt.setInt(9, 99));
-
-        TestQuery result = query.addBatch();
-
-        assertSame(query, result);
-        verify(preparedStatement).setInt(9, 99);
-        verify(preparedStatement, never()).addBatch();
-    }
+    // -------------------------------------------------------------------------
+    // Construction & static metadata
+    // -------------------------------------------------------------------------
 
     @Test
-    public void testConfigAddBatchActionRejectsNullAndPreservesClosedStatePrecedence() throws SQLException {
-        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> query.configAddBatchAction(null));
+    public void testConstructorRejectsNullStatement() {
+        final IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, () -> new TestQuery(null));
 
-        assertTrue(failure.getMessage().contains("addBatchAction"));
-        assertTrue(query.isClosed);
-        verify(preparedStatement).close();
-        verify(preparedStatement, never()).addBatch();
-
-        Mockito.clearInvocations(preparedStatement);
-        assertThrows(IllegalStateException.class, () -> query.configAddBatchAction(null));
-        Mockito.verifyNoInteractions(preparedStatement);
+        assertTrue(thrown.getMessage().contains("stmt"));
     }
 
-    // ifExistsOrElse(BiRowConsumer, Runnable) – orElseAction runs when no rows (L7972)
+    @SuppressWarnings("unchecked")
     @Test
-    public void testIfExistsOrElse_BiRowConsumer_OrElseActionRuns() throws SQLException {
-        final ResultSet rs = Mockito.mock(ResultSet.class);
-        final ResultSetMetaData meta = Mockito.mock(ResultSetMetaData.class);
-        when(preparedStatement.executeQuery()).thenReturn(rs);
-        when(rs.getMetaData()).thenReturn(meta);
-        when(meta.getColumnCount()).thenReturn(0);
-        when(rs.next()).thenReturn(false); // no rows
+    public void testStaticSetsAreUnmodifiableAndPopulated() throws Exception {
+        final Field field = AbstractQuery.class.getDeclaredField("stmtParameterClasses");
+        assertTrue(Modifier.isPrivate(field.getModifiers()));
+        field.setAccessible(true);
+        final Set<Class<?>> stmtParameterClasses = (Set<Class<?>>) field.get(null);
 
-        final boolean[] called = { false };
-        query.ifExistsOrElse((r, labels) -> {
-        }, () -> called[0] = true);
-
-        assertTrue(called[0]);
+        assertFalse(stmtParameterClasses.contains(int.class));
+        assertTrue(stmtParameterClasses.contains(Integer.class));
+        assertTrue(stmtParameterClasses.contains(byte[].class));
+        assertFalse(stmtParameterClasses.contains(Integer[].class));
+        assertFalse(stmtParameterClasses.contains(Object.class));
+        assertThrows(UnsupportedOperationException.class, () -> stmtParameterClasses.add(Object.class));
+        assertThrows(UnsupportedOperationException.class, () -> AbstractQuery.VALID_SQL_TYPES.add(999999));
     }
 
-    // allMatch(BiRowFilter) returns false when a row fails the filter (L8302)
-    @Test
-    public void testAllMatch_BiRowFilter_ReturnsFalseWhenRowFails() throws SQLException {
-        final ResultSet rs = Mockito.mock(ResultSet.class);
-        final ResultSetMetaData meta = Mockito.mock(ResultSetMetaData.class);
-        when(preparedStatement.executeQuery()).thenReturn(rs);
-        when(rs.getMetaData()).thenReturn(meta);
-        when(meta.getColumnCount()).thenReturn(0);
-        when(rs.next()).thenReturn(true, false);
-
-        final boolean result = query.allMatch((r, labels) -> false);
-
-        assertFalse(result);
-    }
-
-    // insert(BiRowMapper, Predicate): rs.next() returns false → returns Optional.empty() (L8844)
-    @Test
-    public void testInsert_NoGeneratedKey_ReturnsEmpty() throws SQLException {
-        ResultSet generatedKeys = Mockito.mock(ResultSet.class);
-        when(preparedStatement.getGeneratedKeys()).thenReturn(generatedKeys);
-        when(generatedKeys.next()).thenReturn(false);
-
-        com.landawn.abacus.util.u.Optional<?> result = query.insert((Jdbc.BiRowMapper<Long>) (rs, cols) -> rs.getLong(1), id -> id == null || (Long) id == 0L);
-        assertTrue(result.isEmpty());
-    }
+    // -------------------------------------------------------------------------
+    // Argument & closed-state validation
+    // -------------------------------------------------------------------------
 
     @Tag("2025")
     @DisplayName("assertNotClosed should include class name in error message")
@@ -122,7 +97,7 @@ class AbstractQueryTest extends AbstractQueryTestSupport {
 
     @Test
     public void testCheckArgNotNull_NullArg_ThrowsIllegalArgument() {
-        IllegalArgumentException iae = assertThrows(IllegalArgumentException.class, () -> query.checkArgNotNull(null, "myParam"));
+        final IllegalArgumentException iae = assertThrows(IllegalArgumentException.class, () -> query.checkArgNotNull(null, "myParam"));
         assertTrue(iae.getMessage().contains("myParam"));
     }
 
@@ -133,7 +108,7 @@ class AbstractQueryTest extends AbstractQueryTestSupport {
             throw closeEx;
         });
 
-        IllegalArgumentException iae = assertThrows(IllegalArgumentException.class, () -> query.checkArgNotNull(null, "someArg"));
+        final IllegalArgumentException iae = assertThrows(IllegalArgumentException.class, () -> query.checkArgNotNull(null, "someArg"));
 
         assertTrue(iae.getMessage().contains("someArg"));
         assertEquals(1, iae.getSuppressed().length);
@@ -156,7 +131,7 @@ class AbstractQueryTest extends AbstractQueryTestSupport {
 
     @Test
     public void testCheckArg_FalseCondition_ThrowsIllegalArgument() {
-        IllegalArgumentException iae = assertThrows(IllegalArgumentException.class, () -> query.checkArgument(false, "condition must be true"));
+        final IllegalArgumentException iae = assertThrows(IllegalArgumentException.class, () -> query.checkArgument(false, "condition must be true"));
         assertEquals("condition must be true", iae.getMessage());
     }
 
@@ -167,34 +142,11 @@ class AbstractQueryTest extends AbstractQueryTestSupport {
             throw closeEx;
         });
 
-        IllegalArgumentException iae = assertThrows(IllegalArgumentException.class, () -> query.checkArgument(false, "bad condition"));
+        final IllegalArgumentException iae = assertThrows(IllegalArgumentException.class, () -> query.checkArgument(false, "bad condition"));
 
         assertEquals("bad condition", iae.getMessage());
         assertEquals(1, iae.getSuppressed().length);
         assertSame(closeEx, iae.getSuppressed()[0]);
-    }
-
-    // configureStatement(Consumer<Stmt>) — exception path closes (line 4305)
-    @Test
-    public void testConfigStmt_Consumer_ThrowsClosesQuery() {
-        assertThrows(SQLException.class, () -> query.configureStatement((Throwables.Consumer<PreparedStatement, SQLException>) stmt -> {
-            throw new SQLException("configureStatement failed");
-        }));
-    }
-
-    // configureStatement(BiConsumer<This,Stmt>) — exception path closes (line 4345)
-    @Test
-    public void testConfigStmt_BiConsumer_ThrowsClosesQuery() {
-        assertThrows(SQLException.class, () -> query.configureStatement((Throwables.BiConsumer<TestQuery, PreparedStatement, SQLException>) (q, stmt) -> {
-            throw new SQLException("configureStatement BiConsumer failed");
-        }));
-    }
-
-    @Test
-    public void testConstructorRejectsNullStatement() {
-        final IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, () -> new TestQuery(null));
-
-        assertTrue(thrown.getMessage().contains("stmt"));
     }
 
     // Closed-query state is checked before input-parameter validation on execution methods.
@@ -210,19 +162,25 @@ class AbstractQueryTest extends AbstractQueryTestSupport {
         assertThrows(IllegalStateException.class, () -> query.foreach(String.class, null));
     }
 
+    // Statement settings, batch staging, configuration, and execution retain the query-state check.
     @Test
-    public void testExecutionFailureRemainsPrimaryWhenAutomaticCloseHandlerFails() throws SQLException {
-        final SQLException executionFailure = new SQLException("query failed");
-        final RuntimeException closeFailure = new RuntimeException("close handler failed");
-        when(preparedStatement.executeQuery()).thenThrow(executionFailure);
-        query.onClose(() -> {
-            throw closeFailure;
-        });
+    @Tag("2025")
+    public void testStatementOperations_ClosedQuery_ThrowIllegalState() throws SQLException {
+        query.close();
 
-        final SQLException thrown = assertThrows(SQLException.class, query::queryForBoolean);
+        assertThrows(IllegalStateException.class, () -> query.setFetchSize(100));
+        assertThrows(IllegalStateException.class, () -> query.setMaxRows(10));
+        assertThrows(IllegalStateException.class, () -> query.setLargeMaxRows(10L));
+        assertThrows(IllegalStateException.class, () -> query.setMaxFieldSize(256));
+        assertThrows(IllegalStateException.class, () -> query.setQueryTimeout(5));
+        assertThrows(IllegalStateException.class, () -> query.setFetchDirection(FetchDirection.FORWARD));
+        assertThrows(IllegalStateException.class, () -> query.addBatch());
+        assertThrows(IllegalStateException.class, () -> query.configureStatement(stmt -> stmt.setPoolable(false)));
 
-        assertSame(executionFailure, thrown);
-        assertArrayEquals(new Throwable[] { closeFailure }, thrown.getSuppressed());
+        // Execution methods keep the fail-fast IllegalStateException.
+        assertThrows(IllegalStateException.class, () -> query.exists());
+        assertThrows(IllegalStateException.class, () -> query.update());
+        assertThrows(IllegalStateException.class, () -> query.list());
     }
 
     @Test
@@ -257,255 +215,53 @@ class AbstractQueryTest extends AbstractQueryTestSupport {
         assertNull(registrationFailure.get());
     }
 
+    // -------------------------------------------------------------------------
+    // Batch action & statement configuration
+    // -------------------------------------------------------------------------
+
     @Test
-    public void testResultSetStreamExtractorFailureKeepsReusableDrainFailureSuppressed() throws SQLException {
-        for (final boolean withColumnLabels : new boolean[] { false, true }) {
-            final PreparedStatement statement = Mockito.mock(PreparedStatement.class);
-            final ResultSet rs = Mockito.mock(ResultSet.class);
-            final SQLException extractionFailure = new SQLException("result extraction failed");
-            final SQLException drainFailure = new SQLException("remaining result drain failed");
-            final TestQuery streamQuery = new TestQuery(statement).closeAfterExecution(false);
-            when(statement.execute()).thenReturn(true);
-            when(statement.getResultSet()).thenReturn(rs);
-            when(statement.getMoreResults(Statement.KEEP_CURRENT_RESULT)).thenReturn(false);
-            when(statement.getMoreResults()).thenThrow(drainFailure);
-            when(rs.getMetaData()).thenReturn(Mockito.mock(ResultSetMetaData.class));
-            final Jdbc.ResultExtractor<String> extractor = result -> {
-                throw extractionFailure;
-            };
-            final Jdbc.BiResultExtractor<String> biExtractor = (result, labels) -> {
-                throw extractionFailure;
-            };
+    public void testConfigAddBatchAction() throws SQLException {
+        query.configAddBatchAction((it, stmt) -> stmt.setInt(9, 99));
 
-            try (Stream<String> results = withColumnLabels ? streamQuery.streamAllResultSets(biExtractor) : streamQuery.streamAllResultSets(extractor)) {
-                final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, results::toList);
-                assertSame(extractionFailure, thrown.getCause());
-                assertEquals(1, thrown.getSuppressed().length);
-                assertTrue(thrown.getSuppressed()[0] instanceof UncheckedSQLException);
-                assertSame(drainFailure, thrown.getSuppressed()[0].getCause());
-            }
+        final TestQuery result = query.addBatch();
 
-            verify(rs).close();
-            verify(statement).getMoreResults();
-            verify(statement, never()).close();
-            assertFalse(streamQuery.isClosed);
-        }
+        assertSame(query, result);
+        verify(preparedStatement).setInt(9, 99);
+        verify(preparedStatement, never()).addBatch();
     }
 
     @Test
-    public void testResultSetStreamReadFailureKeepsCloseHandlerFailureSuppressed() throws SQLException {
-        for (final boolean withColumnLabels : new boolean[] { false, true }) {
-            final PreparedStatement statement = Mockito.mock(PreparedStatement.class);
-            final ResultSet rs = Mockito.mock(ResultSet.class);
-            final SQLException readFailure = new SQLException("advancing result sets failed");
-            final IllegalStateException closeFailure = new IllegalStateException("query close handler failed");
-            final TestQuery streamQuery = new TestQuery(statement).onClose(() -> {
-                throw closeFailure;
-            });
-            when(statement.execute()).thenReturn(true);
-            when(statement.getResultSet()).thenReturn(rs);
-            when(statement.getMoreResults(Statement.KEEP_CURRENT_RESULT)).thenThrow(readFailure);
-            when(rs.getMetaData()).thenReturn(Mockito.mock(ResultSetMetaData.class));
+    public void testConfigAddBatchActionRejectsNullAndPreservesClosedStatePrecedence() throws SQLException {
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> query.configAddBatchAction(null));
 
-            try (Stream<String> results = withColumnLabels ? streamQuery.streamAllResultSets((Jdbc.BiResultExtractor<String>) (result, labels) -> "value")
-                    : streamQuery.streamAllResultSets((Jdbc.ResultExtractor<String>) result -> "value")) {
-                final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, results::toList);
-                assertSame(readFailure, thrown.getCause());
-                assertArrayEquals(new Throwable[] { closeFailure }, thrown.getSuppressed());
-            }
+        assertTrue(failure.getMessage().contains("addBatchAction"));
+        assertTrue(query.isClosed);
+        verify(preparedStatement).close();
+        verify(preparedStatement, never()).addBatch();
 
-            verify(rs).close();
-            verify(statement).close();
-            assertTrue(streamQuery.isClosed);
-        }
+        Mockito.clearInvocations(preparedStatement);
+        assertThrows(IllegalStateException.class, () -> query.configAddBatchAction(null));
+        Mockito.verifyNoInteractions(preparedStatement);
     }
 
     @Test
-    public void testResultSetStreamsRejectQueryClosedBeforeTraversal() throws SQLException {
-        for (final boolean closeAfterExecution : new boolean[] { false, true }) {
-            for (final boolean withColumnLabels : new boolean[] { false, true }) {
-                final PreparedStatement statement = Mockito.mock(PreparedStatement.class);
-                final TestQuery streamQuery = new TestQuery(statement).closeAfterExecution(closeAfterExecution);
-                when(statement.getUpdateCount()).thenReturn(-1);
-
-                try (Stream<String> results = withColumnLabels ? streamQuery.streamAllResultSets((Jdbc.BiResultExtractor<String>) (rs, labels) -> "value")
-                        : streamQuery.streamAllResultSets((Jdbc.ResultExtractor<String>) rs -> "value")) {
-                    streamQuery.close();
-
-                    final IllegalStateException failure = assertThrows(IllegalStateException.class, results::toList);
-                    assertTrue(failure.getMessage().contains("already been closed"));
-                }
-
-                verify(statement, never()).execute();
-                verify(statement, never()).getMoreResults();
-                verify(statement).close();
-            }
-        }
+    public void testConfigStmt_Consumer_ThrowsClosesQuery() {
+        assertThrows(SQLException.class, () -> query.configureStatement((Throwables.Consumer<PreparedStatement, SQLException>) stmt -> {
+            throw new SQLException("configureStatement failed");
+        }));
     }
 
     @Test
-    public void testRowStreamCountSkipAndArrayKeepCleanupFailuresSuppressed() throws SQLException {
-        for (int terminalVariant = 0; terminalVariant < 3; terminalVariant++) {
-            final PreparedStatement statement = Mockito.mock(PreparedStatement.class);
-            final ResultSet rs = Mockito.mock(ResultSet.class);
-            final SQLException readFailure = new SQLException("row read failed");
-            final IllegalStateException closeFailure = new IllegalStateException("query close handler failed");
-            final TestQuery streamQuery = new TestQuery(statement).onClose(() -> {
-                throw closeFailure;
-            });
-            when(statement.executeQuery()).thenReturn(rs);
-            when(rs.next()).thenThrow(readFailure);
-            final int operation = terminalVariant;
-
-            try (Stream<String> rows = streamQuery.stream((Jdbc.RowMapper<String>) row -> "value")) {
-                final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, () -> {
-                    switch (operation) {
-                        case 0 -> rows.count();
-                        case 1 -> rows.skip(2).toArray();
-                        default -> rows.toArray(String[]::new);
-                    }
-                });
-
-                assertSame(readFailure, thrown.getCause());
-                assertArrayEquals(new Throwable[] { closeFailure }, thrown.getSuppressed());
-            }
-
-            verify(rs).close();
-            verify(statement).close();
-            assertTrue(streamQuery.isClosed);
-        }
+    public void testConfigStmt_BiConsumer_ThrowsClosesQuery() {
+        assertThrows(SQLException.class, () -> query.configureStatement((Throwables.BiConsumer<TestQuery, PreparedStatement, SQLException>) (q, stmt) -> {
+            throw new SQLException("configureStatement BiConsumer failed");
+        }));
     }
 
-    @Test
-    public void testRowStreamFailuresKeepCleanupSuppressed() throws SQLException {
-        for (final boolean failWhileReading : new boolean[] { false, true }) {
-            for (int mapperVariant = 0; mapperVariant < 4; mapperVariant++) {
-                final PreparedStatement statement = Mockito.mock(PreparedStatement.class);
-                final ResultSet rs = Mockito.mock(ResultSet.class);
-                final SQLException readFailure = new SQLException("row read failed");
-                final IllegalArgumentException mapperFailure = new IllegalArgumentException("row mapping failed");
-                final IllegalStateException closeFailure = new IllegalStateException("query close handler failed");
-                final AtomicInteger closeHandlerCalls = new AtomicInteger();
-                final TestQuery streamQuery = new TestQuery(statement).onClose(() -> {
-                    closeHandlerCalls.incrementAndGet();
-                    throw closeFailure;
-                });
-                when(statement.executeQuery()).thenReturn(rs);
-                when(rs.getMetaData()).thenReturn(Mockito.mock(ResultSetMetaData.class));
+    // -------------------------------------------------------------------------
+    // Statement settings, fetch size/direction/limits tracking & restoration
+    // -------------------------------------------------------------------------
 
-                if (failWhileReading) {
-                    when(rs.next()).thenThrow(readFailure);
-                } else {
-                    when(rs.next()).thenReturn(true, false);
-                }
-
-                final Jdbc.RowMapper<String> rowMapper = row -> {
-                    throw mapperFailure;
-                };
-                final Jdbc.BiRowMapper<String> biRowMapper = (row, labels) -> {
-                    throw mapperFailure;
-                };
-
-                try (Stream<String> rows = switch (mapperVariant) {
-                    case 0 -> streamQuery.stream(rowMapper);
-                    case 1 -> streamQuery.stream(biRowMapper);
-                    case 2 -> streamQuery.stream(row -> true, rowMapper);
-                    default -> streamQuery.stream((row, labels) -> true, biRowMapper);
-                }) {
-                    final RuntimeException thrown = assertThrows(RuntimeException.class, rows::toList);
-                    if (failWhileReading) {
-                        assertTrue(thrown instanceof UncheckedSQLException);
-                        assertSame(readFailure, thrown.getCause());
-                    } else {
-                        assertSame(mapperFailure, thrown);
-                    }
-                    assertArrayEquals(new Throwable[] { closeFailure }, thrown.getSuppressed());
-                }
-
-                verify(rs).close();
-                verify(statement).close();
-                assertEquals(1, closeHandlerCalls.get());
-                assertTrue(streamQuery.isClosed);
-            }
-        }
-    }
-
-    @Test
-    public void testRowStreamsRejectQueryClosedBeforeTraversal() throws SQLException {
-        for (final boolean closeAfterExecution : new boolean[] { false, true }) {
-            for (int mapperVariant = 0; mapperVariant < 4; mapperVariant++) {
-                final PreparedStatement statement = Mockito.mock(PreparedStatement.class);
-                final TestQuery streamQuery = new TestQuery(statement).closeAfterExecution(closeAfterExecution);
-
-                try (Stream<String> rows = switch (mapperVariant) {
-                    case 0 -> streamQuery.stream((Jdbc.RowMapper<String>) rs -> "value");
-                    case 1 -> streamQuery.stream((Jdbc.BiRowMapper<String>) (rs, labels) -> "value");
-                    case 2 -> streamQuery.stream(rs -> true, rs -> "value");
-                    default -> streamQuery.stream((rs, labels) -> true, (rs, labels) -> "value");
-                }) {
-                    streamQuery.close();
-
-                    final IllegalStateException failure = assertThrows(IllegalStateException.class, rows::toList);
-                    assertTrue(failure.getMessage().contains("already been closed"));
-                }
-
-                verify(statement, never()).getFetchDirection();
-                verify(statement, never()).executeQuery();
-                verify(statement).close();
-            }
-        }
-    }
-
-    @Test
-    public void testRowStreamTerminalPathsRemainLazyAndCloseOnce() throws SQLException {
-        for (final boolean closeAfterExecution : new boolean[] { false, true }) {
-            for (int mapperVariant = 0; mapperVariant < 4; mapperVariant++) {
-                for (int terminalVariant = 0; terminalVariant < 4; terminalVariant++) {
-                    final PreparedStatement statement = Mockito.mock(PreparedStatement.class);
-                    final ResultSet rs = Mockito.mock(ResultSet.class);
-                    final AtomicInteger mappedRows = new AtomicInteger();
-                    final AtomicInteger closeHandlerCalls = new AtomicInteger();
-                    final TestQuery streamQuery = new TestQuery(statement).closeAfterExecution(closeAfterExecution).onClose(closeHandlerCalls::incrementAndGet);
-                    when(statement.executeQuery()).thenReturn(rs);
-                    when(rs.next()).thenReturn(true, true, true, false);
-                    when(rs.getMetaData()).thenReturn(Mockito.mock(ResultSetMetaData.class));
-                    final Jdbc.RowMapper<Integer> rowMapper = row -> mappedRows.incrementAndGet();
-                    final Jdbc.BiRowMapper<Integer> biRowMapper = (row, labels) -> mappedRows.incrementAndGet();
-
-                    try (Stream<Integer> rows = switch (mapperVariant) {
-                        case 0 -> streamQuery.stream(rowMapper);
-                        case 1 -> streamQuery.stream(biRowMapper);
-                        case 2 -> streamQuery.stream(row -> true, rowMapper);
-                        default -> streamQuery.stream((row, labels) -> true, biRowMapper);
-                    }) {
-                        Mockito.verifyNoInteractions(statement, rs);
-
-                        switch (terminalVariant) {
-                            case 0 -> assertEquals(3, rows.count());
-                            case 1 -> assertArrayEquals(new Object[] { 3 }, rows.skip(2).toArray());
-                            case 2 -> assertArrayEquals(new Integer[] { 1, 2, 3 }, rows.toArray(Integer[]::new));
-                            default -> assertEquals(0, rows.limit(0).count());
-                        }
-                    }
-
-                    assertEquals(terminalVariant == 3 ? 0 : 3, mappedRows.get());
-                    verify(statement, times(terminalVariant == 3 ? 0 : 1)).executeQuery();
-                    verify(rs, times(terminalVariant == 3 ? 0 : 4)).next();
-                    verify(rs, times(terminalVariant == 3 ? 0 : 1)).close();
-                    verify(statement, times(closeAfterExecution ? 1 : 0)).close();
-                    assertEquals(closeAfterExecution ? 1 : 0, closeHandlerCalls.get());
-                    assertEquals(closeAfterExecution, streamQuery.isClosed);
-                    streamQuery.close();
-                    verify(statement).close();
-                    assertEquals(1, closeHandlerCalls.get());
-                }
-            }
-        }
-    }
-
-    // Regression: the statement-config setters used to leave the query open when the driver failed. In the fluent
-    // idiom `JdbcUtil.prepareQuery(ds, sql).setFetchSize(n)...` the caller never gets the query back, so the statement
-    // (and, for DataSource-based queries, the pooled connection released by the close handler) leaked.
     @Test
     public void testStatementConfigSetters_DriverFailure_ClosesQueryAndRethrows() throws SQLException {
         final List<Throwables.Consumer<TestQuery, Exception>> setterCalls = Arrays.asList( //
@@ -518,7 +274,7 @@ class AbstractQueryTest extends AbstractQueryTestSupport {
                 q -> q.setQueryTimeout(30));
 
         for (int i = 0; i < setterCalls.size(); i++) {
-            final PreparedStatement stmt = Mockito.mock(PreparedStatement.class);
+            final PreparedStatement stmt = mock(PreparedStatement.class);
             final SQLException driverFailure = new SQLException("driver rejected setter " + i);
             doThrow(driverFailure).when(stmt).setFetchDirection(anyInt());
             doThrow(driverFailure).when(stmt).setFetchSize(anyInt());
@@ -541,24 +297,366 @@ class AbstractQueryTest extends AbstractQueryTestSupport {
         }
     }
 
-    // Statement settings, batch staging, configuration, and execution retain the query-state check.
+    @ParameterizedTest(name = "failing call: {0}")
+    @ValueSource(strings = { "addBatch", "setFetchDirection", "setFetchSize", "setMaxFieldSize", "setMaxRows", "setLargeMaxRows", "setQueryTimeout",
+            "configureForLargeResult" })
+    void statementSetter_undeclaredCheckedExceptionClosesQueryAndIsRethrownAsItself(final String failingCall) throws SQLException {
+        final IOException failure = new IOException(failingCall + " failed, undeclared");
+        final Answer<Object> fail = invocation -> {
+            throw failure;
+        };
+        final AtomicInteger connectionReleases = new AtomicInteger();
+        query.onClose(connectionReleases::incrementAndGet);
+
+        switch (failingCall) {
+            case "addBatch" -> doAnswer(fail).when(preparedStatement).addBatch();
+            case "setFetchDirection" -> doAnswer(fail).when(preparedStatement).setFetchDirection(anyInt());
+            case "setFetchSize" -> doAnswer(fail).when(preparedStatement).setFetchSize(anyInt());
+            case "setMaxFieldSize" -> doAnswer(fail).when(preparedStatement).setMaxFieldSize(anyInt());
+            case "setMaxRows" -> doAnswer(fail).when(preparedStatement).setMaxRows(anyInt());
+            case "setLargeMaxRows" -> doAnswer(fail).when(preparedStatement).setLargeMaxRows(anyLong());
+            case "setQueryTimeout" -> doAnswer(fail).when(preparedStatement).setQueryTimeout(anyInt());
+            case "configureForLargeResult" -> when(preparedStatement.getFetchSize()).thenAnswer(fail);
+            default -> throw new AssertionError(failingCall);
+        }
+
+        final Throwable thrown = assertThrows(Throwable.class, () -> {
+            switch (failingCall) {
+                case "addBatch" -> query.addBatch();
+                case "setFetchDirection" -> query.setFetchDirection(FetchDirection.FORWARD);
+                case "setFetchSize" -> query.setFetchSize(500);
+                case "setMaxFieldSize" -> query.setMaxFieldSize(400);
+                case "setMaxRows" -> query.setMaxRows(500);
+                case "setLargeMaxRows" -> query.setLargeMaxRows(500L);
+                case "setQueryTimeout" -> query.setQueryTimeout(60);
+                case "configureForLargeResult" -> query.configureForLargeResult();
+                default -> throw new AssertionError(failingCall);
+            }
+        });
+
+        assertSame(failure, thrown);
+        assertEquals(0, thrown.getSuppressed().length);
+        assertTrue(query.isClosed);
+        assertEquals(1, connectionReleases.get());
+        verify(preparedStatement).close();
+    }
+
+    @ParameterizedTest(name = "failing call: {0}")
+    @ValueSource(strings = { "addBatch", "setMaxRows", "configureForLargeResult" })
+    void statementSetter_sqlExceptionClosesQueryAndIsRethrownAsItself(final String failingCall) throws SQLException {
+        final SQLException failure = new SQLException(failingCall + " failed");
+        final AtomicInteger connectionReleases = new AtomicInteger();
+        query.onClose(connectionReleases::incrementAndGet);
+
+        switch (failingCall) {
+            case "addBatch" -> doThrow(failure).when(preparedStatement).addBatch();
+            case "setMaxRows" -> doThrow(failure).when(preparedStatement).setMaxRows(anyInt());
+            case "configureForLargeResult" -> when(preparedStatement.getFetchSize()).thenThrow(failure);
+            default -> throw new AssertionError(failingCall);
+        }
+
+        final SQLException thrown = assertThrows(SQLException.class, () -> {
+            switch (failingCall) {
+                case "addBatch" -> query.addBatch();
+                case "setMaxRows" -> query.setMaxRows(500);
+                case "configureForLargeResult" -> query.configureForLargeResult();
+                default -> throw new AssertionError(failingCall);
+            }
+        });
+
+        assertSame(failure, thrown);
+        assertTrue(query.isClosed);
+        assertEquals(1, connectionReleases.get());
+    }
+
     @Test
-    @Tag("2025")
-    public void testStatementOperations_ClosedQuery_ThrowIllegalState() throws SQLException {
-        query.close();
+    public void testStatementSettersDoNotReplayRejectedSetterOnCloseAndConfigureForLargeResultRestores() throws SQLException {
+        final PreparedStatement failingDirStmt = mock(PreparedStatement.class);
+        when(failingDirStmt.getFetchDirection()).thenReturn(ResultSet.FETCH_REVERSE);
+        doThrow(new SQLException("direction rejected")).when(failingDirStmt).setFetchDirection(ResultSet.FETCH_FORWARD);
+        final TestQuery failingDirQuery = new TestQuery(failingDirStmt);
+        assertThrows(SQLException.class, () -> failingDirQuery.setFetchDirection(FetchDirection.FORWARD));
+        assertTrue(failingDirQuery.isClosed);
+        verify(failingDirStmt, never()).setFetchDirection(ResultSet.FETCH_REVERSE);
 
-        assertThrows(IllegalStateException.class, () -> query.setFetchSize(100));
-        assertThrows(IllegalStateException.class, () -> query.setMaxRows(10));
-        assertThrows(IllegalStateException.class, () -> query.setLargeMaxRows(10L));
-        assertThrows(IllegalStateException.class, () -> query.setMaxFieldSize(256));
-        assertThrows(IllegalStateException.class, () -> query.setQueryTimeout(5));
-        assertThrows(IllegalStateException.class, () -> query.setFetchDirection(FetchDirection.FORWARD));
-        assertThrows(IllegalStateException.class, () -> query.addBatch());
-        assertThrows(IllegalStateException.class, () -> query.configureStatement(stmt -> stmt.setPoolable(false)));
+        final PreparedStatement failingFetchStmt = mock(PreparedStatement.class);
+        when(failingFetchStmt.getFetchSize()).thenReturn(25);
+        doThrow(new SQLException("fetch size rejected")).when(failingFetchStmt).setFetchSize(-999);
+        final TestQuery failingFetchQuery = new TestQuery(failingFetchStmt);
+        assertThrows(SQLException.class, () -> failingFetchQuery.setFetchSize(-999));
+        assertTrue(failingFetchQuery.isClosed);
+        verify(failingFetchStmt, never()).setFetchSize(25);
 
-        // Execution methods keep the fail-fast IllegalStateException.
-        assertThrows(IllegalStateException.class, () -> query.exists());
-        assertThrows(IllegalStateException.class, () -> query.update());
-        assertThrows(IllegalStateException.class, () -> query.list());
+        // configureForLargeResult preserves negative streaming fetchSize (e.g. MySQL Integer.MIN_VALUE)
+        final PreparedStatement mysqlStreamingStmt = mock(PreparedStatement.class);
+        when(mysqlStreamingStmt.getFetchDirection()).thenReturn(ResultSet.FETCH_UNKNOWN);
+        when(mysqlStreamingStmt.getFetchSize()).thenReturn(Integer.MIN_VALUE);
+        final TestQuery streamingQuery = new TestQuery(mysqlStreamingStmt);
+        streamingQuery.configureForLargeResult();
+        verify(mysqlStreamingStmt, never()).setFetchSize(anyInt());
+        streamingQuery.close();
+        verify(mysqlStreamingStmt).setFetchDirection(ResultSet.FETCH_UNKNOWN);
+
+        // configureForLargeResult upgrades non-negative fetchSize and restores it on close
+        final PreparedStatement pooledStmt = mock(PreparedStatement.class);
+        when(pooledStmt.getFetchDirection()).thenReturn(ResultSet.FETCH_REVERSE);
+        when(pooledStmt.getFetchSize()).thenReturn(10);
+        final TestQuery largeQuery = new TestQuery(pooledStmt);
+        largeQuery.configureForLargeResult();
+        verify(pooledStmt).setFetchDirection(ResultSet.FETCH_FORWARD);
+        verify(pooledStmt).setFetchSize(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET);
+        largeQuery.close();
+        verify(pooledStmt).setFetchDirection(ResultSet.FETCH_REVERSE);
+        verify(pooledStmt).setFetchSize(10);
+    }
+
+    @Test
+    public void testRejectedMaxFieldSizeMaxRowsAndQueryTimeoutAreNotReplayedOnClose() throws SQLException {
+        final PreparedStatement fieldSizeStmt = mock(PreparedStatement.class);
+        final SQLException fieldSizeRejected = new SQLException("max field size rejected");
+        when(fieldSizeStmt.getMaxFieldSize()).thenReturn(77);
+        doThrow(fieldSizeRejected).when(fieldSizeStmt).setMaxFieldSize(-1);
+        final TestQuery fieldSizeQuery = new TestQuery(fieldSizeStmt);
+        assertSame(fieldSizeRejected, assertThrows(SQLException.class, () -> fieldSizeQuery.setMaxFieldSize(-1)));
+        assertTrue(fieldSizeQuery.isClosed);
+        verify(fieldSizeStmt).close();
+        verify(fieldSizeStmt, never()).setMaxFieldSize(77);
+
+        final PreparedStatement maxRowsStmt = mock(PreparedStatement.class);
+        final SQLException maxRowsRejected = new SQLException("max rows rejected");
+        when(maxRowsStmt.getMaxRows()).thenReturn(77);
+        doThrow(maxRowsRejected).when(maxRowsStmt).setMaxRows(-1);
+        final TestQuery maxRowsQuery = new TestQuery(maxRowsStmt);
+        assertSame(maxRowsRejected, assertThrows(SQLException.class, () -> maxRowsQuery.setMaxRows(-1)));
+        assertTrue(maxRowsQuery.isClosed);
+        verify(maxRowsStmt).close();
+        verify(maxRowsStmt, never()).setMaxRows(77);
+        verify(maxRowsStmt, never()).setLargeMaxRows(anyLong());
+
+        final PreparedStatement timeoutStmt = mock(PreparedStatement.class);
+        final SQLException timeoutRejected = new SQLException("query timeout rejected");
+        when(timeoutStmt.getQueryTimeout()).thenReturn(77);
+        doThrow(timeoutRejected).when(timeoutStmt).setQueryTimeout(-1);
+        final TestQuery timeoutQuery = new TestQuery(timeoutStmt);
+        assertSame(timeoutRejected, assertThrows(SQLException.class, () -> timeoutQuery.setQueryTimeout(-1)));
+        assertTrue(timeoutQuery.isClosed);
+        verify(timeoutStmt).close();
+        verify(timeoutStmt, never()).setQueryTimeout(77);
+
+        // Accepted values are restored on close.
+        final PreparedStatement acceptingStmt = mock(PreparedStatement.class);
+        when(acceptingStmt.getMaxFieldSize()).thenReturn(11);
+        when(acceptingStmt.getMaxRows()).thenReturn(22);
+        when(acceptingStmt.getQueryTimeout()).thenReturn(33);
+        final TestQuery acceptingQuery = new TestQuery(acceptingStmt);
+        acceptingQuery.setMaxFieldSize(1).setMaxRows(2).setQueryTimeout(3);
+        acceptingQuery.close();
+        verify(acceptingStmt).setMaxFieldSize(11);
+        verify(acceptingStmt).setMaxRows(22);
+        verify(acceptingStmt).setQueryTimeout(33);
+    }
+
+    @Test
+    public void testRejectedImplicitForwardFetchDirectionIsNotReplayedOnClose() throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final SQLException rejected = new SQLException("fetch direction not supported");
+        when(stmt.getFetchDirection()).thenReturn(ResultSet.FETCH_REVERSE);
+        doThrow(rejected).when(stmt).setFetchDirection(ResultSet.FETCH_FORWARD);
+        final TestQuery autoClosing = new TestQuery(stmt);
+
+        assertSame(rejected, assertThrows(SQLException.class, () -> autoClosing.list((Jdbc.RowMapper<Integer>) rs -> 1)));
+        assertTrue(autoClosing.isClosed);
+        verify(stmt).close();
+        verify(stmt, never()).executeQuery();
+        verify(stmt, never()).setFetchDirection(ResultSet.FETCH_REVERSE);
+
+        final PreparedStatement reusedStmt = mock(PreparedStatement.class);
+        final ResultSet emptyRs = mock(ResultSet.class);
+        when(reusedStmt.getFetchDirection()).thenReturn(ResultSet.FETCH_REVERSE);
+        when(reusedStmt.executeQuery()).thenReturn(emptyRs);
+        doThrow(rejected).doNothing().when(reusedStmt).setFetchDirection(ResultSet.FETCH_FORWARD);
+        final TestQuery reused = new TestQuery(reusedStmt).closeAfterExecution(false);
+
+        assertSame(rejected, assertThrows(SQLException.class, () -> reused.list((Jdbc.RowMapper<Integer>) rs -> 1)));
+        assertFalse(reused.isClosed);
+        assertEquals(List.of(), reused.list((Jdbc.RowMapper<Integer>) rs -> 1));
+        reused.close();
+        verify(reusedStmt, times(1)).setFetchDirection(ResultSet.FETCH_REVERSE);
+    }
+
+    @Tag("integration")
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void restoresLargerFetchSizeAfterRemovingTheTemporaryRowLimit(final boolean largeLimit) throws SQLException {
+        try (Connection connection = DriverManager.getConnection("jdbc:h2:mem:");
+             PreparedStatement physical = connection.prepareStatement("select 1")) {
+            physical.setFetchSize(100);
+            // A pool returns the physical statement to its cache when the logical handle closes.
+            final PreparedStatement pooled = mock(PreparedStatement.class, delegatesTo(physical));
+            doNothing().when(pooled).close();
+            try (PreparedQuery pq = new PreparedQuery(pooled)) {
+                pq.setFetchSize(5);
+                if (largeLimit) {
+                    pq.setLargeMaxRows(10L);
+                } else {
+                    pq.setMaxRows(10);
+                }
+            }
+
+            verify(pooled).close();
+            assertEquals(0, physical.getMaxRows());
+            assertEquals(100, physical.getFetchSize());
+        }
+    }
+
+    @Test
+    void lastLimitDeterminesResetOrderEvenWhenSwitchingLimitSetters() throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        when(stmt.getLargeMaxRows()).thenReturn(20L);
+        when(stmt.getFetchSize()).thenReturn(5);
+
+        try (PreparedQuery pq = new PreparedQuery(stmt)) {
+            pq.setLargeMaxRows(10L).setMaxRows(0).setFetchSize(100);
+        }
+
+        final InOrder order = inOrder(stmt);
+        order.verify(stmt).setFetchSize(5);
+        order.verify(stmt).setLargeMaxRows(20L);
+        order.verify(stmt).close();
+    }
+
+    @Test
+    void optionalFetchSettingsTreatLegacyUnsupportedStatesIndependently() throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        when(stmt.getFetchDirection()).thenThrow(new SQLException("direction unavailable", "HYC00"));
+        when(stmt.getMaxRows()).thenThrow(new SQLException("row limit unavailable", "S1C00"));
+        when(stmt.getFetchSize()).thenReturn(4);
+        try (PreparedQuery pq = new PreparedQuery(stmt)) {
+            pq.configureForLargeResult();
+        }
+        verify(stmt).setFetchSize(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET);
+        verify(stmt).setFetchSize(4);
+        verify(stmt).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "0A000", "0A123", "HYC00", "S1C00" })
+    void unsupportedHintsDoNotRelaxExplicitSettingsOrRequiredStreamingChanges(final String state) throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final SQLException failure = new SQLException("unsupported fetch", state);
+        doThrow(failure).when(stmt).setFetchDirection(ResultSet.FETCH_FORWARD);
+        doThrow(failure).when(stmt).setFetchSize(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET);
+        try (PreparedQuery pq = new PreparedQuery(stmt)) {
+            pq.configureForLargeResult();
+            assertSame(failure, assertThrows(SQLException.class, () -> pq.setFetchSize(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET)));
+        }
+        verify(stmt).close();
+
+        final PreparedStatement streaming = mock(PreparedStatement.class);
+        when(streaming.getFetchSize()).thenReturn(Integer.MIN_VALUE);
+        doThrow(failure).when(streaming).setFetchSize(10);
+        assertSame(failure, assertThrows(SQLException.class, () -> AbstractQuery.applyAutomaticFetchSize(streaming, 10, true, false)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "direction", "size", "limit" })
+    void optionalFetchSettingsPropagateConnectionFailuresAndCloseTheQuery(final String operation) throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final SQLException failure = new SQLException("connection lost", "08006");
+        switch (operation) {
+            case "direction" -> when(stmt.getFetchDirection()).thenThrow(failure);
+            case "size" -> when(stmt.getFetchSize()).thenThrow(failure);
+            case "limit" -> when(stmt.getMaxRows()).thenThrow(failure);
+            default -> throw new AssertionError(operation);
+        }
+        try (PreparedQuery pq = new PreparedQuery(stmt)) {
+            assertSame(failure, assertThrows(SQLException.class, pq::configureForLargeResult));
+            verify(stmt).close();
+        }
+    }
+
+    @Test
+    void largeResultUsesOneFetchSizeReadAndRestoresTheFirstValue() throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        when(stmt.getFetchSize()).thenReturn(7).thenThrow(new SQLException("unexpected second read"));
+        try (PreparedQuery pq = new PreparedQuery(stmt)) {
+            pq.configureForLargeResult().setFetchSize(31);
+        }
+        verify(stmt).getFetchSize();
+        verify(stmt).setFetchSize(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET);
+        verify(stmt).setFetchSize(31);
+        verify(stmt).setFetchSize(7);
+    }
+
+    @Test
+    void largeResultPreservesEarlierSnapshotWhenSizeWasAlreadyChanged() throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        when(stmt.getFetchSize()).thenReturn(7, 19);
+        try (PreparedQuery pq = new PreparedQuery(stmt)) {
+            pq.setFetchSize(19).configureForLargeResult();
+        }
+        verify(stmt).setFetchSize(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET);
+        verify(stmt).setFetchSize(19);
+        verify(stmt).setFetchSize(7);
+    }
+
+    // -------------------------------------------------------------------------
+    // General query execution / predicate / failure precedence checks
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testIfExistsOrElse_BiRowConsumer_OrElseActionRuns() throws SQLException {
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData meta = mock(ResultSetMetaData.class);
+        when(preparedStatement.executeQuery()).thenReturn(rs);
+        when(rs.getMetaData()).thenReturn(meta);
+        when(meta.getColumnCount()).thenReturn(0);
+        when(rs.next()).thenReturn(false);
+
+        final boolean[] called = { false };
+        query.ifExistsOrElse((r, labels) -> {
+        }, () -> called[0] = true);
+
+        assertTrue(called[0]);
+    }
+
+    @Test
+    public void testAllMatch_BiRowFilter_ReturnsFalseWhenRowFails() throws SQLException {
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData meta = mock(ResultSetMetaData.class);
+        when(preparedStatement.executeQuery()).thenReturn(rs);
+        when(rs.getMetaData()).thenReturn(meta);
+        when(meta.getColumnCount()).thenReturn(0);
+        when(rs.next()).thenReturn(true, false);
+
+        final boolean result = query.allMatch((r, labels) -> false);
+
+        assertFalse(result);
+    }
+
+    @Test
+    public void testInsert_NoGeneratedKey_ReturnsEmpty() throws SQLException {
+        final ResultSet generatedKeys = mock(ResultSet.class);
+        when(preparedStatement.getGeneratedKeys()).thenReturn(generatedKeys);
+        when(generatedKeys.next()).thenReturn(false);
+
+        final com.landawn.abacus.util.u.Optional<?> result = query.insert((Jdbc.BiRowMapper<Long>) (rs, cols) -> rs.getLong(1),
+                id -> id == null || (Long) id == 0L);
+        assertTrue(result.isEmpty());
+    }
+
+    @Test
+    public void testExecutionFailureRemainsPrimaryWhenAutomaticCloseHandlerFails() throws SQLException {
+        final SQLException executionFailure = new SQLException("query failed");
+        final RuntimeException closeFailure = new RuntimeException("close handler failed");
+        when(preparedStatement.executeQuery()).thenThrow(executionFailure);
+        query.onClose(() -> {
+            throw closeFailure;
+        });
+
+        final SQLException thrown = assertThrows(SQLException.class, query::queryForBoolean);
+
+        assertSame(executionFailure, thrown);
+        assertArrayEquals(new Throwable[] { closeFailure }, thrown.getSuppressed());
     }
 }

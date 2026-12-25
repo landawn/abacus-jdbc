@@ -8,41 +8,96 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyCollection;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.Closeable;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.Reader;
 import java.sql.Blob;
 import java.sql.Clob;
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.SQLXML;
+import java.sql.Types;
 import java.time.Month;
+import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
+import javax.sql.DataSource;
+
+import org.h2.jdbcx.JdbcDataSource;
+import org.h2.tools.SimpleResultSet;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentMatchers;
 
+import com.landawn.abacus.TestBase;
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.JsonXmlField;
+import com.landawn.abacus.annotation.Table;
+import com.landawn.abacus.annotation.Type;
+import com.landawn.abacus.annotation.Type.Scope;
+import com.landawn.abacus.exception.DuplicateResultException;
+import com.landawn.abacus.jdbc.Jdbc.BiResultExtractor;
+import com.landawn.abacus.jdbc.Jdbc.BiRowMapper;
+import com.landawn.abacus.jdbc.Jdbc.ResultExtractor;
+import com.landawn.abacus.jdbc.annotation.CacheResult;
+import com.landawn.abacus.jdbc.annotation.Query;
+import com.landawn.abacus.jdbc.annotation.SqlFragment;
 import com.landawn.abacus.jdbc.dao.CrudDao;
+import com.landawn.abacus.jdbc.dao.Dao;
+import com.landawn.abacus.jdbc.dao.DaoUtil;
+import com.landawn.abacus.jdbc.dao.ReadOnlyDao;
+import com.landawn.abacus.jdbc.dao.UncheckedDao;
+import com.landawn.abacus.jdbc.dao.UncheckedDaoBase;
+import com.landawn.abacus.jdbc.dao.UncheckedNonUpdateDao;
+import com.landawn.abacus.jdbc.dao.UncheckedReadOnlyDao;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
+import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.Beans;
 import com.landawn.abacus.util.EntityId;
+import com.landawn.abacus.util.Triple;
+import com.landawn.abacus.util.Tuple;
+import com.landawn.abacus.util.Tuple.Tuple2;
+import com.landawn.abacus.util.stream.Stream;
 
-@Tag("base-test")
-class BatchProjectionTest {
+public class BatchProjectionTest extends TestBase {
+    private static final List<String> DELEGATED_IDS = List.of("abc", "ABC");
+    private static final ThreadLocal<AtomicInteger> SCALAR_CALLS = ThreadLocal.withInitial(AtomicInteger::new);
+
     public record Item(@Id byte[] key, @Id int line, String text) {
     }
 
@@ -69,6 +124,18 @@ class BatchProjectionTest {
     public record Document(@Id String id, Blob content) {
     }
 
+    public record LongDocument(@Id long id, Blob content) {
+    }
+
+    interface LongDocumentDao extends CrudDao<LongDocument, Long, LongDocumentDao> {
+    }
+
+    public record Keyed(@Id Object key) {
+    }
+
+    public record Count(int total) {
+    }
+
     public static final class ReadOnlyIdBean {
         @Id
         private final int id = 7;
@@ -87,11 +154,421 @@ class BatchProjectionTest {
         }
     }
 
+    public record ContainerId(@Id Map<String, List<Integer>> id) {
+    }
+
+    public record ObjectId(@Id Object id) {
+    }
+
+    public record CloseableRow(@Id int id, AutoCloseable value) {
+    }
+
+    public record WrapperRow(@Id int id, java.sql.Wrapper value) {
+    }
+
+    public record Materialized(@Id String code, byte[] payload, String xml, String numbers) {
+    }
+
+    @Table(name = "enclosing_docs")
+    public static class Doc {
+        @Id
+        public String code;
+        public Blob content;
+    }
+
+    public interface DocDao extends CrudDao<Doc, String, DocDao> {
+    }
+
+    public interface DelegatingDocDao extends CrudDao<Doc, String, DelegatingDocDao> {
+        ThreadLocal<DocDao> DELEGATE = new ThreadLocal<>();
+
+        @Override
+        default List<Doc> list(final Collection<String> names, final Condition condition) throws SQLException {
+            final Object value = condition.parameters().getFirst();
+            final String code = (String) (value instanceof final DaoUtil.TypedParameter typed ? typed.value() : value);
+            return DELEGATE.get().batchGet(List.of(code), names, 10);
+        }
+    }
+
+    public static final class ClobReaderBean {
+        @Id
+        public Long id;
+        @Type(name = "Clob", scope = Scope.PERSISTENCE)
+        public Reader body;
+    }
+
+    public static final class BlobOptionalStreamBean {
+        @Id
+        public Long id;
+        @Type(name = "Blob", scope = Scope.PERSISTENCE)
+        public Optional<InputStream> data;
+    }
+
+    public static final class BlobListBean {
+        @Id
+        public Long id;
+        @Type(name = "Blob", scope = Scope.PERSISTENCE)
+        public List<Blob> blobs;
+    }
+
+    public static final class BlobArrayBean {
+        @Id
+        public Long id;
+        @Type(name = "Blob", scope = Scope.PERSISTENCE)
+        public Blob[] blobs;
+    }
+
+    public static final class PlainStreamAndMaterializedClobBean {
+        @Id
+        public Long id;
+        public Reader reader;
+        public InputStream stream;
+        @Type(name = "Clob", scope = Scope.PERSISTENCE)
+        public String text;
+    }
+
+    public static final class MovedHandlesBean {
+        @Id
+        public Long id;
+        public Blob original;
+        public Closeable closeable;
+        public List<Reader> readers;
+        public InputStream[] streams;
+        public List<Optional<Blob>> optionalBlobs;
+    }
+
+    interface UncheckedPlainDao extends UncheckedDao<Document, UncheckedPlainDao> {
+    }
+
+    interface UncheckedRoDao extends UncheckedReadOnlyDao<Document, UncheckedRoDao> {
+    }
+
+    interface UncheckedAppendDao extends UncheckedNonUpdateDao<Document, UncheckedAppendDao> {
+    }
+
+    public interface BaseRow {
+    }
+
+    @Table(name = "cache_rows")
+    public static class DelegatedRow implements BaseRow {
+        @Id
+        public String code;
+    }
+
+    public static class OtherEntity {
+        @Id
+        public long id;
+    }
+
+    interface DelegatedLookup {
+        List<DelegatedRow> read(Condition condition) throws SQLException;
+    }
+
+    public interface OuterDelegatedDao extends CrudDao<DelegatedRow, String, OuterDelegatedDao> {
+        ThreadLocal<DelegatedLookup> LOOKUP = new ThreadLocal<>();
+
+        @Override
+        default List<DelegatedRow> list(final Collection<String> names, final Condition condition) throws SQLException {
+            return LOOKUP.get().read(condition);
+        }
+    }
+
+    public interface DelegatedQueries<R> {
+        @Query("SELECT code FROM cache_rows WHERE {condition}")
+        List<R> read(@SqlFragment("condition") Condition condition) throws SQLException;
+
+        @CacheResult(enabled = true)
+        default Optional<R> findOptional(final Condition condition) throws SQLException {
+            return read(condition).stream().findFirst();
+        }
+
+        @CacheResult(enabled = true)
+        default Map<String, List<R>> findMap(final Condition condition) throws SQLException {
+            final Map<String, List<R>> result = new HashMap<>();
+            result.put("rows", read(condition));
+            return result;
+        }
+
+        @CacheResult(enabled = true)
+        default Tuple2<List<R>, Jdbc.OutParamResult> findPair(final Condition condition) throws SQLException {
+            return Tuple.of(read(condition), null);
+        }
+
+        @CacheResult(enabled = true)
+        default Tuple2<String, List<R>> findSecond(final Condition condition) throws SQLException {
+            return Tuple.of("rows", read(condition));
+        }
+
+        @CacheResult(enabled = true)
+        default Map<R, String> findKeys(final Condition condition) throws SQLException {
+            final Map<R, String> result = new HashMap<>();
+            for (final R row : read(condition)) {
+                result.put(row, "row");
+            }
+            return result;
+        }
+    }
+
+    public interface DelegateCacheDao extends ReadOnlyDao<OtherEntity, DelegateCacheDao>, DelegatedQueries<DelegatedRow> {
+        @CacheResult(enabled = true)
+        default List<BaseRow> findBase(final Condition condition) throws SQLException {
+            return new ArrayList<>(read(condition));
+        }
+
+        @CacheResult(enabled = true)
+        default List<Object> findObjects(final Condition condition) throws SQLException {
+            return new ArrayList<>(read(condition));
+        }
+
+        @CacheResult(enabled = true)
+        default Object findScalar() {
+            return SCALAR_CALLS.get().incrementAndGet();
+        }
+    }
+
+    public interface DelegatedProceduresDao extends Dao<OtherEntity, DelegatedProceduresDao> {
+        @Query(value = "{call get_rows(?)}", procedure = true, op = QueryOperation.listAll)
+        List<List<DelegatedRow>> findAll(String key) throws SQLException;
+    }
+
+    // H2 also calls the alias with a null key to discover the result columns.
+    public static ResultSet delegatedCacheRows(final String key) {
+        final SimpleResultSet rows = new SimpleResultSet();
+        rows.addColumn("CODE", Types.VARCHAR, 10, 0);
+        if ("abc".equalsIgnoreCase(key)) {
+            rows.addRow("abc");
+        }
+        return rows;
+    }
+
     private final ItemDao dao = mock(ItemDao.class);
     private final BeanInfo bean = ParserUtil.getBeanInfo(Item.class);
     private final PropInfo key = bean.getPropInfo("key");
     private final PropInfo line = bean.getPropInfo("line");
     private final PropInfo[] ids = { key, line };
+    private final BeanInfo longDocBean = ParserUtil.getBeanInfo(LongDocument.class);
+    private final PropInfo longDocContent = longDocBean.getPropInfo("content");
+
+    private static <T, TD extends UncheckedDaoBase<T, TD>> Class<TD> acceptUncheckedRoot(final UncheckedDaoBase<T, TD> dao) {
+        return dao.targetEntityClass() == null ? null : null;
+    }
+
+    private static JdbcDataSource delegatedDatabase() {
+        final JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:delegated_" + UUID.randomUUID());
+        return ds;
+    }
+
+    private static void populateDelegatedRows(final Connection db) throws SQLException {
+        try (var stmt = db.createStatement()) {
+            stmt.execute("CREATE TABLE cache_rows (code VARCHAR_IGNORECASE(10) PRIMARY KEY)");
+            stmt.execute("INSERT INTO cache_rows VALUES ('abc')");
+        }
+    }
+
+    private static void checkDelegatedAliases(final OuterDelegatedDao outerDao, final DelegatedLookup lookup) throws SQLException {
+        OuterDelegatedDao.LOOKUP.set(lookup);
+        try {
+            assertEquals(1, outerDao.batchGet(DELEGATED_IDS, 1).size());
+            // Warm both delegate entries outside projection capture. Reverse the IDs to avoid
+            // hitting the completed outer batch while reusing the exact same delegated queries.
+            for (final String k : DELEGATED_IDS) {
+                assertEquals(1, outerDao.batchGet(List.of(k), 1).size());
+            }
+            assertEquals(List.of("abc"), outerDao.batchGet(DELEGATED_IDS.reversed(), 1).stream().map(row -> row.code).toList());
+            assertFalse(BatchProjection.isReading(outerDao));
+        } finally {
+            OuterDelegatedDao.LOOKUP.remove();
+        }
+    }
+
+    // ---- Constructor & enclosingIds ----
+
+    @Test
+    void aProjectionWithoutIdsCapturesThoseOfTheNearestProjectionOfTheSameEntity() {
+        final var info = ParserUtil.getBeanInfo(Doc.class);
+        final PropInfo[] docIds = { info.getPropInfo("code") };
+        final Doc doc = new Doc();
+        try (var handles = new BatchProjection.Handles();
+             var alone = new BatchProjection(null, info, new PropInfo[0], handles)) {
+            assertNull(BatchProjection.beginRow(info, docIds, null));
+        }
+        try (var handles = new BatchProjection.Handles();
+             var outer = new BatchProjection(null, info, docIds, handles);
+             var middle = new BatchProjection(null, info, new PropInfo[0], handles);
+             var inner = new BatchProjection(null, info, new PropInfo[0], handles)) {
+            final BatchProjection.Row row = BatchProjection.beginRow(info, docIds, null);
+            row.read(0, "abc");
+            row.finish(doc);
+            assertArrayEquals(new Object[] { "abc" }, outer.idOf(doc));
+        }
+    }
+
+    // Doc has a Blob, so the delegate's single-batch read opens its own projection to track the handle.
+    @Tag("integration")
+    @Test
+    void batchGetRemovesDuplicatesReadThroughANestedSingleBatchGet() throws SQLException {
+        final JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:enclosing_ids_" + UUID.randomUUID());
+        try (var db = ds.getConnection();
+             var stmt = db.createStatement()) {
+            stmt.execute("CREATE TABLE enclosing_docs (code VARCHAR_IGNORECASE(10) PRIMARY KEY, content BLOB)");
+            stmt.execute("INSERT INTO enclosing_docs VALUES ('abc', X'01'), ('def', X'02')");
+
+            DelegatingDocDao.DELEGATE.set(JdbcUtil.createDao(DocDao.class, ds));
+            try {
+                final List<Doc> docs = JdbcUtil.createDao(DelegatingDocDao.class, ds).batchGet(List.of("abc", "ABC", "def"), 1);
+                assertEquals(List.of("abc", "def"), docs.stream().map(doc -> doc.code).toList());
+            } finally {
+                DelegatingDocDao.DELEGATE.remove();
+            }
+        }
+    }
+
+    @Test
+    void nestedScopesWithDifferentIdsDoNotLeakIdArrayToOuter() {
+        final Item item = new Item(new byte[] { 1, 2 }, 7, "x");
+        final BatchProjection outer = new BatchProjection(dao, bean, new PropInfo[] { key, line }, new BatchProjection.Handles());
+        final BatchProjection inner = new BatchProjection(dao, bean, new PropInfo[] { line, key }, new BatchProjection.Handles());
+        try (outer;
+             inner) {
+            final BatchProjection.Row row = BatchProjection.beginRow(bean, new PropInfo[] { line, key }, null);
+            assertNotNull(row);
+            row.read(0, 7);
+            row.read(1, new byte[] { 1, 2 });
+            row.finish(item);
+        }
+
+        assertNull(outer.idOf(item));
+        final Object[] innerIds = inner.idOf(item);
+        assertNotNull(innerIds);
+        assertEquals(7, innerIds[0]);
+    }
+
+    @Test
+    void nestedScopesWithDifferentIdLengthsStayIsolated() {
+        final Item item = new Item(new byte[] { 3 }, 9, "y");
+        final BatchProjection outer = new BatchProjection(dao, bean, new PropInfo[] { key, line }, new BatchProjection.Handles());
+        final BatchProjection inner = new BatchProjection(dao, bean, new PropInfo[] { key }, new BatchProjection.Handles());
+        try (outer;
+             inner) {
+            final BatchProjection.Row row = BatchProjection.beginRow(bean, new PropInfo[] { key }, null);
+            assertNotNull(row);
+            row.read(0, new byte[] { 3 });
+            row.finish(item);
+        }
+
+        assertNull(outer.idOf(item));
+        assertNotNull(inner.idOf(item));
+        assertEquals(1, inner.idOf(item).length);
+    }
+
+    // ---- isReading & containsRows ----
+
+    @Test
+    void inspectingCachedRowsLeavesCurrentAndEnclosingScopesOpen() {
+        final BeanInfo nested = ParserUtil.getBeanInfo(LongItem.class);
+        final Item item = new Item(new byte[] { 1 }, 2, "outer");
+        final LongItem other = new LongItem(3L);
+        try (var outer = new BatchProjection(dao, bean, ids, new BatchProjection.Handles())) {
+            try (var inner = new BatchProjection(null, nested, new PropInfo[] { nested.getPropInfo("id") }, new BatchProjection.Handles())) {
+                assertTrue(BatchProjection.containsRows(List.of(item)));
+                assertTrue(BatchProjection.containsRows(List.of(other)));
+            }
+            assertFalse(BatchProjection.containsRows(other));
+            assertTrue(BatchProjection.containsRows(item));
+        }
+        assertFalse(BatchProjection.containsRows(item));
+    }
+
+    @Test
+    void cacheInspectionDistinguishesAnErasedResultFromKnownRowTypesWithoutConsumingLazyValues() {
+        final LongDocumentDao delegate = mock(LongDocumentDao.class);
+        final LongDocument doc = new LongDocument(1L, null);
+        final Iterable<LongDocument> lazy = () -> {
+            throw new AssertionError("cache inspection must not iterate a lazy source");
+        };
+        try (var handles = new BatchProjection.Handles();
+             var scope = new BatchProjection(null, longDocBean, new PropInfo[0], handles)) {
+            assertFalse(BatchProjection.isReading(delegate, Keyed.class, Set.of(Object.class, Keyed.class)));
+            assertTrue(BatchProjection.isReading(delegate, Keyed.class, Set.of(Record.class)));
+            assertTrue(BatchProjection.containsRows(lazy));
+            assertTrue(BatchProjection.containsRows(Map.of("rows", Tuple.of(doc, 7))));
+            assertTrue(BatchProjection.containsRows(new Object[] { null, Triple.of("left", "middle", Map.entry("key", doc)) }));
+            assertFalse(BatchProjection.containsRows(Map.of("summary", Tuple.of("total", 7))));
+            assertFalse(BatchProjection.containsRows(new Object[] { null, List.of("no rows") }));
+            Object nested = "value";
+            for (int i = 0; i < 40; i++) {
+                nested = List.of(nested);
+            }
+            // Beyond the inspection limit a cache hit cannot safely rule out an embedded row.
+            assertTrue(BatchProjection.containsRows(nested));
+        }
+        assertFalse(BatchProjection.containsRows(lazy));
+    }
+
+    @Test
+    void erasedResultsCanShareContainersOrReferBackToThemselves() {
+        final var info = ParserUtil.getBeanInfo(DelegatedRow.class);
+        final List<Object> cycle = new ArrayList<>();
+        cycle.add(cycle);
+        try (var scope = new BatchProjection(null, info, new PropInfo[] { info.getPropInfo("code") }, new BatchProjection.Handles())) {
+            assertFalse(BatchProjection.containsRows(cycle));
+            assertTrue(BatchProjection.containsRows(Map.of(new DelegatedRow(), "key")));
+            assertTrue(BatchProjection.containsRows(Tuple.of("rows", List.of(new DelegatedRow()))));
+            cycle.add(Map.of("wrapped", Optional.of(new DelegatedRow[] { new DelegatedRow() })));
+            assertTrue(BatchProjection.containsRows(cycle));
+        }
+        assertFalse(BatchProjection.containsRows(cycle));
+    }
+
+    @Tag("integration")
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void wrappedAndBroadResultsAreFreshButUnrelatedScalarsRemainCached(final boolean local) throws SQLException {
+        final JdbcDataSource ds = delegatedDatabase();
+        try (var db = ds.getConnection()) {
+            populateDelegatedRows(db);
+            final OuterDelegatedDao outerDao = JdbcUtil.createDao(OuterDelegatedDao.class, ds);
+            final DelegateCacheDao delegate = JdbcUtil.createDao(DelegateCacheDao.class, ds,
+                    JdbcUtil.DaoCreationOptions.builder().cache(Jdbc.DaoCache.createByMap()).build());
+            final List<DelegatedLookup> lookups = List.of(c -> delegate.findOptional(c).stream().toList(), c -> delegate.findMap(c).get("rows"),
+                    c -> new ArrayList<>(delegate.findKeys(c).keySet()), c -> delegate.findSecond(c)._2, c -> delegate.findPair(c)._1,
+                    c -> delegate.findBase(c).stream().map(DelegatedRow.class::cast).toList(),
+                    c -> delegate.findObjects(c).stream().map(DelegatedRow.class::cast).toList());
+            for (final DelegatedLookup lookup : lookups) {
+                try (var scope = local ? JdbcUtil.openDaoCacheScope() : null) {
+                    final Object cached = delegate.findScalar();
+                    checkDelegatedAliases(outerDao, condition -> {
+                        assertEquals(cached, delegate.findScalar());
+                        return lookup.read(condition);
+                    });
+                }
+            }
+            assertEquals(local ? lookups.size() : 1, SCALAR_CALLS.get().get());
+        } finally {
+            SCALAR_CALLS.remove();
+        }
+    }
+
+    @Tag("integration")
+    @Test
+    void procedureResultSetsUseTheInnermostRowType() throws SQLException {
+        final JdbcDataSource ds = delegatedDatabase();
+        try (var db = ds.getConnection();
+             var stmt = db.createStatement();
+             var scope = JdbcUtil.openDaoCacheScope()) {
+            populateDelegatedRows(db);
+            stmt.execute("CREATE ALIAS get_rows FOR 'com.landawn.abacus.jdbc.BatchProjectionTest.delegatedCacheRows'");
+            final DelegatedProceduresDao procedures = JdbcUtil.createDao(DelegatedProceduresDao.class, ds);
+            checkDelegatedAliases(JdbcUtil.createDao(OuterDelegatedDao.class, ds), condition -> {
+                final Object value = condition.parameters().getFirst();
+                return procedures.findAll((String) (value instanceof final DaoUtil.TypedParameter t ? t.value() : value)).getFirst();
+            });
+        }
+    }
+
+    // ---- idOf & ID capture ----
 
     @Test
     void aReentrantLayoutCannotChangeTheOuterRowsIdOrCountANestedId() {
@@ -177,60 +654,6 @@ class BatchProjectionTest {
     }
 
     @Test
-    void repeatedOutOfOrderAndCrossThreadCloseCannotDisplaceAnotherScope() {
-        final ItemDao other = mock(ItemDao.class);
-        try (var outer = new BatchProjection(dao, bean, ids, new BatchProjection.Handles())) {
-            final BatchProjection inner = new BatchProjection(other, bean, ids, new BatchProjection.Handles());
-            try (inner) {
-                assertThrows(IllegalStateException.class, outer::close);
-                CompletableFuture.runAsync(() -> assertThrows(IllegalStateException.class, inner::close)).join();
-                assertTrue(BatchProjection.isReading(other));
-                assertTrue(BatchProjection.isReading(dao));
-            }
-            try (var next = new BatchProjection(other, bean, ids, new BatchProjection.Handles())) {
-                inner.close();
-                assertTrue(BatchProjection.isReading(other));
-            }
-            assertFalse(BatchProjection.isReading(other));
-        }
-        assertFalse(BatchProjection.isReading(dao));
-    }
-
-    @Test
-    void inspectingCachedRowsLeavesCurrentAndEnclosingScopesOpen() {
-        final BeanInfo nested = ParserUtil.getBeanInfo(LongItem.class);
-        final Item item = new Item(new byte[] { 1 }, 2, "outer");
-        final LongItem other = new LongItem(3L);
-        try (var outer = new BatchProjection(dao, bean, ids, new BatchProjection.Handles())) {
-            try (var inner = new BatchProjection(null, nested, new PropInfo[] { nested.getPropInfo("id") }, new BatchProjection.Handles())) {
-                assertTrue(BatchProjection.containsRows(List.of(item)));
-                assertTrue(BatchProjection.containsRows(List.of(other)));
-            }
-            assertFalse(BatchProjection.containsRows(other));
-            assertTrue(BatchProjection.containsRows(item));
-        }
-        assertFalse(BatchProjection.containsRows(item));
-    }
-
-    @Test
-    void failureRestoresTheOuterScopeAndDoesNotAffectOtherThreads() {
-        final ItemDao other = mock(ItemDao.class);
-        try (var outer = new BatchProjection(dao, bean, ids, new BatchProjection.Handles())) {
-            assertThrows(SQLException.class, () -> {
-                try (var inner = new BatchProjection(other, bean, ids, new BatchProjection.Handles())) {
-                    assertTrue(BatchProjection.isReading(dao));
-                    assertTrue(BatchProjection.isReading(other));
-                    assertFalse(CompletableFuture.supplyAsync(() -> BatchProjection.isReading(dao)).join());
-                    throw new SQLException("failed mapping");
-                }
-            });
-            assertFalse(BatchProjection.isReading(other));
-            assertTrue(BatchProjection.isReading(dao));
-        }
-        assertFalse(BatchProjection.isReading(dao));
-    }
-
-    @Test
     void jsonRawValueIdMatchesSetPropValueInsideAndOutsideScope() throws SQLException {
         final BeanInfo info = ParserUtil.getBeanInfo(JsonRawIdBean.class);
         final Jdbc.BiRowMapper<JsonRawIdBean> mapper = Jdbc.BiRowMapper.builder().get("id", (rs, i) -> Map.of("k", rs.getInt(i))).to(JsonRawIdBean.class);
@@ -294,10 +717,29 @@ class BatchProjectionTest {
         }
     }
 
-    public record ContainerId(@Id Map<String, List<Integer>> id) {
-    }
+    @Test
+    void arrayKeysRetainTheOriginalSetAndBinaryComponentsAcrossNestedReads() {
+        final BeanInfo keyed = ParserUtil.getBeanInfo(Keyed.class);
+        final PropInfo[] fields = { keyed.getPropInfo("key") };
+        final Set<String> labels = new LinkedHashSet<>(List.of("a", "b"));
+        final byte[] bytes = { 5, 7 };
+        final Object[] keyArray = { labels, bytes };
+        try (var handles = new BatchProjection.Handles();
+             var outer = new BatchProjection(null, keyed, fields, handles);
+             var unrelated = new BatchProjection(null, longDocBean, new PropInfo[0], handles);
+             var inner = new BatchProjection(null, keyed, new PropInfo[0], handles)) {
+            final BatchProjection.Row row = BatchProjection.beginRow(keyed, fields, null);
+            final Keyed record = new Keyed(row.read(0, keyArray));
+            row.finish(record);
+            labels.clear();
+            bytes[0] = 0;
+            keyArray[1] = null;
 
-    public record ObjectId(@Id Object id) {
+            assertSame(keyArray, record.key());
+            assertArrayEquals(new Object[] { Set.of("a", "b"), new byte[] { 5, 7 } }, (Object[]) outer.idOf(record)[0]);
+            assertArrayEquals(outer.idOf(record), inner.idOf(record));
+            assertNull(unrelated.idOf(record));
+        }
     }
 
     @Test
@@ -327,10 +769,49 @@ class BatchProjectionTest {
         }
     }
 
-    public record CloseableRow(@Id int id, AutoCloseable value) {
+    @Test
+    void readOnlyIdPropertyStillFailsWithUnsupportedOperationException() throws Exception {
+        Beans.registerPropertyAccessor("id", ReadOnlyIdBean.class.getMethod("getId"));
+        final BeanInfo info = ParserUtil.getBeanInfo(ReadOnlyIdBean.class);
+        final PropInfo idProp = info.getPropInfo("id");
+        assertTrue(idProp.isReadOnlyProperty);
+        final Jdbc.BiRowMapper<ReadOnlyIdBean> mapper = Jdbc.BiRowMapper.builder().getString("id").to(ReadOnlyIdBean.class);
+        try (var connection = DriverManager.getConnection("jdbc:h2:mem:projection_readonly_id");
+             var stmt = connection.createStatement();
+             var scope = new BatchProjection(dao, info, new PropInfo[] { idProp }, new BatchProjection.Handles());
+             var rs = stmt.executeQuery("SELECT 'not-a-number'")) {
+            assertTrue(rs.next());
+            assertThrows(UnsupportedOperationException.class, () -> mapper.apply(rs, List.of("id")));
+        }
     }
 
-    public record WrapperRow(@Id int id, java.sql.Wrapper value) {
+    // ---- mayReadHandles ----
+
+    @Test
+    void unknownProjectionFallsBackToAllPropertiesForHandleTracking() {
+        assertFalse(BatchProjection.mayReadHandles(longDocBean, List.of("id")));
+        assertTrue(BatchProjection.mayReadHandles(longDocBean, List.of("id", "payload_alias")));
+        assertFalse(BatchProjection.mayReadHandles(ParserUtil.getBeanInfo(Count.class), List.of("total_alias")));
+    }
+
+    @Test
+    void mayReadHandlesRecognizesDbTypeStreamsAndContainers() {
+        assertTrue(BatchProjection.mayReadHandles(ParserUtil.getBeanInfo(ClobReaderBean.class)));
+        assertTrue(BatchProjection.mayReadHandles(ParserUtil.getBeanInfo(ClobReaderBean.class), List.of("body")));
+        assertFalse(BatchProjection.mayReadHandles(ParserUtil.getBeanInfo(ClobReaderBean.class), List.of("id")));
+
+        assertTrue(BatchProjection.mayReadHandles(ParserUtil.getBeanInfo(BlobOptionalStreamBean.class)));
+        assertTrue(BatchProjection.mayReadHandles(ParserUtil.getBeanInfo(BlobOptionalStreamBean.class), List.of("data")));
+
+        assertTrue(BatchProjection.mayReadHandles(ParserUtil.getBeanInfo(BlobListBean.class)));
+        assertTrue(BatchProjection.mayReadHandles(ParserUtil.getBeanInfo(BlobListBean.class), List.of("blobs")));
+
+        assertTrue(BatchProjection.mayReadHandles(ParserUtil.getBeanInfo(BlobArrayBean.class)));
+        assertTrue(BatchProjection.mayReadHandles(ParserUtil.getBeanInfo(BlobArrayBean.class), List.of("blobs")));
+
+        final BeanInfo plainInfo = ParserUtil.getBeanInfo(PlainStreamAndMaterializedClobBean.class);
+        assertFalse(BatchProjection.mayReadHandles(plainInfo));
+        assertFalse(BatchProjection.mayReadHandles(plainInfo, List.of("reader", "stream", "text")));
     }
 
     @Test
@@ -354,8 +835,7 @@ class BatchProjectionTest {
         }
     }
 
-    public record Materialized(@Id String code, byte[] payload, String xml, String numbers) {
-    }
+    // ---- Handles (use, capture, deliver, close) ----
 
     @ParameterizedTest
     @ValueSource(strings = { "retained", "discarded", "aborted", "borrowed", "ordinary" })
@@ -402,7 +882,7 @@ class BatchProjectionTest {
                 }
             }
         }
-        final var calls = borrowed ? never() : org.mockito.Mockito.times(1);
+        final var calls = borrowed ? never() : times(1);
         verify(text, calls).free();
         verify(binary, calls).free();
         verify(xml, calls).free();
@@ -447,8 +927,39 @@ class BatchProjectionTest {
                 assertSame(read, failure.getCause());
                 assertArrayEquals(borrowed ? new Throwable[0] : new Throwable[] { free }, failure.getSuppressed());
             }
-            verify(xml, borrowed ? never() : org.mockito.Mockito.times(1)).free();
+            verify(xml, borrowed ? never() : times(1)).free();
         }
+    }
+
+    @Test
+    void handlesUseReleasesAfterAFailedReadAndPrefersAVmError() throws SQLException {
+        for (final boolean vmError : new boolean[] { false, true }) {
+            final BeanInfo docBean = ParserUtil.getBeanInfo(Document.class);
+            final Blob blob = mock(Blob.class);
+            final Throwable releaseFailure = vmError ? new InternalError("release") : new SQLException("release");
+            doThrow(releaseFailure).when(blob).free();
+            final SQLException readFailure = new SQLException("read");
+
+            final Throwable thrown = assertThrows(Throwable.class, () -> BatchProjection.Handles.use(handles -> {
+                try (var scope = new BatchProjection(mock(ItemDao.class), docBean, new PropInfo[] { docBean.getPropInfo("id") }, handles)) {
+                    final BatchProjection.Row row = BatchProjection.beginRow(docBean, new PropInfo[] { docBean.getPropInfo("content") }, null);
+                    row.read(0, blob);
+                    final Document doc = new Document("a", blob);
+                    row.finish(doc);
+                    handles.capture(scope, List.of(doc));
+                }
+                throw readFailure;
+            }));
+
+            assertSame(vmError ? releaseFailure : readFailure, thrown);
+            verify(blob, times(1)).free();
+        }
+    }
+
+    @Test
+    void handlesCaptureRejectsNullRowsList() {
+        final BatchProjection.Handles handles = new BatchProjection.Handles();
+        assertThrows(NullPointerException.class, () -> handles.capture(null, null));
     }
 
     @Test
@@ -487,6 +998,89 @@ class BatchProjectionTest {
         verify(shared, never()).free();
         verify(borrowed, never()).free();
         verify(unrelated, never()).free();
+    }
+
+    @Test
+    void handlesDeliverRetainsMovedHandlesInCloseableStreamAndHolderContainers() throws SQLException, IOException {
+        final BeanInfo info = ParserUtil.getBeanInfo(MovedHandlesBean.class);
+        final PropInfo idProp = info.getPropInfo("id");
+        final PropInfo originalProp = info.getPropInfo("original");
+
+        final Reader retainedReader = mock(Reader.class);
+        final InputStream retainedStream = mock(InputStream.class);
+        final Closeable retainedCloseable = mock(Closeable.class);
+        final Blob retainedOptionalBlob = mock(Blob.class);
+        final Blob discardedBlob = mock(Blob.class);
+
+        final MovedHandlesBean kept = new MovedHandlesBean();
+        kept.id = 1L;
+        kept.closeable = retainedCloseable;
+        kept.readers = List.of(retainedReader);
+        kept.streams = new InputStream[] { retainedStream };
+        kept.optionalBlobs = List.of(Optional.of(retainedOptionalBlob));
+
+        final MovedHandlesBean dropped = new MovedHandlesBean();
+        dropped.id = 2L;
+        dropped.original = discardedBlob;
+
+        final BatchProjection.Handles handles = new BatchProjection.Handles();
+        try (BatchProjection scope = new BatchProjection(dao, info, new PropInfo[] { idProp }, new BatchProjection.Handles())) {
+            final PropInfo[] layout = { idProp, originalProp };
+            final BatchProjection.Row r1 = BatchProjection.beginRow(info, layout, null);
+            assertNotNull(r1);
+            r1.read(0, 1L);
+            r1.handle(originalProp, retainedCloseable, true);
+            r1.handle(originalProp, retainedReader, true);
+            r1.handle(originalProp, retainedStream, true);
+            r1.handle(originalProp, retainedOptionalBlob, true);
+            r1.finish(kept);
+
+            final BatchProjection.Row r2 = BatchProjection.beginRow(info, layout, null);
+            assertNotNull(r2);
+            r2.read(0, 2L);
+            r2.read(1, discardedBlob);
+            r2.finish(dropped);
+
+            handles.capture(scope, List.of(kept, dropped));
+        }
+
+        handles.deliver(List.of(kept));
+
+        verify(retainedCloseable, never()).close();
+        verify(retainedReader, never()).close();
+        verify(retainedStream, never()).close();
+        verify(retainedOptionalBlob, never()).free();
+        verify(discardedBlob, times(1)).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void deliveryReleasesALocatorOnlyWhenItCanVerifyThatTheRowDroppedIt(final boolean readable) throws SQLException {
+        final Blob locator = mock(Blob.class);
+        final LongDocument doc = new LongDocument(1L, locator);
+        final List<LongDocument> delivered = new AbstractList<>() {
+            @Override
+            public LongDocument get(final int index) {
+                if (!readable) {
+                    throw new IllegalStateException("delivery view unavailable");
+                }
+                return new LongDocument(doc.id(), null);
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+        try (var handles = new BatchProjection.Handles();
+             var scope = new BatchProjection(null, longDocBean, new PropInfo[0], handles)) {
+            final BatchProjection.Row row = BatchProjection.beginRow(longDocBean, new PropInfo[] { longDocContent }, null);
+            row.handle(longDocContent, locator, true);
+            row.finish(doc);
+            handles.capture(scope, List.of(doc));
+            handles.deliver(delivered, true);
+        }
+        verify(locator, readable ? times(1) : never()).free();
     }
 
     @Test
@@ -535,19 +1129,453 @@ class BatchProjectionTest {
         verify(document.content()).free();
     }
 
+    // ---- close ----
+
     @Test
-    void readOnlyIdPropertyStillFailsWithUnsupportedOperationException() throws Exception {
-        Beans.registerPropertyAccessor("id", ReadOnlyIdBean.class.getMethod("getId"));
-        final BeanInfo info = ParserUtil.getBeanInfo(ReadOnlyIdBean.class);
-        final PropInfo idProp = info.getPropInfo("id");
-        assertTrue(idProp.isReadOnlyProperty);
-        final Jdbc.BiRowMapper<ReadOnlyIdBean> mapper = Jdbc.BiRowMapper.builder().getString("id").to(ReadOnlyIdBean.class);
-        try (var connection = DriverManager.getConnection("jdbc:h2:mem:projection_readonly_id");
-             var stmt = connection.createStatement();
-             var scope = new BatchProjection(dao, info, new PropInfo[] { idProp }, new BatchProjection.Handles());
-             var rs = stmt.executeQuery("SELECT 'not-a-number'")) {
-            assertTrue(rs.next());
-            assertThrows(UnsupportedOperationException.class, () -> mapper.apply(rs, List.of("id")));
+    void repeatedOutOfOrderAndCrossThreadCloseCannotDisplaceAnotherScope() {
+        final ItemDao other = mock(ItemDao.class);
+        try (var outer = new BatchProjection(dao, bean, ids, new BatchProjection.Handles())) {
+            final BatchProjection inner = new BatchProjection(other, bean, ids, new BatchProjection.Handles());
+            try (inner) {
+                assertThrows(IllegalStateException.class, outer::close);
+                CompletableFuture.runAsync(() -> assertThrows(IllegalStateException.class, inner::close)).join();
+                assertTrue(BatchProjection.isReading(other));
+                assertTrue(BatchProjection.isReading(dao));
+            }
+            try (var next = new BatchProjection(other, bean, ids, new BatchProjection.Handles())) {
+                inner.close();
+                assertTrue(BatchProjection.isReading(other));
+            }
+            assertFalse(BatchProjection.isReading(other));
         }
+        assertFalse(BatchProjection.isReading(dao));
+    }
+
+    @Test
+    void failureRestoresTheOuterScopeAndDoesNotAffectOtherThreads() {
+        final ItemDao other = mock(ItemDao.class);
+        try (var outer = new BatchProjection(dao, bean, ids, new BatchProjection.Handles())) {
+            assertThrows(SQLException.class, () -> {
+                try (var inner = new BatchProjection(other, bean, ids, new BatchProjection.Handles())) {
+                    assertTrue(BatchProjection.isReading(dao));
+                    assertTrue(BatchProjection.isReading(other));
+                    assertFalse(CompletableFuture.supplyAsync(() -> BatchProjection.isReading(dao)).join());
+                    throw new SQLException("failed mapping");
+                }
+            });
+            assertFalse(BatchProjection.isReading(other));
+            assertTrue(BatchProjection.isReading(dao));
+        }
+        assertFalse(BatchProjection.isReading(dao));
+    }
+
+    // ---- beginRow, ReadScope & Row ----
+
+    @Test
+    void idLessProjectionStillTracksAndFreesHandles() throws SQLException {
+        final BeanInfo docBean = ParserUtil.getBeanInfo(Document.class);
+        final PropInfo idProp = docBean.getPropInfo("id");
+        final PropInfo contentProp = docBean.getPropInfo("content");
+        final Blob blob = mock(Blob.class);
+        final Document doc = new Document(null, blob);
+
+        final BatchProjection scope = new BatchProjection(dao, docBean, new PropInfo[] { idProp }, new BatchProjection.Handles());
+        try (BatchProjection.Handles handles = new BatchProjection.Handles()) {
+            try (scope) {
+                final BatchProjection.Row row = BatchProjection.beginRow(docBean, new PropInfo[] { contentProp }, null);
+                assertNotNull(row);
+                assertSame(blob, row.read(0, blob));
+                row.finish(doc);
+                handles.capture(scope, List.of(doc));
+            }
+            assertNull(scope.idOf(doc));
+        }
+
+        verify(blob, times(1)).free();
+    }
+
+    @Test
+    void nestedCollectionFailureReleasesOnlyItsOwnRowsAndRestoresTheParentCursor() throws SQLException {
+        final ResultSet parent = mock(ResultSet.class);
+        final ResultSet child = mock(ResultSet.class);
+        final Blob discarded = mock(Blob.class);
+        final Blob delivered = mock(Blob.class);
+        try (var handles = new BatchProjection.Handles();
+             var scope = new BatchProjection(null, longDocBean, new PropInfo[0], handles)) {
+            final BatchProjection.ReadScope outer = BatchProjection.beginRead(parent);
+            assertNull(BatchProjection.beginCollection(parent));
+            final BatchProjection.ReadScope inner = BatchProjection.beginCollection(child);
+            assertNotNull(inner);
+            final BatchProjection.Row incomplete = BatchProjection.beginRow(longDocBean, new PropInfo[] { longDocContent }, null);
+            incomplete.read(0, discarded);
+            incomplete.abort();
+            inner.finish(new SQLException("failed to read the next column"));
+            inner.finish(null);
+            assertNull(BatchProjection.beginCollection(parent));
+
+            final BatchProjection.Row valid = BatchProjection.beginRow(longDocBean, new PropInfo[] { longDocContent }, null);
+            final LongDocument result = new LongDocument(5L, (Blob) valid.read(0, delivered));
+            valid.finish(result);
+            outer.finish(null);
+            handles.capture(scope, List.of(result));
+            handles.deliver(List.of(result));
+        }
+
+        verify(discarded).free();
+        verify(delivered, never()).free();
+        assertNull(BatchProjection.beginCollection(parent));
+    }
+
+    @Test
+    void abortedDirectMapperReleasesOnlyHandlesStillOwnedByTheRow() throws SQLException {
+        final Blob owned = mock(Blob.class);
+        final Blob borrowed = mock(Blob.class);
+        final Blob transferred = mock(Blob.class);
+        try (var handles = new BatchProjection.Handles();
+             var scope = new BatchProjection(null, longDocBean, new PropInfo[0], handles)) {
+            final BatchProjection.Row row = BatchProjection.beginRow(longDocBean, new PropInfo[] { longDocContent }, null);
+            row.handle(longDocContent, owned, true);
+            row.handle(longDocContent, borrowed, false);
+            row.handle(longDocContent, transferred, true);
+            row.untrack(transferred);
+            row.abort();
+            row.abort();
+            verify(owned, never()).free();
+        }
+
+        verify(owned).free();
+        verify(borrowed, never()).free();
+        verify(transferred, never()).free();
+    }
+
+    // ---- Refresh, batchRefresh, batchGet & nested ReadScope handle ownership ----
+
+    @Table(name = "bp_blob_entity")
+    public static class RefreshBlobEntity {
+        @Id
+        public long id;
+        public String name;
+        public Blob payload;
+    }
+
+    public interface RefreshBlobDao extends CrudDao<RefreshBlobEntity, Long, RefreshBlobDao> {
+    }
+
+    private static final List<String> DIRECT_LABELS = List.of("id", "payload", "name");
+
+    private static DataSource mockRefreshBlobDataSource(final Blob blob1, final boolean failOnSecondNext, final boolean failMidRow, final boolean duplicateRow)
+            throws SQLException {
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        final DatabaseMetaData dbmd = mock(DatabaseMetaData.class);
+        final PreparedStatement ps = mock(PreparedStatement.class);
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData rsmd = mock(ResultSetMetaData.class);
+
+        when(ds.getConnection()).thenReturn(conn);
+        when(conn.getMetaData()).thenReturn(dbmd);
+        when(dbmd.getDatabaseProductName()).thenReturn("H2");
+        when(conn.prepareStatement(anyString())).thenReturn(ps);
+        when(ps.executeQuery()).thenReturn(rs);
+        when(rs.getMetaData()).thenReturn(rsmd);
+        when(rsmd.getColumnCount()).thenReturn(3);
+        when(rsmd.getColumnLabel(1)).thenReturn("id");
+        when(rsmd.getColumnLabel(2)).thenReturn("payload");
+        when(rsmd.getColumnLabel(3)).thenReturn("name");
+        when(rs.getLong(1)).thenReturn(1L);
+        when(rs.getBlob(2)).thenReturn(blob1);
+        if (failMidRow) {
+            when(rs.getString(3)).thenThrow(new SQLException("mid-row column boom"));
+        } else {
+            when(rs.getString(3)).thenReturn("updated");
+        }
+
+        if (failOnSecondNext) {
+            when(rs.next()).thenReturn(true).thenThrow(new SQLException("second next boom"));
+        } else if (duplicateRow) {
+            when(rs.next()).thenReturn(true, true, false);
+        } else {
+            when(rs.next()).thenReturn(true, false);
+        }
+        return ds;
+    }
+
+    private static RefreshBlobDao directRefreshDao() {
+        final RefreshBlobDao dao = mock(RefreshBlobDao.class, CALLS_REAL_METHODS);
+        doReturn(RefreshBlobEntity.class).when(dao).targetEntityClass();
+        return dao;
+    }
+
+    private static RefreshBlobEntity refreshBlobTarget() {
+        final RefreshBlobEntity target = new RefreshBlobEntity();
+        target.id = 1L;
+        return target;
+    }
+
+    private static ResultSet directRefreshRows(final Blob blob, final boolean fail) throws SQLException {
+        final ResultSet rs = mock(ResultSet.class);
+        when(rs.next()).thenReturn(true, false);
+        when(rs.getLong(1)).thenReturn(1L);
+        when(rs.getBlob(2)).thenReturn(blob);
+        if (fail) {
+            when(rs.getString(3)).thenThrow(new SQLException("partial row"));
+        }
+        return rs;
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void refreshAndBatchRefreshFreeUnrequestedHandlesFetchedByOverride() throws SQLException {
+        final Blob extraSingleBlob = mock(Blob.class);
+        final DataSource ds1 = mockRefreshBlobDataSource(extraSingleBlob, false, false, false);
+        final RefreshBlobDao realDao1 = JdbcUtil.createDao(RefreshBlobDao.class, ds1);
+        final RefreshBlobDao spyDao1 = mock(RefreshBlobDao.class, CALLS_REAL_METHODS);
+        doReturn(RefreshBlobEntity.class).when(spyDao1).targetEntityClass();
+        doReturn(ds1).when(spyDao1).dataSource();
+        doAnswer(inv -> realDao1.getOrNull(inv.getArgument(0), List.of("id", "payload", "name"))).when(spyDao1).getOrNull(any(Long.class), anyCollection());
+
+        final RefreshBlobEntity target1 = new RefreshBlobEntity();
+        target1.id = 1L;
+        target1.name = "old";
+        assertTrue(spyDao1.refresh(target1, List.of("name")));
+        assertEquals("updated", target1.name);
+        assertNull(target1.payload);
+        verify(extraSingleBlob, times(1)).free();
+
+        final Blob extraBatchBlob = mock(Blob.class);
+        final DataSource ds2 = mockRefreshBlobDataSource(extraBatchBlob, false, false, false);
+        final RefreshBlobDao realDao2 = JdbcUtil.createDao(RefreshBlobDao.class, ds2);
+        final RefreshBlobDao spyDao2 = mock(RefreshBlobDao.class, CALLS_REAL_METHODS);
+        doReturn(RefreshBlobEntity.class).when(spyDao2).targetEntityClass();
+        doReturn(ds2).when(spyDao2).dataSource();
+        doAnswer(inv -> realDao2.list(List.of("id", "payload", "name"), inv.getArgument(1))).when(spyDao2)
+                .list(ArgumentMatchers.<Collection<String>> any(), any(Condition.class));
+
+        final RefreshBlobEntity target2 = new RefreshBlobEntity();
+        target2.id = 1L;
+        target2.name = "old";
+        assertEquals(1, spyDao2.batchRefresh(List.of(target2), List.of("name"), 10));
+        assertEquals("updated", target2.name);
+        assertNull(target2.payload);
+        verify(extraBatchBlob, times(1)).free();
+    }
+
+    @Test
+    void batchGetRefreshAndBatchRefreshFreeHandlesOnMidCursorAndMidRowFailure() throws SQLException {
+        final Blob batchRefreshBlob = mock(Blob.class);
+        final RefreshBlobDao dao1 = JdbcUtil.createDao(RefreshBlobDao.class, mockRefreshBlobDataSource(batchRefreshBlob, true, false, false));
+        final RefreshBlobEntity e1 = new RefreshBlobEntity();
+        e1.id = 1L;
+        final RefreshBlobEntity e2 = new RefreshBlobEntity();
+        e2.id = 2L;
+        assertThrows(SQLException.class, () -> dao1.batchRefresh(List.of(e1, e2), List.of("name", "payload"), 10));
+        verify(batchRefreshBlob, times(1)).free();
+
+        final Blob batchGetBlob = mock(Blob.class);
+        final RefreshBlobDao dao2 = JdbcUtil.createDao(RefreshBlobDao.class, mockRefreshBlobDataSource(batchGetBlob, true, false, false));
+        assertThrows(SQLException.class, () -> dao2.batchGet(List.of(1L, 2L), List.of("id", "name", "payload"), 10));
+        verify(batchGetBlob, times(1)).free();
+
+        final Blob refreshDupBlob = mock(Blob.class);
+        final RefreshBlobDao dao3 = JdbcUtil.createDao(RefreshBlobDao.class, mockRefreshBlobDataSource(refreshDupBlob, false, false, true));
+        final RefreshBlobEntity e3 = new RefreshBlobEntity();
+        e3.id = 1L;
+        assertThrows(DuplicateResultException.class, () -> dao3.refresh(e3, List.of("name", "payload")));
+        verify(refreshDupBlob, times(1)).free();
+
+        final Blob midRowBlob = mock(Blob.class);
+        final RefreshBlobDao dao4 = JdbcUtil.createDao(RefreshBlobDao.class, mockRefreshBlobDataSource(midRowBlob, false, true, false));
+        final RefreshBlobEntity e4 = new RefreshBlobEntity();
+        e4.id = 1L;
+        assertThrows(SQLException.class, () -> dao4.batchRefresh(List.of(e4), List.of("name", "payload"), 10));
+        verify(midRowBlob, times(1)).free();
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void nestedRefreshSuccessDoesNotHaveDeliveredBlobFreedWhenEnclosingBatchRefreshFails() throws SQLException {
+        final Blob innerBlob = mock(Blob.class);
+        final Blob outerBlob = mock(Blob.class);
+        final DataSource innerDs = mockRefreshBlobDataSource(innerBlob, false, false, false);
+        final DataSource outerDs = mockRefreshBlobDataSource(outerBlob, true, false, false);
+        final RefreshBlobDao innerDao = JdbcUtil.createDao(RefreshBlobDao.class, innerDs);
+        final RefreshBlobDao outerRealDao = JdbcUtil.createDao(RefreshBlobDao.class, outerDs);
+
+        final RefreshBlobEntity innerTarget = new RefreshBlobEntity();
+        innerTarget.id = 1L;
+
+        final RefreshBlobDao outerSpyDao = mock(RefreshBlobDao.class, CALLS_REAL_METHODS);
+        doReturn(RefreshBlobEntity.class).when(outerSpyDao).targetEntityClass();
+        doReturn(outerDs).when(outerSpyDao).dataSource();
+        doAnswer(inv -> {
+            assertTrue(innerDao.refresh(innerTarget, List.of("payload")));
+            final Collection<String> sel = inv.getArgument(0);
+            final Condition cond = inv.getArgument(1);
+            return outerRealDao.list(sel, cond);
+        }).when(outerSpyDao).list(ArgumentMatchers.<Collection<String>> any(), any(Condition.class));
+
+        final RefreshBlobEntity outerTarget = new RefreshBlobEntity();
+        outerTarget.id = 1L;
+        assertThrows(SQLException.class, () -> outerSpyDao.batchRefresh(List.of(outerTarget), List.of("name", "payload"), 10));
+
+        assertSame(innerBlob, innerTarget.payload);
+        verify(innerBlob, never()).free();
+        verify(outerBlob, times(1)).free();
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void simultaneousNestedAndEnclosingBatchFailuresFreeBlobOnlyOnce() throws SQLException {
+        final Blob innerBlob = mock(Blob.class);
+        final DataSource innerDs = mockRefreshBlobDataSource(innerBlob, false, false, true);
+        final RefreshBlobDao innerDao = JdbcUtil.createDao(RefreshBlobDao.class, innerDs);
+
+        final RefreshBlobDao outerSpyDao = mock(RefreshBlobDao.class, CALLS_REAL_METHODS);
+        doReturn(RefreshBlobEntity.class).when(outerSpyDao).targetEntityClass();
+        doReturn(innerDs).when(outerSpyDao).dataSource();
+        doAnswer(inv -> {
+            final RefreshBlobEntity nestedTarget = new RefreshBlobEntity();
+            nestedTarget.id = 1L;
+            innerDao.refresh(nestedTarget, List.of("name", "payload"));
+            return List.of();
+        }).when(outerSpyDao).list(ArgumentMatchers.<Collection<String>> any(), any(Condition.class));
+
+        final RefreshBlobEntity outerTarget = new RefreshBlobEntity();
+        outerTarget.id = 1L;
+        assertThrows(DuplicateResultException.class, () -> outerSpyDao.batchRefresh(List.of(outerTarget), List.of("name", "payload"), 10));
+
+        verify(innerBlob, times(1)).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "partial", "refresh", "batchRefresh", "batchGet", "nested" })
+    @SuppressWarnings("deprecation")
+    void directMapperFailureReleasesOwnedHandlesOnce(final String mode) throws SQLException {
+        final Blob blob = mock(Blob.class);
+        final ResultSet rs = directRefreshRows(blob, "partial".equals(mode));
+        final RefreshBlobDao dao = directRefreshDao();
+        final RefreshBlobEntity target = refreshBlobTarget();
+        final BiRowMapper<RefreshBlobEntity> mapper = BiRowMapper.to(RefreshBlobEntity.class);
+        doAnswer(inv -> {
+            mapper.apply(rs, DIRECT_LABELS);
+            throw new SQLException("override failed");
+        }).when(dao).getOrNull(ArgumentMatchers.anyLong(), anyCollection());
+        doAnswer(inv -> {
+            if ("nested".equals(mode)) {
+                dao.refresh(target, DIRECT_LABELS);
+            } else {
+                mapper.apply(rs, DIRECT_LABELS);
+            }
+            throw new SQLException("override failed");
+        }).when(dao).list(ArgumentMatchers.<Collection<String>> any(), any(Condition.class));
+
+        final SQLException failure = assertThrows(SQLException.class, () -> {
+            switch (mode) {
+                case "partial", "refresh" -> dao.refresh(target, DIRECT_LABELS);
+                case "batchGet" -> dao.batchGet(List.of(1L), DIRECT_LABELS, 1);
+                default -> dao.batchRefresh(List.of(target), DIRECT_LABELS, 1);
+            }
+        });
+        assertEquals("partial".equals(mode) ? "partial row" : "override failed", failure.getMessage());
+        verify(blob).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    @SuppressWarnings("deprecation")
+    void independentCollectorInsideBatchQuery(final boolean nestedFailure) throws SQLException {
+        final Blob blob = mock(Blob.class);
+        final ResultSet nestedRows = directRefreshRows(blob, nestedFailure);
+        final Blob outerBlob = mock(Blob.class);
+        final DataSource ds = mockRefreshBlobDataSource(outerBlob, false, false, false);
+        final RefreshBlobDao outer = directRefreshDao();
+        final RefreshBlobDao inner = directRefreshDao();
+        final RefreshBlobEntity target = refreshBlobTarget();
+        final AtomicReference<RefreshBlobEntity> delivered = new AtomicReference<>();
+        final BiResultExtractor<List<RefreshBlobEntity>> extractor = BiResultExtractor.toList(RefreshBlobEntity.class);
+        doAnswer(inv -> extractor.apply(nestedRows, DIRECT_LABELS).getFirst()).when(inner).getOrNull(ArgumentMatchers.anyLong(), anyCollection());
+        doAnswer(inv -> JdbcUtil.prepareQuery(ds, "SELECT id FROM bp_blob_entity").query((ResultExtractor<List<RefreshBlobEntity>>) rs -> {
+            if (nestedFailure) {
+                inner.refresh(target, DIRECT_LABELS);
+            } else {
+                delivered.set(extractor.apply(nestedRows, DIRECT_LABELS).getFirst());
+            }
+            assertTrue(rs.next());
+            BiRowMapper.to(RefreshBlobEntity.class).apply(rs, DIRECT_LABELS);
+            throw new SQLException("outer read");
+        })).when(outer).list(ArgumentMatchers.<Collection<String>> any(), any(Condition.class));
+
+        final SQLException failure = assertThrows(SQLException.class, () -> outer.batchRefresh(List.of(target), DIRECT_LABELS, 1));
+        if (nestedFailure) {
+            assertEquals("partial row", failure.getMessage());
+            verify(blob).free();
+        } else {
+            assertEquals("outer read", failure.getMessage());
+            assertSame(blob, delivered.get().payload);
+            verify(blob, never()).free();
+            verify(outerBlob).free();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void failedOverrideDoesNotReclaimStreamRowsOrBorrowedHandles() throws SQLException {
+        final Blob streamed = mock(Blob.class);
+        final Blob borrowed = mock(Blob.class);
+        final ResultSet streamRows = directRefreshRows(streamed, false);
+        final ResultSet direct = directRefreshRows(borrowed, false);
+        final RefreshBlobDao dao = directRefreshDao();
+        final AtomicReference<RefreshBlobEntity> delivered = new AtomicReference<>();
+        final BiRowMapper<RefreshBlobEntity> ownedMapper = BiRowMapper.to(RefreshBlobEntity.class);
+        final BiRowMapper<RefreshBlobEntity> borrowingMapper = BiRowMapper.builder().get("payload", (rs, i) -> borrowed).to(RefreshBlobEntity.class);
+        doAnswer(inv -> {
+            try (Stream<RefreshBlobEntity> rows = JdbcUtil.stream(streamRows, rs -> ownedMapper.apply(rs, DIRECT_LABELS))) {
+                delivered.set(Stream.iteratorWithoutCloseWarning(rows).next());
+            }
+            assertSame(borrowed, borrowingMapper.apply(direct, DIRECT_LABELS).payload);
+            throw new SQLException("override failed");
+        }).when(dao).getOrNull(ArgumentMatchers.anyLong(), anyCollection());
+
+        assertEquals("override failed", assertThrows(SQLException.class, () -> dao.refresh(refreshBlobTarget(), DIRECT_LABELS)).getMessage());
+        assertSame(streamed, delivered.get().payload);
+        verify(streamed, never()).free();
+        verify(borrowed, never()).free();
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void retriedDirectMappingRetainsSharedLocator() throws SQLException {
+        final Blob shared = mock(Blob.class);
+        final RefreshBlobDao dao = directRefreshDao();
+        final RefreshBlobEntity target = refreshBlobTarget();
+        final BiRowMapper<RefreshBlobEntity> mapper = BiRowMapper.to(RefreshBlobEntity.class);
+        doAnswer(inv -> {
+            assertThrows(SQLException.class, () -> mapper.apply(directRefreshRows(shared, true), DIRECT_LABELS));
+            return mapper.apply(directRefreshRows(shared, false), DIRECT_LABELS);
+        }).when(dao).getOrNull(ArgumentMatchers.anyLong(), anyCollection());
+
+        assertTrue(dao.refresh(target, DIRECT_LABELS));
+        assertSame(shared, target.payload);
+        verify(shared, never()).free();
+    }
+
+    // ---- UncheckedDaoBase public root visibility ----
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void uncheckedDaoBaseIsPublicRoot() {
+        final UncheckedPlainDao plain = mock(UncheckedPlainDao.class);
+        final UncheckedRoDao ro = mock(UncheckedRoDao.class);
+        final UncheckedAppendDao append = mock(UncheckedAppendDao.class);
+
+        final UncheckedDaoBase<Document, UncheckedPlainDao> r1 = plain;
+        final UncheckedDaoBase<Document, UncheckedRoDao> r2 = ro;
+        final UncheckedDaoBase<Document, UncheckedAppendDao> r3 = append;
+        assertNull(acceptUncheckedRoot(r1));
+        assertNull(acceptUncheckedRoot(r2));
+        assertNull(acceptUncheckedRoot(r3));
+        assertSame(plain, r1);
+        assertSame(ro, r2);
+        assertSame(append, r3);
     }
 }

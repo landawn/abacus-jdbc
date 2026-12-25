@@ -42,18 +42,6 @@ class PreparedQueryStreamTest extends PreparedQueryTestSupport {
         verify(mockResultSet).close();
     }
 
-    //    @Test
-    //    public void testForEachWithFilter() throws SQLException {
-    //        when(mockResultSet.next()).thenReturn(true, true, true, false);
-    //        when(mockResultSet.getInt(1)).thenReturn(5, 10, 15);
-    //
-    //        List<Integer> results = new ArrayList<>();
-    //        query.forEach(rs -> rs.getInt(1) > 8, rs -> results.add(rs.getInt(1)));
-    //
-    //        assertEquals(Arrays.asList(10, 15), results);
-    //        verify(mockResultSet).close();
-    //    }
-
     @Test
     public void testForEachBiConsumer() throws SQLException {
         when(mockResultSet.next()).thenReturn(true, false);

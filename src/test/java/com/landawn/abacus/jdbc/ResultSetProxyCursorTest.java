@@ -30,81 +30,21 @@ import org.junit.jupiter.api.Test;
 class ResultSetProxyCursorTest extends ResultSetProxyTestSupport {
 
     @Test
-    void testAbsolute() throws SQLException {
-        when(delegate.absolute(5)).thenReturn(true);
-        assertTrue(proxy.absolute(5));
-    }
-
-    @Test
-    void testAfterLast() throws SQLException {
-        proxy.afterLast();
-        verify(delegate).afterLast();
-    }
-
-    @Test
-    void testBeforeFirst() throws SQLException {
-        proxy.beforeFirst();
-        verify(delegate).beforeFirst();
-    }
-
-    @Test
-    void testFirst() throws SQLException {
-        when(delegate.first()).thenReturn(true);
-        assertTrue(proxy.first());
-    }
-
-    @Test
-    void testGetConcurrency() throws SQLException {
-        when(delegate.getConcurrency()).thenReturn(ResultSet.CONCUR_READ_ONLY);
-        assertEquals(ResultSet.CONCUR_READ_ONLY, proxy.getConcurrency());
-    }
-
-    @Test
     void testGetCursorName() throws SQLException {
         when(delegate.getCursorName()).thenReturn("cursor1");
         assertEquals("cursor1", proxy.getCursorName());
     }
 
     @Test
-    void testGetFetchDirection() throws SQLException {
-        when(delegate.getFetchDirection()).thenReturn(ResultSet.FETCH_FORWARD);
-        assertEquals(ResultSet.FETCH_FORWARD, proxy.getFetchDirection());
-    }
-
-    @Test
-    void testGetFetchSize() throws SQLException {
-        when(delegate.getFetchSize()).thenReturn(100);
-        assertEquals(100, proxy.getFetchSize());
-    }
-
-    @Test
-    void testGetHoldability() throws SQLException {
-        when(delegate.getHoldability()).thenReturn(ResultSet.CLOSE_CURSORS_AT_COMMIT);
-        assertEquals(ResultSet.CLOSE_CURSORS_AT_COMMIT, proxy.getHoldability());
-    }
-
-    @Test
-    void testGetRow() throws SQLException {
-        when(delegate.getRow()).thenReturn(5);
-        assertEquals(5, proxy.getRow());
-    }
-
-    @Test
-    void testGetType() throws SQLException {
-        when(delegate.getType()).thenReturn(ResultSet.TYPE_FORWARD_ONLY);
-        assertEquals(ResultSet.TYPE_FORWARD_ONLY, proxy.getType());
+    void testIsBeforeFirst() throws SQLException {
+        when(delegate.isBeforeFirst()).thenReturn(true);
+        assertTrue(proxy.isBeforeFirst());
     }
 
     @Test
     void testIsAfterLast() throws SQLException {
         when(delegate.isAfterLast()).thenReturn(false);
         assertFalse(proxy.isAfterLast());
-    }
-
-    @Test
-    void testIsBeforeFirst() throws SQLException {
-        when(delegate.isBeforeFirst()).thenReturn(true);
-        assertTrue(proxy.isBeforeFirst());
     }
 
     @Test
@@ -120,15 +60,39 @@ class ResultSetProxyCursorTest extends ResultSetProxyTestSupport {
     }
 
     @Test
+    void testBeforeFirst() throws SQLException {
+        proxy.beforeFirst();
+        verify(delegate).beforeFirst();
+    }
+
+    @Test
+    void testAfterLast() throws SQLException {
+        proxy.afterLast();
+        verify(delegate).afterLast();
+    }
+
+    @Test
+    void testFirst() throws SQLException {
+        when(delegate.first()).thenReturn(true);
+        assertTrue(proxy.first());
+    }
+
+    @Test
     void testLast() throws SQLException {
         when(delegate.last()).thenReturn(true);
         assertTrue(proxy.last());
     }
 
     @Test
-    void testPrevious() throws SQLException {
-        when(delegate.previous()).thenReturn(true);
-        assertTrue(proxy.previous());
+    void testGetRow() throws SQLException {
+        when(delegate.getRow()).thenReturn(5);
+        assertEquals(5, proxy.getRow());
+    }
+
+    @Test
+    void testAbsolute() throws SQLException {
+        when(delegate.absolute(5)).thenReturn(true);
+        assertTrue(proxy.absolute(5));
     }
 
     @Test
@@ -138,14 +102,50 @@ class ResultSetProxyCursorTest extends ResultSetProxyTestSupport {
     }
 
     @Test
+    void testPrevious() throws SQLException {
+        when(delegate.previous()).thenReturn(true);
+        assertTrue(proxy.previous());
+    }
+
+    @Test
     void testSetFetchDirection() throws SQLException {
         proxy.setFetchDirection(ResultSet.FETCH_FORWARD);
         verify(delegate).setFetchDirection(ResultSet.FETCH_FORWARD);
     }
 
     @Test
+    void testGetFetchDirection() throws SQLException {
+        when(delegate.getFetchDirection()).thenReturn(ResultSet.FETCH_FORWARD);
+        assertEquals(ResultSet.FETCH_FORWARD, proxy.getFetchDirection());
+    }
+
+    @Test
     void testSetFetchSize() throws SQLException {
         proxy.setFetchSize(50);
         verify(delegate).setFetchSize(50);
+    }
+
+    @Test
+    void testGetFetchSize() throws SQLException {
+        when(delegate.getFetchSize()).thenReturn(100);
+        assertEquals(100, proxy.getFetchSize());
+    }
+
+    @Test
+    void testGetType() throws SQLException {
+        when(delegate.getType()).thenReturn(ResultSet.TYPE_FORWARD_ONLY);
+        assertEquals(ResultSet.TYPE_FORWARD_ONLY, proxy.getType());
+    }
+
+    @Test
+    void testGetConcurrency() throws SQLException {
+        when(delegate.getConcurrency()).thenReturn(ResultSet.CONCUR_READ_ONLY);
+        assertEquals(ResultSet.CONCUR_READ_ONLY, proxy.getConcurrency());
+    }
+
+    @Test
+    void testGetHoldability() throws SQLException {
+        when(delegate.getHoldability()).thenReturn(ResultSet.CLOSE_CURSORS_AT_COMMIT);
+        assertEquals(ResultSet.CLOSE_CURSORS_AT_COMMIT, proxy.getHoldability());
     }
 }

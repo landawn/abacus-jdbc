@@ -1,40 +1,63 @@
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
+import java.io.FileWriter;
 import java.io.IOException;
 import java.io.StringWriter;
+import java.io.UncheckedIOException;
 import java.io.Writer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Clob;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
+
+import javax.sql.DataSource;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedConstruction;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.exception.UncheckedInterruptedException;
+import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.util.BufferedCsvWriter;
 import com.landawn.abacus.util.Objectory;
 
@@ -734,5 +757,783 @@ class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
             public void close() {
             }
         };
+    }
+
+    // ===== Writer Translation, Recycle & Suppressed Failure Handling =====
+
+    @Test
+    public void testExportCsv_JsonFieldWriteFailureTranslatedToJavaIoUncheckedIOException() throws Exception {
+        final IOException writeFailure = new IOException("disk full");
+        final Writer failingWriter = new Writer() {
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) throws IOException {
+                throw writeFailure;
+            }
+
+            @Override
+            public void flush() throws IOException {
+                throw writeFailure;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("payload");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getObject(1)).thenReturn(Collections.singletonList("x".repeat(16384)));
+
+        final UncheckedIOException thrown = assertThrows(UncheckedIOException.class, () -> DataTransferUtil.exportCsv(mockResultSet, failingWriter));
+        assertSame(writeFailure, thrown.getCause());
+    }
+
+    @Test
+    public void testExportCsv_FailuresSuppressedOnTranslatedUncheckedIOExceptionAreKept() throws Exception {
+        final IOException writeFailure = new IOException("disk full");
+        final IllegalStateException suppressedOnCause = new IllegalStateException("suppressed on the IOException");
+        writeFailure.addSuppressed(suppressedOnCause);
+        final com.landawn.abacus.exception.UncheckedIOException wrapped = new com.landawn.abacus.exception.UncheckedIOException(writeFailure);
+        final IllegalStateException cleanupFailure = new IllegalStateException("buffer release failed");
+        final LinkageError cleanupError = new LinkageError("buffer release failed badly");
+        final InterruptedException interrupted = new InterruptedException("release interrupted");
+        wrapped.addSuppressed(writeFailure); // A second flush may report the original failure again.
+        wrapped.addSuppressed(cleanupFailure);
+        wrapped.addSuppressed(cleanupError);
+        wrapped.addSuppressed(interrupted);
+        assertEquals(Arrays.asList(suppressedOnCause, writeFailure, cleanupFailure, cleanupError, interrupted), Arrays.asList(wrapped.getSuppressed()));
+
+        final boolean[] failed = { false };
+        final Writer failingOnceWriter = new Writer() {
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) {
+                if (!failed[0]) {
+                    failed[0] = true;
+                    throw wrapped;
+                }
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("col1");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getObject(1)).thenReturn("v");
+
+        try {
+            final UncheckedIOException thrown = assertThrows(UncheckedIOException.class, () -> DataTransferUtil.exportCsv(mockResultSet, failingOnceWriter));
+            assertTrue(failed[0]);
+            assertSame(writeFailure, thrown.getCause());
+            assertEquals(Arrays.asList(cleanupFailure, cleanupError, interrupted), Arrays.asList(thrown.getSuppressed()));
+            assertEquals(Arrays.asList(suppressedOnCause), Arrays.asList(thrown.getCause().getSuppressed()));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    public void testExportCsv_RecycleRuntimeFailureSuppressedOnPrimaryFailure() throws Exception {
+        final SQLException readFailure = new SQLException("cursor failed");
+        final IllegalStateException flushFailure = new IllegalStateException("flush boom");
+        final Writer failingFlushWriter = new Writer() {
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) {
+            }
+
+            @Override
+            public void flush() {
+                throw flushFailure;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("col1");
+        when(mockResultSet.next()).thenThrow(readFailure);
+
+        final SQLException thrown = assertThrows(SQLException.class, () -> DataTransferUtil.exportCsv(mockResultSet, failingFlushWriter));
+        assertSame(readFailure, thrown);
+        assertEquals(1, thrown.getSuppressed().length);
+        assertSame(flushFailure, thrown.getSuppressed()[0]);
+    }
+
+    @Test
+    void exportCsv_recycleSameIOExceptionDoesNotAttachDuplicateSuppressed() throws Exception {
+        final IOException writeFailure = new IOException("disk full");
+        final Writer alwaysFailingWriter = new Writer() {
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) throws IOException {
+                throw writeFailure;
+            }
+
+            @Override
+            public void flush() throws IOException {
+                throw writeFailure;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("col1");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getObject(1)).thenReturn("val1");
+
+        final UncheckedIOException thrown = assertThrows(UncheckedIOException.class, () -> DataTransferUtil.exportCsv(mockResultSet, alwaysFailingWriter));
+
+        assertSame(writeFailure, thrown.getCause());
+        assertEquals(0, thrown.getSuppressed().length, "must not attach a duplicate UncheckedIOException wrapping the same IOException");
+    }
+
+    @Test
+    void exportCsv_recycleSameIOExceptionWithAdditionalSuppressedIsPreserved() throws Exception {
+        final IOException writeFailure = new IOException("disk full");
+        final IllegalStateException extraCleanup = new IllegalStateException("recycle cleanup boom");
+        final AtomicInteger writes = new AtomicInteger();
+        final Writer writer = new Writer() {
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) throws IOException {
+                if (writes.incrementAndGet() == 1) {
+                    throw writeFailure;
+                }
+
+                final com.landawn.abacus.exception.UncheckedIOException recycleWrapper = new com.landawn.abacus.exception.UncheckedIOException(writeFailure);
+                recycleWrapper.addSuppressed(extraCleanup);
+                throw recycleWrapper;
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("col1");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getObject(1)).thenReturn("val1");
+
+        final UncheckedIOException thrown = assertThrows(UncheckedIOException.class, () -> DataTransferUtil.exportCsv(mockResultSet, writer));
+
+        assertSame(writeFailure, thrown.getCause());
+        assertEquals(1, thrown.getSuppressed().length);
+        final UncheckedIOException suppressed = assertInstanceOf(UncheckedIOException.class, thrown.getSuppressed()[0]);
+        assertSame(writeFailure, suppressed.getCause());
+        assertEquals(List.of(extraCleanup), List.of(suppressed.getSuppressed()));
+    }
+
+    @Test
+    void exportCsv_recycleDistinctIOExceptionAfterPrimaryIOFailureIsAttached() throws Exception {
+        final IOException primaryIoe = new IOException("write failed");
+        final IOException recycleIoe = new IOException("recycle flush failed");
+        final AtomicInteger writes = new AtomicInteger();
+        final Writer writer = new Writer() {
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) throws IOException {
+                throw writes.incrementAndGet() == 1 ? primaryIoe : recycleIoe;
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("col1");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getObject(1)).thenReturn("val1");
+
+        final UncheckedIOException thrown = assertThrows(UncheckedIOException.class, () -> DataTransferUtil.exportCsv(mockResultSet, writer));
+
+        assertSame(primaryIoe, thrown.getCause());
+        assertEquals(1, thrown.getSuppressed().length);
+        final UncheckedIOException suppressed = assertInstanceOf(UncheckedIOException.class, thrown.getSuppressed()[0]);
+        assertSame(recycleIoe, suppressed.getCause());
+    }
+
+    @Test
+    void exportCsv_recycleIOExceptionAfterNonIOPrimaryFailureNormalizedToJavaIoUncheckedIOException() throws Exception {
+        final SQLException readFailure = new SQLException("cursor error");
+        final IOException flushFailure = new IOException("flush error");
+        final Writer writer = new Writer() {
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) throws IOException {
+                throw flushFailure;
+            }
+
+            @Override
+            public void flush() throws IOException {
+                throw flushFailure;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("col1");
+        when(mockResultSet.next()).thenThrow(readFailure);
+
+        final SQLException thrown = assertThrows(SQLException.class, () -> DataTransferUtil.exportCsv(mockResultSet, writer));
+
+        assertSame(readFailure, thrown);
+        assertEquals(1, thrown.getSuppressed().length);
+        final UncheckedIOException suppressed = assertInstanceOf(UncheckedIOException.class, thrown.getSuppressed()[0]);
+        assertSame(flushFailure, suppressed.getCause());
+    }
+
+    @Test
+    void exportCsv_fatalFlushAfterReadFailureRetainsBothFailures() throws SQLException {
+        final SQLException read = new SQLException("cursor error");
+        final InternalError fatal = new InternalError("flush error");
+        final Writer writer = new StringWriter() {
+            @Override
+            public void write(final char[] buffer, final int offset, final int length) {
+                throw fatal;
+            }
+        };
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("col1");
+        when(mockResultSet.next()).thenThrow(read);
+
+        assertSame(fatal, assertThrows(InternalError.class, () -> DataTransferUtil.exportCsv(mockResultSet, writer)));
+        assertEquals(List.of(read), List.of(fatal.getSuppressed()));
+    }
+
+    @Test
+    void exportCsv_recycleDistinctWrapperOfSameIOExceptionDoesNotAttachDuplicate() throws Exception {
+        final IOException sharedCause = new IOException("broken pipe");
+        final Writer writer = new Writer() {
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) {
+                throw new UncheckedIOException(sharedCause);
+            }
+
+            @Override
+            public void flush() {
+                throw new UncheckedIOException(sharedCause);
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("col1");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getObject(1)).thenReturn("val1");
+
+        final UncheckedIOException thrown = assertThrows(UncheckedIOException.class, () -> DataTransferUtil.exportCsv(mockResultSet, writer));
+
+        assertSame(sharedCause, thrown.getCause());
+        assertEquals(0, thrown.getSuppressed().length);
+    }
+
+    @Test
+    public void exportCsvWritesNullMarkerAndLeavesWriterOpen() throws Exception {
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("ID");
+        when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("NAME");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getObject(1)).thenReturn(7);
+        when(mockResultSet.getObject(2)).thenReturn(null);
+
+        final RecordingWriter writer = new RecordingWriter();
+        final long exported = DataTransferUtil.exportCsv(mockResultSet, writer);
+
+        assertEquals(1, exported);
+        assertEquals("\"ID\",\"NAME\"\n7,null", writer.content.toString());
+        assertEquals("\"ID\",\"NAME\"\n7,null", writer.contentAtLastFlush, "writer must be flushed before exportCsv returns");
+        assertFalse(writer.closed, "caller-supplied writer must not be closed by exportCsv");
+    }
+
+    // ===== Export Columns Validation, Metadata & ResultSetProxy =====
+
+    private static final List<String> COLUMNS_WITH_NULL = Arrays.asList("id", null);
+
+    @Test
+    public void testExportCsv_RejectsNullColumnNameAndExportsUnnamedMetadataColumnWithSingleMetadataRead() throws Exception {
+        final IllegalArgumentException nullColumnName = assertThrows(IllegalArgumentException.class,
+                () -> DataTransferUtil.exportCsv(mockResultSet, COLUMNS_WITH_NULL, new StringWriter()));
+        assertTrue(nullColumnName.getMessage().contains("'columnNames' must not contain null elements"), nullColumnName.getMessage());
+        verify(mockResultSet, never()).getMetaData();
+
+        final File tempFile = File.createTempFile("unnamed_col_export", ".csv");
+        tempFile.deleteOnExit();
+
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn(null);
+        when(mockResultSetMetaData.getColumnName(1)).thenReturn(null);
+        when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("id");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getObject(1)).thenReturn("computed");
+        when(mockResultSet.getObject(2)).thenReturn(7);
+
+        final long exported = DataTransferUtil.exportCsv(mockResultSet, tempFile);
+        assertEquals(1L, exported);
+        verify(mockResultSet, times(1)).getMetaData();
+
+        final String content = Files.readString(tempFile.toPath(), StandardCharsets.UTF_8);
+        assertTrue(content.contains("computed"), content);
+        assertTrue(content.contains("7"), content);
+
+        // The column without a metadata label is exported under an empty header (not "null").
+        final String header = content.lines().findFirst().orElseThrow();
+        // Header names are written quoted ("","id").
+        assertFalse(header.contains("null"), header);
+        assertEquals(",id", header.replace("\"", ""), header);
+    }
+
+    @Test
+    void builderColumnsRejectsANullNameBeforeAConnectionIsObtained() {
+        final DataTransferUtil.CsvExportBuilder builder = DataTransferUtil.exportCsvFrom(mockDataSource, "SELECT id, name FROM users");
+
+        assertThrows(IllegalArgumentException.class, () -> builder.columns(COLUMNS_WITH_NULL));
+
+        verifyNoInteractions(mockDataSource);
+    }
+
+    @Test
+    void builderColumnsRejectsANullNameBeforeTheConnectionIsUsed() {
+        assertThrows(IllegalArgumentException.class,
+                () -> DataTransferUtil.exportCsvFrom(mockConnection, "SELECT id, name FROM users").columns(COLUMNS_WITH_NULL).to(new StringWriter()));
+
+        verifyNoInteractions(mockConnection);
+    }
+
+    @Test
+    void builderColumnsAcceptsNullEmptyAndNonNullNames() {
+        final DataTransferUtil.CsvExportBuilder builder = DataTransferUtil.exportCsvFrom(mockDataSource, "SELECT id FROM users");
+
+        builder.columns(null).columns(List.of()).columns(List.of("id"));
+
+        verifyNoInteractions(mockDataSource);
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void connectionExportRejectsANullColumnNameBeforeTheStatementIsPrepared(@TempDir final Path directory) throws Exception {
+        final File output = directory.resolve("users.csv").toFile();
+
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.exportCsv(mockConnection, "SELECT id, name FROM users", COLUMNS_WITH_NULL, output));
+
+        verify(mockConnection, never()).prepareStatement(anyString());
+        verify(mockConnection, never()).prepareStatement(anyString(), anyInt(), anyInt());
+        assertFalse(output.exists());
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void statementExportRejectsANullColumnNameBeforeTheStatementIsExecuted(@TempDir final Path directory) throws Exception {
+        final File output = directory.resolve("users.csv").toFile();
+
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.exportCsv(mockPreparedStatement, COLUMNS_WITH_NULL, output));
+
+        verify(mockPreparedStatement, never()).executeQuery();
+        assertFalse(output.exists());
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void resultSetExportStillRejectsANullColumnNameBeforeWriting() {
+        final StringWriter output = new StringWriter();
+
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.exportCsv(mockResultSet, COLUMNS_WITH_NULL, output));
+
+        assertEquals("", output.toString());
+    }
+
+    @Test
+    void missingMetadataLeavesExistingCsvAndBorrowedCursorUntouched(@TempDir final Path directory) throws Exception {
+        final Path output = Files.writeString(directory.resolve("users.csv"), "existing data");
+        when(mockResultSet.getMetaData()).thenReturn(null);
+
+        assertThrows(SQLException.class, () -> DataTransferUtil.exportCsvFrom(mockResultSet).to(output.toFile()));
+
+        assertEquals("existing data", Files.readString(output));
+        verify(mockResultSet, never()).next();
+        verify(mockResultSet, never()).close();
+    }
+
+    @Test
+    void csvExportBuilderColumnsReportsColumnsParamNameAndDeduplicatesAcrossCalls() throws SQLException {
+        final ResultSet rs = mock(ResultSet.class);
+        final IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                () -> DataTransferUtil.exportCsvFrom(rs).columns(Arrays.asList("id", null)));
+        assertTrue(error.getMessage().contains("'columns'"), error.getMessage());
+
+        final ResultSetMetaData rsmd = mock(ResultSetMetaData.class);
+        when(rs.getMetaData()).thenReturn(rsmd);
+        when(rsmd.getColumnCount()).thenReturn(2);
+        when(rsmd.getColumnLabel(1)).thenReturn("id");
+        when(rsmd.getColumnLabel(2)).thenReturn("name");
+        when(rs.next()).thenReturn(true, false, true, false);
+        when(rs.getObject(1)).thenReturn(42);
+
+        final DataTransferUtil.CsvExportBuilder builder = DataTransferUtil.exportCsvFrom(rs).columns(List.of("id", "id"));
+        final StringWriter first = new StringWriter();
+        final StringWriter second = new StringWriter();
+        assertEquals(1, builder.to(first));
+        assertEquals(1, builder.to(second));
+        assertEquals("\"id\"\n42", first.toString());
+        assertEquals("\"id\"\n42", second.toString());
+    }
+
+    @Test
+    void exportCsv_resultSetProxySkipsCheckDateTypeStatementLookup() throws Exception {
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("id");
+        when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("name");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getObject(1)).thenReturn(42);
+        when(mockResultSet.getObject(2)).thenReturn("Alice");
+
+        final ResultSet proxy = ResultSetProxy.wrap(mockResultSet);
+        final StringWriter writer = new StringWriter();
+
+        assertEquals(1L, DataTransferUtil.exportCsv(proxy, writer));
+        assertEquals("\"id\",\"name\"\n42,\"Alice\"", writer.toString());
+        verify(mockResultSet, never()).getStatement();
+    }
+
+    @Test
+    void exportingABorrowedProxyReleasesEachClobAndLeavesTheCursorOpen() throws SQLException {
+        final Clob note = mock(Clob.class);
+        when(note.length()).thenReturn(3L);
+        when(note.getSubString(1, 3)).thenReturn("a,b");
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("note");
+        when(mockResultSet.next()).thenReturn(true, true, false);
+        when(mockResultSet.getObject(1)).thenReturn(null, note);
+        final ResultSet rs = ResultSetProxy.wrap(mockResultSet);
+        final StringWriter csv = new StringWriter();
+
+        assertEquals(2, DataTransferUtil.exportCsvFrom(rs).to(csv));
+        assertEquals("\"note\"\nnull\n\"a,b\"", csv.toString());
+        verify(note).free();
+        verify(mockResultSet, never()).close();
+    }
+
+    // ===== Export File Close Failure Precedence =====
+
+    private static ResultSet resultSetForFileClose(final SQLException readFailure) throws SQLException {
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnLabel(1)).thenReturn("id");
+
+        final ResultSet rs = mock(ResultSet.class);
+        when(rs.getMetaData()).thenReturn(metadata);
+
+        if (readFailure == null) {
+            when(rs.next()).thenReturn(false);
+        } else {
+            when(rs.next()).thenThrow(readFailure);
+        }
+
+        return rs;
+    }
+
+    @Test
+    void fatalWriterCloseFailureTakesPrecedenceOverTheExportFailure(@TempDir final Path directory) throws Exception {
+        final SQLException readFailure = new SQLException("read failed");
+        final OutOfMemoryError closeFailure = new OutOfMemoryError("close failed");
+        final ResultSet rs = resultSetForFileClose(readFailure);
+        final File output = directory.resolve("rows.csv").toFile();
+
+        try (MockedConstruction<FileWriter> writers = mockConstruction(FileWriter.class, (writer, context) -> doThrow(closeFailure).when(writer).close())) {
+            final OutOfMemoryError thrown = assertThrows(OutOfMemoryError.class, () -> DataTransferUtil.exportCsv(rs, output));
+
+            assertSame(closeFailure, thrown);
+            assertArrayEquals(new Throwable[] { readFailure }, thrown.getSuppressed());
+            assertEquals(1, writers.constructed().size());
+            verify(writers.constructed().get(0)).close();
+        }
+    }
+
+    @Test
+    void ordinaryWriterCloseFailureIsSuppressedOnTheExportFailure(@TempDir final Path directory) throws Exception {
+        final SQLException readFailure = new SQLException("read failed");
+        final IOException closeFailure = new IOException("close failed");
+        final ResultSet rs = resultSetForFileClose(readFailure);
+        final File output = directory.resolve("rows.csv").toFile();
+
+        try (MockedConstruction<FileWriter> writers = mockConstruction(FileWriter.class, (writer, context) -> doThrow(closeFailure).when(writer).close())) {
+            final SQLException thrown = assertThrows(SQLException.class, () -> DataTransferUtil.exportCsvFrom(rs).to(output));
+
+            assertSame(readFailure, thrown);
+            assertArrayEquals(new Throwable[] { closeFailure }, thrown.getSuppressed());
+        }
+    }
+
+    @Test
+    void writerCloseFailureAfterASuccessfulExportIsReported(@TempDir final Path directory) throws Exception {
+        final IOException closeFailure = new IOException("close failed");
+        final ResultSet rs = resultSetForFileClose(null);
+        final File output = directory.resolve("rows.csv").toFile();
+
+        try (MockedConstruction<FileWriter> writers = mockConstruction(FileWriter.class, (writer, context) -> doThrow(closeFailure).when(writer).close())) {
+            final UncheckedIOException thrown = assertThrows(UncheckedIOException.class, () -> DataTransferUtil.exportCsv(rs, output));
+
+            assertSame(closeFailure, thrown.getCause());
+        }
+    }
+
+    // ===== SQL Comments, Trailing Semicolons & Dialect Boundaries =====
+
+    private record SqlCapture(Connection conn, List<String> preparedSql, SQLException stop) {
+    }
+
+    private static SqlCapture capturingConnection(final String product) throws SQLException {
+        final List<String> preparedSql = new ArrayList<>();
+        final SQLException stop = new SQLException("stop after prepare");
+        final Connection conn = mock(Connection.class);
+        when(conn.prepareStatement(anyString(), anyInt(), anyInt())).thenAnswer(invocation -> {
+            preparedSql.add(invocation.getArgument(0));
+            throw stop;
+        });
+        if (product != null) {
+            final DatabaseMetaData metadata = mock(DatabaseMetaData.class);
+            when(conn.getMetaData()).thenReturn(metadata);
+            when(metadata.getDatabaseProductName()).thenReturn(product);
+        }
+        return new SqlCapture(conn, preparedSql, stop);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "SELECT /*+ FULL(t) */ * FROM t", "SELECT /*!40001 SQL_NO_CACHE */ id FROM t",
+            "SELECT /*+ MAX_EXECUTION_TIME(1000) */ id, name FROM t WHERE id > 0" })
+    void connectionExportsPrepareTheCallersSqlWithItsComments(final String sql, @TempDir final Path directory) throws Exception {
+        final SqlCapture capture = capturingConnection(null);
+
+        assertSame(capture.stop(), assertThrows(SQLException.class, () -> DataTransferUtil.exportCsv(capture.conn(), sql, new StringWriter())));
+        assertSame(capture.stop(),
+                assertThrows(SQLException.class, () -> DataTransferUtil.exportCsv(capture.conn(), sql, directory.resolve("a.csv").toFile())));
+        assertSame(capture.stop(), assertThrows(SQLException.class, () -> DataTransferUtil.exportCsvFrom(capture.conn(), sql).to(new StringWriter())));
+
+        final File file = directory.resolve("b.csv").toFile();
+        assertSame(capture.stop(), assertThrows(SQLException.class, () -> DataTransferUtil.exportCsvFrom(capture.conn(), sql).to(file)));
+
+        assertEquals(List.of(sql, sql, sql, sql), capture.preparedSql());
+    }
+
+    @Test
+    void dataSourceExportPreparesTheCallersSqlWithItsComments() throws Exception {
+        final SqlCapture capture = capturingConnection(null);
+        final DataSource ds = mock(DataSource.class);
+        when(ds.getConnection()).thenReturn(capture.conn());
+        final String sql = "SELECT /*+ INDEX(t t_idx) */ id FROM t";
+
+        assertSame(capture.stop(), assertThrows(SQLException.class, () -> DataTransferUtil.exportCsv(ds, sql, new StringWriter())));
+        assertSame(capture.stop(), assertThrows(SQLException.class, () -> DataTransferUtil.exportCsvFrom(ds, sql).to(new StringWriter())));
+
+        assertEquals(List.of(sql, sql), capture.preparedSql());
+    }
+
+    private static void assertExportPreparesSql(final String sql, final String expected, final String product) throws Exception {
+        final SqlCapture capture = capturingConnection(product);
+        final DataSource ds = mock(DataSource.class);
+        when(ds.getConnection()).thenReturn(capture.conn());
+
+        assertSame(capture.stop(), assertThrows(SQLException.class, () -> DataTransferUtil.exportCsv(capture.conn(), sql, new StringWriter())));
+        assertSame(capture.stop(), assertThrows(SQLException.class, () -> DataTransferUtil.exportCsvFrom(capture.conn(), sql).to(new StringWriter())));
+        assertSame(capture.stop(), assertThrows(SQLException.class, () -> DataTransferUtil.exportCsv(ds, sql, new StringWriter())));
+
+        assertEquals(List.of(expected, expected, expected), capture.preparedSql());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', quoteCharacter = '"', value = { "SELECT id FROM t;|SELECT id FROM t", "SELECT id FROM t ; ; |SELECT id FROM t",
+            "SELECT /*+ FULL(t) */ id FROM t;;|SELECT /*+ FULL(t) */ id FROM t", "SELECT id FROM t /* tail */;|SELECT id FROM t /* tail */",
+            "SELECT ';' FROM t|SELECT ';' FROM t" })
+    void trailingSemicolonsAreRemovedAndTheRestIsKept(final String sql, final String expected) throws Exception {
+        assertExportPreparesSql(sql, expected, "H2");
+    }
+
+    static Stream<Arguments> terminatorsBeforeTrailingComments() {
+        return Stream.of( //
+                Arguments.of("H2", "SELECT id FROM t; -- tail", "SELECT id FROM t -- tail"), //
+                Arguments.of("H2", "SELECT id FROM t; /* tail */", "SELECT id FROM t /* tail */"), //
+                Arguments.of("H2", "SELECT id FROM t;\n-- tail\n", "SELECT id FROM t\n-- tail"), //
+                Arguments.of("H2", "SELECT id FROM t;; -- a\n; /* b */ ;", "SELECT id FROM t -- a\n /* b */"), //
+                Arguments.of("H2", "SELECT /*+ FULL(t) */ id FROM t; /*+ tail */", "SELECT /*+ FULL(t) */ id FROM t /*+ tail */"), //
+                Arguments.of("H2", "SELECT id FROM t; -- a; b;", "SELECT id FROM t -- a; b;"), //
+                Arguments.of("H2", "SELECT 1; /* cost $5 */", "SELECT 1 /* cost $5 */"), //
+                Arguments.of("H2", "SELECT 1; -- $1", "SELECT 1 -- $1"), //
+                Arguments.of("PostgreSQL", "SELECT $$a; -- $$; -- $3", "SELECT $$a; -- $$ -- $3"), //
+                Arguments.of("PostgreSQL", "SELECT $q$a; /* $q$; /* cost $5 */", "SELECT $q$a; /* $q$ /* cost $5 */"), //
+                Arguments.of("H2", "SELECT id FROM t; /* a; b */", "SELECT id FROM t /* a; b */"), //
+                Arguments.of("MySQL", "SELECT id FROM t; # tail", "SELECT id FROM t # tail"), //
+                Arguments.of("SQLite", "SELECT @item(a;--b); -- tail", "SELECT @item(a;--b) -- tail"), //
+                Arguments.of("PostgreSQL", "SELECT cost$usd FROM prices; -- tail", "SELECT cost$usd FROM prices -- tail"), //
+                Arguments.of("H2", "SELECT ';' FROM t; -- c", "SELECT ';' FROM t -- c"), //
+                Arguments.of("H2", "SELECT \"a;\" FROM t; -- c", "SELECT \"a;\" FROM t -- c"), //
+                Arguments.of("MySQL", "SELECT `a;` FROM t; /* c */", "SELECT `a;` FROM t /* c */"), //
+                Arguments.of("Microsoft SQL Server", "SELECT [a;] FROM t; -- c", "SELECT [a;] FROM t -- c"), //
+                Arguments.of("H2", "-- Keep comments\nSELECT id FROM t; /* tail */", "-- Keep comments\nSELECT id FROM t /* tail */"), //
+                Arguments.of("Microsoft SQL Server", "SELECT id FROM #temp; -- c", "SELECT id FROM #temp -- c"), //
+                // Only the last statement's terminator is removed.
+                Arguments.of("H2", "SELECT 1 AS a; SELECT 2 AS b; -- c", "SELECT 1 AS a; SELECT 2 AS b -- c"), //
+                Arguments.of("H2", "SELECT 1 AS a; -- c\nSELECT 2 AS b", "SELECT 1 AS a; -- c\nSELECT 2 AS b"));
+    }
+
+    @ParameterizedTest
+    @MethodSource
+    void terminatorsBeforeTrailingComments(final String product, final String sql, final String expected) throws Exception {
+        assertExportPreparesSql(sql, expected, product);
+    }
+
+    /** A ';' or comment opener inside a literal, quoted identifier or comment is text, not a terminator. */
+    static Stream<Arguments> semicolonsThatAreNotTerminatorsAreKept() {
+        return Stream.of( //
+                Arguments.of("H2", "SELECT 'x; -- y' FROM t"), //
+                Arguments.of("H2", "SELECT 'x; /* y */' FROM t"), //
+                Arguments.of("H2", "SELECT \"x; -- y\" FROM t"), //
+                Arguments.of("MySQL", "SELECT `x; -- y` FROM t"), //
+                Arguments.of("H2", "SELECT id FROM t -- a; b"), //
+                Arguments.of("H2", "SELECT id FROM t /* a; b */"), //
+                Arguments.of("H2", "SELECT 'it''s; -- x' FROM t"), //
+                // MySQL: the backslash escapes the quote, so the whole tail is one literal.
+                Arguments.of("MySQL", "SELECT 'a\\'; -- ' FROM t"), //
+                // Oracle alternative quotes and PostgreSQL dollar quotes may contain comment delimiters.
+                Arguments.of("Oracle", "SELECT q'[O'Reilly; -- more]' FROM dual"), //
+                Arguments.of("PostgreSQL", "SELECT $$a; -- $$"), //
+                Arguments.of("PostgreSQL", "SELECT $q$a; /* $q$"));
+    }
+
+    @ParameterizedTest
+    @MethodSource
+    void semicolonsThatAreNotTerminatorsAreKept(final String product, final String sql) throws Exception {
+        assertExportPreparesSql(sql, sql, product);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "(ARRAY['a]; -- x'])[1] = 'a] -- x'", "LENGTH('C:\\') = 3 AND '; -- x' = ' -- x'" })
+    void literalSemicolonsCannotChangeWhichRowsAreExported(final String predicate) throws SQLException {
+        try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:csv_literal_semicolons")) {
+            for (final String suffix : List.of("", ";", "; -- tail")) {
+                final String sql = "SELECT 'ok' AS result WHERE " + predicate + suffix;
+                assertEquals(0, DataTransferUtil.exportCsv(conn, sql, new StringWriter()), sql);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', quoteCharacter = '"', value = { "MySQL|SELECT 'a\\'; -- ' FROM t; #tail|SELECT 'a\\'; -- ' FROM t #tail",
+            "PostgreSQL|SELECT E'a\\'; -- ' FROM t;|SELECT E'a\\'; -- ' FROM t", "Microsoft SQL Server|SELECT [x; -- y] FROM t;|SELECT [x; -- y] FROM t",
+            "H2|SELECT 'C:\\' AS path, '; -- tail' AS msg; //tail|SELECT 'C:\\' AS path, '; -- tail' AS msg //tail",
+            "H2 Database|SELECT 1; //tail|SELECT 1 //tail" })
+    void terminatorsRespectTheDatabaseSyntax(final String product, final String sql, final String expected) throws SQLException {
+        final SqlCapture capture = capturingConnection(product);
+        assertSame(capture.stop(), assertThrows(SQLException.class, () -> DataTransferUtil.exportCsv(capture.conn(), sql, new StringWriter())));
+        assertEquals(List.of(expected), capture.preparedSql());
+    }
+
+    @Test
+    void postgresBacktickOperatorDoesNotCorruptTrailingSemicolonStripping() throws SQLException {
+        final SqlCapture capture = capturingConnection("PostgreSQL");
+
+        final String queryWithTrailing = "SELECT a ` b FROM t;";
+        assertSame(capture.stop(), assertThrows(SQLException.class, () -> DataTransferUtil.exportCsv(capture.conn(), queryWithTrailing, new StringWriter())));
+
+        final String queryWithLiteralSemicolon = "SELECT a ` b FROM t WHERE z = 'p`q' AND w = '; -- x'";
+        assertSame(capture.stop(),
+                assertThrows(SQLException.class, () -> DataTransferUtil.exportCsv(capture.conn(), queryWithLiteralSemicolon, new StringWriter())));
+
+        assertEquals(List.of("SELECT a ` b FROM t", queryWithLiteralSemicolon), capture.preparedSql());
+    }
+
+    @Test
+    void hsqlDbUnicodeWhitespaceAfterTheTerminatorIsRemoved() throws SQLException {
+        final SqlCapture capture = capturingConnection("HSQLDB");
+        assertSame(capture.stop(),
+                assertThrows(SQLException.class, () -> DataTransferUtil.exportCsv(capture.conn(), "SELECT 1 FROM (VALUES(0));\u00A0", new StringWriter())));
+        assertEquals(List.of("SELECT 1 FROM (VALUES(0))"), capture.preparedSql());
+    }
+
+    @Test
+    void unicodeSpacesInSqliteIdentifiersAreNotTrimmed() throws SQLException {
+        final SqlCapture capture = capturingConnection("SQLite");
+        final String withTerminator = "SELECT 1 AS foo\u3000;";
+        final String withoutTerminator = "SELECT 1 AS foo\u3000";
+        assertSame(capture.stop(), assertThrows(SQLException.class, () -> DataTransferUtil.exportCsv(capture.conn(), withTerminator, new StringWriter())));
+        assertSame(capture.stop(), assertThrows(SQLException.class, () -> DataTransferUtil.exportCsv(capture.conn(), withoutTerminator, new StringWriter())));
+        assertEquals(List.of("SELECT 1 AS foo\u3000", "SELECT 1 AS foo\u3000"), capture.preparedSql());
+    }
+
+    @Test
+    void metadataFailuresAndBlankProductNamesFollowTheDocumentedContract() throws SQLException {
+        final Connection noMetadata = mock(Connection.class);
+        assertThrows(UncheckedSQLException.class, () -> DataTransferUtil.exportCsv(noMetadata, "SELECT 1;", new StringWriter()));
+
+        final Connection metadataFailure = mock(Connection.class);
+        final DatabaseMetaData metadata = mock(DatabaseMetaData.class);
+        when(metadataFailure.getMetaData()).thenReturn(metadata);
+        when(metadata.getDatabaseProductName()).thenThrow(new SQLException("metadata"));
+        assertThrows(UncheckedSQLException.class, () -> DataTransferUtil.exportCsv(metadataFailure, "SELECT 1;", new StringWriter()));
+
+        final Connection blankName = mock(Connection.class);
+        final DatabaseMetaData blankMetadata = mock(DatabaseMetaData.class);
+        when(blankName.getMetaData()).thenReturn(blankMetadata);
+        when(blankMetadata.getDatabaseProductName()).thenReturn(" ");
+        assertThrows(IllegalArgumentException.class, () -> DataTransferUtil.exportCsv(blankName, "SELECT 1;", new StringWriter()));
+    }
+
+    @Test
+    void theMetadataVersionIsNotNeededToStripATerminator() throws SQLException {
+        final SqlCapture capture = capturingConnection("Oracle");
+        final DatabaseMetaData metadata = capture.conn().getMetaData();
+        assertSame(capture.stop(),
+                assertThrows(SQLException.class, () -> DataTransferUtil.exportCsv(capture.conn(), "SELECT 'C:\\' FROM dual;", new StringWriter())));
+        verify(metadata, never()).getDatabaseProductVersion();
+        assertEquals(List.of("SELECT 'C:\\' FROM dual"), capture.preparedSql());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', quoteCharacter = '"', value = { "PostgreSQL|SELECT $tag$unfinished; -- keep this;",
+            "Oracle|SELECT nq'<unfinished; -- keep this;", "Oracle|SELECT 1 FROM dual; /* unfinished;", "SQLite|SELECT [unfinished;",
+            "MySQL|SELECT 'unfinished;" })
+    void incompleteSqlTokensLeaveTerminatorsForTheDriver(final String database, final String sql) throws SQLException {
+        when(mockDatabaseMetaData.getDatabaseProductName()).thenReturn(database);
+        final SQLException failure = new SQLException("invalid SQL");
+        when(mockPreparedStatement.executeQuery()).thenThrow(failure);
+
+        assertSame(failure, assertThrows(SQLException.class, () -> DataTransferUtil.exportCsv(mockConnection, sql, new StringWriter())));
+        verify(mockConnection).prepareStatement(sql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
+        verify(mockPreparedStatement).close();
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', quoteCharacter = '"', value = { "Snowflake|SELECT $$a; // b$$| // keep", "CockroachDB|SELECT $tag$x; -- text$tag$| -- keep",
+            "DB2|SELECT 'x;' FROM SYSIBM.SYSDUMMY1| -- keep", "SAP ASE|SELECT [a;]]b] FROM items| -- keep" })
+    void exportPreservesDialectSpecificTextAroundTheTerminator(final String database, final String expression, final String comment) throws SQLException {
+        when(mockDatabaseMetaData.getDatabaseProductName()).thenReturn(database);
+        final String whitespace = "\t\f\u000B\r\n";
+        final String sql = expression + ";" + whitespace + comment;
+
+        assertEquals(0, DataTransferUtil.exportCsvFrom(mockConnection, sql).to(new StringWriter()));
+        verify(mockConnection).prepareStatement(expression + whitespace + comment, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
     }
 }

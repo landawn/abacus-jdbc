@@ -934,6 +934,135 @@ class JdbcUtilParameterBindingTest extends JdbcUtilTestSupport {
         }
     }
 
+    @Test
+    void setParameters_prevalidatesBeanPropsAndBuffersRepeatedObjectTypedReader() throws Exception {
+        SideEffectAndObjectPayloadBean.getterCalls.set(0);
+        final SideEffectAndObjectPayloadBean bean = new SideEffectAndObjectPayloadBean();
+        bean.setLabel("alpha");
+
+        final java.sql.PreparedStatement mockStmt = mock(java.sql.PreparedStatement.class);
+        assertThrows(IllegalArgumentException.class,
+                () -> JdbcUtil.setParameters(ParsedSql.parse("SELECT :label, :missingProp"), mockStmt, new Object[] { bean }));
+        assertEquals(0, SideEffectAndObjectPayloadBean.getterCalls.get(), "No bean getter should run when another named parameter is invalid");
+
+        bean.setPayload(new java.io.StringReader("streamed-clob-text"));
+        final java.util.List<String> boundTexts = new java.util.ArrayList<>();
+        org.mockito.Mockito.doAnswer(inv -> {
+            final java.io.Reader r = inv.getArgument(1);
+            boundTexts.add(com.landawn.abacus.util.IOUtil.readAllToString(r));
+            return null;
+        }).when(mockStmt).setCharacterStream(anyInt(), org.mockito.ArgumentMatchers.any(java.io.Reader.class));
+
+        JdbcUtil.setParameters(ParsedSql.parse("INSERT INTO t VALUES (:payload, :payload)"), mockStmt, new Object[] { bean });
+        assertEquals(List.of("streamed-clob-text", "streamed-clob-text"), boundTexts);
+    }
+
+    @org.junit.jupiter.api.Tag("integration")
+    @Test
+    void customObjectTypeHandlerOfBeanProperty_isHonoredInSingleRepeatedAndBatchBinding() throws SQLException {
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:h2:mem:custom_obj_type_" + System.nanoTime(), "sa", "")) {
+            JdbcUtil.executeUpdate(conn, "CREATE TABLE custom_obj_type (id INT, v VARCHAR(64), w VARCHAR(64))");
+
+            final CustomObjectTypeBean bean = new CustomObjectTypeBean();
+            bean.setId(1);
+            bean.setV("hello");
+            JdbcUtil.executeUpdate(conn, "INSERT INTO custom_obj_type (id, v) VALUES (:id, :v)", bean);
+
+            bean.setId(2);
+            bean.setV("again");
+            JdbcUtil.executeUpdate(conn, "INSERT INTO custom_obj_type (id, v, w) VALUES (:id, :v, :v)", bean);
+
+            final CustomObjectTypeBean b3 = new CustomObjectTypeBean();
+            b3.setId(3);
+            b3.setV("batch");
+            final CustomObjectTypeBean b4 = new CustomObjectTypeBean();
+            b4.setId(4);
+            b4.setV("batch2");
+            JdbcUtil.executeBatchUpdate(conn, "INSERT INTO custom_obj_type (id, v, w) VALUES (:id, :v, :v)", List.of(b3, b4));
+
+            final List<String> rows = JdbcUtil.prepareQuery(conn, "SELECT v || '|' || COALESCE(w, '') FROM custom_obj_type ORDER BY id")
+                    .stream(String.class)
+                    .toList();
+
+            assertEquals(List.of("encoded:hello|", "encoded:again|encoded:again", "encoded:batch|encoded:batch", "encoded:batch2|encoded:batch2"), rows);
+        }
+    }
+
+    public static class SideEffectAndObjectPayloadBean {
+        static final java.util.concurrent.atomic.AtomicInteger getterCalls = new java.util.concurrent.atomic.AtomicInteger();
+        private String label;
+        private Object payload;
+
+        public String getLabel() {
+            getterCalls.incrementAndGet();
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+
+        public Object getPayload() {
+            return payload;
+        }
+
+        public void setPayload(final Object payload) {
+            this.payload = payload;
+        }
+    }
+
+    public static final class CustomObjectTypeBean {
+        static {
+            com.landawn.abacus.type.TypeFactory.registerType(new EncodingObjectType());
+        }
+
+        private int id;
+        private Object v;
+
+        public int getId() {
+            return id;
+        }
+
+        public void setId(final int id) {
+            this.id = id;
+        }
+
+        @com.landawn.abacus.annotation.Type(name = "JdbcUtilParamBindingEncodingObject")
+        public Object getV() {
+            return v;
+        }
+
+        public void setV(final Object v) {
+            this.v = v;
+        }
+    }
+
+    private static final class EncodingObjectType extends com.landawn.abacus.type.AbstractType<Object> {
+        EncodingObjectType() {
+            super("JdbcUtilParamBindingEncodingObject");
+        }
+
+        @Override
+        public Class<Object> javaType() {
+            return Object.class;
+        }
+
+        @Override
+        public String stringOf(final Object x) {
+            return x == null ? null : "encoded:" + x;
+        }
+
+        @Override
+        public Object valueOf(final String str) {
+            return str;
+        }
+
+        @Override
+        public void set(final java.sql.PreparedStatement stmt, final int columnIndex, final Object x) throws SQLException {
+            stmt.setString(columnIndex, stringOf(x));
+        }
+    }
+
     private record NamedRecordParameter(String firstName, String lastName) {
     }
 

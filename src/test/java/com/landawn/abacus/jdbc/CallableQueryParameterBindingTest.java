@@ -7,8 +7,15 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -21,6 +28,7 @@ import java.io.StringWriter;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.sql.Blob;
 import java.sql.CallableStatement;
 import java.sql.Clob;
@@ -42,12 +50,19 @@ import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.util.Calendar;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.TimeZone;
+import java.util.concurrent.atomic.AtomicReference;
+
+import javax.sql.DataSource;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -56,7 +71,11 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
+import com.landawn.abacus.type.AbstractType;
+import com.landawn.abacus.type.Type;
+import com.landawn.abacus.type.TypeFactory;
 import com.landawn.abacus.util.Holder;
+import com.landawn.abacus.util.u;
 
 class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
 
@@ -642,6 +661,19 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
         verify(callableStatement).setDate("dt", (java.sql.Date) null);
     }
 
+    @Test
+    void setDate_localDateOverflow_closesQuery() throws SQLException {
+        for (final LocalDate outOfRange : List.of(LocalDate.MAX, LocalDate.MIN)) {
+            final CallableStatement cs = mock(CallableStatement.class);
+            final CallableQuery cq = new CallableQuery(cs);
+            final IllegalArgumentException cqEx = assertThrows(IllegalArgumentException.class, () -> cq.setDate("d1", outOfRange));
+            assertTrue(cqEx.getMessage().contains("java.sql.Date"));
+            assertTrue(cq.isClosed);
+            verify(cs).close();
+            verify(cs, never()).setDate(anyString(), any());
+        }
+    }
+
     // setTime(String, java.util.Date) - non-null util.Date path
     @Test
     public void testSetTime_ByName_UtilDate() throws SQLException {
@@ -811,6 +843,31 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
         CallableQuery result = callableQuery.setTimestamp("ts", (Instant) null);
         assertSame(callableQuery, result);
         verify(callableStatement).setTimestamp("ts", (java.sql.Timestamp) null);
+    }
+
+    @Test
+    void setDateTimeTimestamp_byName_withCalendar() throws SQLException {
+        final CallableStatement cs = mock(CallableStatement.class);
+        final Calendar utc = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
+        final Date sqlDate = Date.valueOf(LocalDate.of(2026, 5, 1));
+        final Time sqlTime = Time.valueOf("12:34:56");
+        final Timestamp sqlTs = Timestamp.valueOf("2026-05-01 12:34:56.123");
+
+        try (CallableQuery cq = new CallableQuery(cs)) {
+            cq.setDate("d", sqlDate, utc)
+                    .setTime("t", sqlTime, utc)
+                    .setTimestamp("ts", sqlTs, utc)
+                    .setDate("nd", (Date) null, utc)
+                    .setTime("nt", (Time) null, utc)
+                    .setTimestamp("nts", (Timestamp) null, utc);
+        }
+
+        verify(cs).setDate("d", sqlDate, utc);
+        verify(cs).setTime("t", sqlTime, utc);
+        verify(cs).setTimestamp("ts", sqlTs, utc);
+        verify(cs).setDate("nd", null, utc);
+        verify(cs).setTime("nt", null, utc);
+        verify(cs).setTimestamp("nts", null, utc);
     }
 
     // Tests for setBytes by name
@@ -1044,6 +1101,19 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
         CallableQuery result = callableQuery.setObject("obj", (Object) null);
         assertSame(callableQuery, result);
         verify(callableStatement).setObject("obj", null);
+    }
+
+    @Test
+    void setObject_byName_nullWithSqlTypeRoutesToSetNull() throws SQLException {
+        final CallableStatement cs = mock(CallableStatement.class);
+        try (CallableQuery cq = new CallableQuery(cs)) {
+            cq.setObject("a", null, Types.VARCHAR).setObject("b", null, Types.DECIMAL, 2);
+        }
+
+        verify(cs).setNull("a", Types.VARCHAR);
+        verify(cs).setNull("b", Types.DECIMAL);
+        verify(cs, never()).setObject(anyString(), any(), anyInt());
+        verify(cs, never()).setObject(anyString(), any(), anyInt(), anyInt());
     }
 
     @Test
@@ -1485,14 +1555,14 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
 
     @ParameterizedTest
     @NullSource
-    @ValueSource(strings = { "", " ", "\t" })
+    @ValueSource(strings = { "", " ", "   ", "\t", "\t\n" })
     public void testRegisterOutParameter_EmptyOrNullParameterName_ThrowsIAEAndClosesQuery(final String badName) throws SQLException {
         for (int overload = 0; overload < 6; overload++) {
             final CallableStatement cs = Mockito.mock(CallableStatement.class);
             final CallableQuery cq = new CallableQuery(cs);
             final int currentOverload = overload;
 
-            assertThrows(IllegalArgumentException.class, () -> {
+            final IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, () -> {
                 switch (currentOverload) {
                     case 0 -> cq.registerOutParameter(badName, Types.INTEGER);
                     case 1 -> cq.registerOutParameter(badName, Types.DECIMAL, 2);
@@ -1503,6 +1573,7 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
                 }
             });
 
+            assertTrue(thrown.getMessage().contains("'parameterName' can't be null or blank"), thrown.getMessage());
             assertTrue(cq.isClosed);
             verify(cs).close();
             verify(cs, never()).registerOutParameter(Mockito.anyString(), Mockito.anyInt());
@@ -1553,37 +1624,6 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
         verify(callableStatement).setObject("payload", list);
         verify(callableStatement, never()).setObject("payload", input);
         verify(callableStatement, never()).setObject("payload", reader);
-    }
-
-    // drainRemainingResultsForOutParams unwraps a failing iterator close in the non-streaming branch too, keeping its
-    // SQLException contract.
-    @Test
-    void drainRemainingResultsForOutParams_nonStreamingIteratorCloseFailure_isUnwrapped() throws Exception {
-        final SQLException failure = new SQLException("close failed");
-        final com.landawn.abacus.util.stream.ObjIteratorEx<java.sql.ResultSet> iter = new com.landawn.abacus.util.stream.ObjIteratorEx<>() {
-            @Override
-            public boolean hasNext() {
-                return false;
-            }
-
-            @Override
-            public java.sql.ResultSet next() {
-                throw new java.util.NoSuchElementException();
-            }
-
-            @Override
-            public void closeResource() {
-                throw new com.landawn.abacus.exception.UncheckedSQLException(failure);
-            }
-        };
-        final java.lang.reflect.Method drain = CallableQuery.class.getDeclaredMethod("drainRemainingResultsForOutParams",
-                com.landawn.abacus.util.stream.ObjIteratorEx.class);
-        drain.setAccessible(true);
-
-        final java.lang.reflect.InvocationTargetException thrown = assertThrows(java.lang.reflect.InvocationTargetException.class,
-                () -> drain.invoke(callableQuery, iter));
-        assertSame(failure, thrown.getCause());
-        verify(callableStatement, never()).getMoreResults();
     }
 
     public static class ObjectPayloadBean {
@@ -1837,5 +1877,528 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
         verify(callableStatement).setInt("age", 3);
         assertFalse(callableQuery.isClosed);
         verify(callableStatement, never()).close();
+    }
+
+    @Test
+    void crossThreadSharedStreamDoesNotCloseTransactionalCallableQuery() throws Exception {
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        final CallableStatement stmt = mock(CallableStatement.class);
+        when(ds.getConnection()).thenReturn(conn);
+        when(conn.prepareCall("{call p(?, ?)}")).thenReturn(stmt);
+        when(conn.getAutoCommit()).thenReturn(true);
+
+        try (SqlTransaction tran = JdbcUtil.beginTransaction(ds)) {
+            final CallableQuery query = JdbcUtil.prepareCallableQuery(ds, "{call p(?, ?)}");
+            final ByteArrayInputStream shared = new ByteArrayInputStream(new byte[] { 1, 2, 3 });
+            final AliasedStreamBean bean = new AliasedStreamBean(shared);
+
+            final AtomicReference<Throwable> mapErr = new AtomicReference<>();
+            final AtomicReference<Throwable> beanErr = new AtomicReference<>();
+            final AtomicReference<Throwable> subsetErr = new AtomicReference<>();
+
+            final Thread other = new Thread(() -> {
+                mapErr.set(assertThrows(IllegalStateException.class, () -> query.setParameters(Map.of("a", shared, "b", shared))));
+                beanErr.set(assertThrows(IllegalStateException.class, () -> query.setParameters(bean)));
+                subsetErr.set(assertThrows(IllegalStateException.class, () -> query.setParameters(bean, List.of("a", "b"))));
+            }, "callable-non-owner");
+            other.start();
+            other.join();
+
+            assertTrue(mapErr.get() instanceof IllegalStateException);
+            assertTrue(beanErr.get() instanceof IllegalStateException);
+            assertTrue(subsetErr.get() instanceof IllegalStateException);
+            assertEquals(3, shared.available());
+            assertFalse(query.isClosed);
+            verify(stmt, never()).close();
+            verify(stmt, never()).clearParameters();
+
+            // Owner thread can still execute cleanly.
+            query.execute();
+            tran.commit();
+        }
+    }
+
+    @Test
+    void postTransactionSharedStreamKeepsReusableCallableQueryOpen() throws Exception {
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        final CallableStatement stmt = mock(CallableStatement.class);
+        when(ds.getConnection()).thenReturn(conn);
+        when(conn.prepareCall("{call p(?, ?)}")).thenReturn(stmt);
+        when(conn.getAutoCommit()).thenReturn(true);
+
+        final CallableQuery query;
+        try (SqlTransaction tran = JdbcUtil.beginTransaction(ds)) {
+            query = JdbcUtil.prepareCallableQuery(ds, "{call p(?, ?)}").closeAfterExecution(false);
+            tran.commit();
+        }
+
+        final ByteArrayInputStream shared = new ByteArrayInputStream(new byte[] { 4, 5 });
+        assertThrows(IllegalStateException.class, () -> query.setParameters(Map.of("a", shared, "b", shared)));
+        assertEquals(2, shared.available());
+        assertFalse(query.isClosed);
+        verify(stmt, never()).close();
+    }
+
+    @Test
+    void intAndLongStreamOverloadsDispatchToMatchingCallableStatementMethods() throws SQLException {
+        final CallableStatement stmt = mock(CallableStatement.class);
+        final InputStream ascii = new ByteArrayInputStream(new byte[] { 65, 66 });
+        final InputStream bin = new ByteArrayInputStream(new byte[] { 1, 2 });
+        final Reader chars = new StringReader("hi");
+
+        try (CallableQuery query = new CallableQuery(stmt)) {
+            query.setAsciiStream("a1", ascii, 2);
+            query.setAsciiStream("a2", ascii, 2L);
+            query.setBinaryStream("b1", bin, 2);
+            query.setBinaryStream("b2", bin, 2L);
+            query.setCharacterStream("c1", chars, 2);
+            query.setCharacterStream("c2", chars, 2L);
+        }
+
+        verify(stmt).setAsciiStream("a1", ascii, 2);
+        verify(stmt).setAsciiStream("a2", ascii, 2L);
+        verify(stmt).setBinaryStream("b1", bin, 2);
+        verify(stmt).setBinaryStream("b2", bin, 2L);
+        verify(stmt).setCharacterStream("c1", chars, 2);
+        verify(stmt).setCharacterStream("c2", chars, 2L);
+    }
+
+    @Test
+    void nullParameterNamesToSetClosesQueryOnce() throws SQLException {
+        final CallableStatement stmt = mock(CallableStatement.class);
+        final AliasedStreamBean bean = new AliasedStreamBean(new ByteArrayInputStream(new byte[0]));
+        final CallableQuery query = new CallableQuery(stmt);
+
+        assertThrows(IllegalArgumentException.class, () -> query.setParameters(bean, (Collection<String>) null));
+        verify(stmt, times(1)).close();
+    }
+
+    @Test
+    void bindingReorderedArgumentsKeepsANonRepeatedReaderLazy() throws SQLException {
+        final StringReader text = new StringReader("sample");
+        try (CallableQuery query = new CallableQuery(callableStatement)) {
+            query.bindArguments(new Object[] { text, 17 }, new int[] { 1, 0 }, new String[] { "number", "text" });
+            verify(callableStatement).setInt("number", 17);
+            verify(callableStatement).setCharacterStream("text", text);
+        }
+    }
+
+    @Test
+    void holderWrappedStreams_aliasedAndDeduplicatedAcrossBeanMapAndBindArguments() throws Exception {
+        // 1) setParameters(bean, names): two properties sharing the same InputStream wrapped in Optional
+        {
+            final CallableStatement cs = mock(CallableStatement.class);
+            final Map<String, String> captured = new LinkedHashMap<>();
+            doAnswer(inv -> {
+                captured.put(inv.getArgument(0), new String(inv.getArgument(1, InputStream.class).readAllBytes(), StandardCharsets.UTF_8));
+                return null;
+            }).when(cs).setBinaryStream(anyString(), any(InputStream.class));
+
+            final InputStream shared = new ByteArrayInputStream("callable-shared".getBytes(StandardCharsets.UTF_8));
+            final HolderStreamBean bean = new HolderStreamBean();
+            bean.setJdkOptStream(Optional.of(shared));
+            bean.setSecondOptStream(Optional.of(shared));
+
+            try (CallableQuery cq = new CallableQuery(cs)) {
+                cq.setParameters(bean, List.of("jdkOptStream", "secondOptStream"));
+            }
+
+            assertEquals("callable-shared", captured.get("jdkOptStream"));
+            assertEquals("callable-shared", captured.get("secondOptStream"));
+        }
+
+        // 2) setParameters(bean, names) with duplicate name deduplicates holder-wrapped stream in boundStreamNames
+        {
+            final CallableStatement cs = mock(CallableStatement.class);
+            final InputStream stream = new ByteArrayInputStream("callable-once".getBytes(StandardCharsets.UTF_8));
+            final HolderStreamBean bean = new HolderStreamBean();
+            bean.setJdkOptStream(Optional.of(stream));
+
+            try (CallableQuery cq = new CallableQuery(cs)) {
+                cq.setParameters(bean, List.of("jdkOptStream", "jdkOptStream"));
+            }
+
+            verify(cs, times(1)).setBinaryStream(eq("jdkOptStream"), any(InputStream.class));
+        }
+
+        // 3) setParameters(Map) with shared stream wrapped in Optional and u.Nullable
+        {
+            final CallableStatement cs = mock(CallableStatement.class);
+            final Map<String, String> captured = new LinkedHashMap<>();
+            doAnswer(inv -> {
+                captured.put(inv.getArgument(0), new String(inv.getArgument(1, InputStream.class).readAllBytes(), StandardCharsets.UTF_8));
+                return null;
+            }).when(cs).setBinaryStream(anyString(), any(InputStream.class));
+
+            final InputStream shared = new ByteArrayInputStream("map-shared".getBytes(StandardCharsets.UTF_8));
+            final Map<String, Object> params = new LinkedHashMap<>();
+            params.put("a", Optional.of(shared));
+            params.put("b", u.Nullable.of(shared));
+
+            try (CallableQuery cq = new CallableQuery(cs)) {
+                cq.setParameters(params);
+            }
+
+            assertEquals("map-shared", captured.get("a"));
+            assertEquals("map-shared", captured.get("b"));
+        }
+
+        // 4) setParameters(Object) single-arg bean binding with shared stream wrapped in Optional
+        {
+            final CallableStatement cs = mock(CallableStatement.class);
+            final Map<String, String> captured = new LinkedHashMap<>();
+            doAnswer(inv -> {
+                captured.put(inv.getArgument(0), new String(inv.getArgument(1, InputStream.class).readAllBytes(), StandardCharsets.UTF_8));
+                return null;
+            }).when(cs).setBinaryStream(anyString(), any(InputStream.class));
+
+            final InputStream shared = new ByteArrayInputStream("bean-all-props".getBytes(StandardCharsets.UTF_8));
+            final HolderStreamBean bean = new HolderStreamBean();
+            bean.setJdkOptStream(Optional.of(shared));
+            bean.setSecondOptStream(Optional.of(shared));
+            bean.setOptObjStream(Optional.of(shared));
+
+            try (CallableQuery cq = new CallableQuery(cs)) {
+                cq.setParameters(bean);
+            }
+
+            assertEquals("bean-all-props", captured.get("jdkOptStream"));
+            assertEquals("bean-all-props", captured.get("secondOptStream"));
+            assertEquals("bean-all-props", captured.get("optObjStream"));
+        }
+
+        // 5) bindArguments with aliased and non-aliased holder-wrapped streams
+        {
+            final CallableStatement cs = mock(CallableStatement.class);
+            final Map<String, String> captured = new LinkedHashMap<>();
+            doAnswer(inv -> {
+                captured.put(inv.getArgument(0), new String(inv.getArgument(1, InputStream.class).readAllBytes(), StandardCharsets.UTF_8));
+                return null;
+            }).when(cs).setBinaryStream(anyString(), any(InputStream.class));
+
+            final InputStream shared = new ByteArrayInputStream("cq-bindargs-shared".getBytes(StandardCharsets.UTF_8));
+            try (CallableQuery cq = new CallableQuery(cs)) {
+                cq.bindArguments(new Object[] { Optional.of(shared), Holder.of(shared) }, new int[] { 0, 1 }, new String[] { "p1", "p2" });
+            }
+            assertEquals(Map.of("p1", "cq-bindargs-shared", "p2", "cq-bindargs-shared"), captured);
+
+            final CallableStatement cs2 = mock(CallableStatement.class);
+            final Reader reader = new StringReader("cq-bindargs-single");
+            try (CallableQuery cq = new CallableQuery(cs2)) {
+                cq.bindArguments(new Object[] { u.Optional.of(reader), 42 }, new int[] { 0, 1 }, new String[] { "r", "n" });
+            }
+            verify(cs2).setCharacterStream("r", reader);
+            verify(cs2).setInt("n", 42);
+        }
+    }
+
+    @Test
+    void objectTypedReaderStillUsesCharacterStreamBinding() throws SQLException {
+        final StringReader text = new StringReader("sample");
+        Jdbc.setTypedParameter(callableStatement, "text", Type.of(Object.class), text);
+        verify(callableStatement).setCharacterStream("text", text);
+    }
+
+    // ============================================================================
+    // Duplicate stream selections in setParameters(bean, names)
+    // ============================================================================
+
+    @Test
+    void duplicateSelectionsPreserveCompleteValuesWithAnEagerDriver() throws Exception {
+        final CallableStatement statement = mock(CallableStatement.class);
+        final AtomicReference<byte[]> binaryValue = new AtomicReference<>();
+        final AtomicReference<String> textValue = new AtomicReference<>();
+        doAnswer(call -> {
+            binaryValue.set(call.getArgument(1, InputStream.class).readAllBytes());
+            return null;
+        }).when(statement).setBinaryStream(eq("input"), any(InputStream.class));
+        doAnswer(call -> {
+            final StringWriter writer = new StringWriter();
+            call.getArgument(1, Reader.class).transferTo(writer);
+            textValue.set(writer.toString());
+            return null;
+        }).when(statement).setCharacterStream(eq("text"), any(Reader.class));
+
+        final TrackingInputStream input = new TrackingInputStream(new byte[] { 1, 2, 3 });
+        final TrackingReader text = new TrackingReader("a\u03b2c");
+        final StreamBean bean = new StreamBean(input, text);
+        try (CallableQuery query = new CallableQuery(statement)) {
+            assertSame(query, query.setParameters(bean, List.of("input", "text", "input", "text", "input")));
+            assertArrayEquals(new byte[] { 1, 2, 3 }, binaryValue.get());
+            assertEquals("a\u03b2c", textValue.get());
+        }
+        assertFalse(input.closed);
+        assertFalse(text.closed);
+    }
+
+    @Test
+    void duplicateSelectionsKeepDeferredBindingsLazyAndCallerOwned() throws Exception {
+        final CallableStatement statement = mock(CallableStatement.class);
+        final TrackingInputStream input = new TrackingInputStream(new byte[] { 4, 5 });
+        final TrackingReader text = new TrackingReader("deferred");
+        final StreamBean bean = new StreamBean(input, text);
+        try (CallableQuery query = new CallableQuery(statement)) {
+            query.setParameters(bean, List.of("input", "input", "text", "text"));
+            verify(statement).setBinaryStream("input", input);
+            verify(statement).setCharacterStream("text", text);
+            assertEquals(2, input.available());
+            assertEquals('d', text.read());
+        }
+        assertFalse(input.closed);
+        assertFalse(text.closed);
+    }
+
+    @Test
+    void duplicateSelectionDoesNotOpenUnusedStreamsFromAGetter() throws Exception {
+        final CallableStatement statement = mock(CallableStatement.class);
+        final OpeningStreamBean bean = new OpeningStreamBean();
+        try (CallableQuery query = new CallableQuery(statement)) {
+            query.setParameters(bean, List.of("input", "input", "input"));
+            assertEquals(1, bean.getterCalls);
+            verify(statement).setBinaryStream("input", bean.openedInput);
+            assertEquals(1, bean.openedInput.available());
+        }
+        assertFalse(bean.openedInput.closed);
+    }
+
+    @Test
+    void separateBindingCallsCanReplaceAStreamValue() throws Exception {
+        final CallableStatement statement = mock(CallableStatement.class);
+        final OpeningStreamBean bean = new OpeningStreamBean();
+        try (CallableQuery query = new CallableQuery(statement)) {
+            query.setParameters(bean, List.of("input", "input"));
+            final InputStream first = bean.openedInput;
+            query.setParameters(bean, List.of("input", "input"));
+            assertEquals(2, bean.getterCalls);
+            verify(statement).setBinaryStream("input", first);
+            verify(statement).setBinaryStream("input", bean.openedInput);
+        }
+    }
+
+    @Test
+    void duplicateScalarSelectionsStillReadAndBindEveryValueAlongsideStreams() throws Exception {
+        final CallableStatement statement = mock(CallableStatement.class);
+        final TrackingInputStream input = new TrackingInputStream(new byte[] { 1, 2 });
+        final ScalarAndStreamBean bean = new ScalarAndStreamBean();
+        bean.setInput(input);
+
+        try (CallableQuery query = new CallableQuery(statement)) {
+            query.setParameters(bean, List.of("input", "sequence", "sequence", "input", "sequence"));
+            assertEquals(3, bean.scalarGetterCalls);
+            verify(statement).setString("sequence", "value-1");
+            verify(statement).setString("sequence", "value-2");
+            verify(statement).setString("sequence", "value-3");
+            verify(statement).setBinaryStream("input", input);
+        }
+        assertFalse(input.closed);
+    }
+
+    @Test
+    void duplicateCustomTypeSelectionsStillInvokeEveryGetterAndSetter() throws Exception {
+        final CallableStatement statement = mock(CallableStatement.class);
+        final TrackingInputStream input = new TrackingInputStream(new byte[] { 4, 5, 6 });
+        final CustomStreamBean bean = new CustomStreamBean();
+        bean.setInput(input);
+
+        try (CallableQuery query = new CallableQuery(statement)) {
+            query.setParameters(bean, List.of("input", "input", "input"));
+            assertEquals(3, bean.getterCalls);
+            verify(statement, times(3)).setBinaryStream("input", input);
+            assertEquals(3, input.available());
+        }
+        assertFalse(input.closed);
+    }
+
+    public static class AliasedStreamBean {
+        private final InputStream stream;
+
+        public AliasedStreamBean(final InputStream stream) {
+            this.stream = stream;
+        }
+
+        public InputStream getA() {
+            return stream;
+        }
+
+        public void setA(final InputStream ignored) {
+            // Bean marker setter
+        }
+
+        public InputStream getB() {
+            return stream;
+        }
+
+        public void setB(final InputStream ignored) {
+            // Bean marker setter
+        }
+    }
+
+    public static final class StreamBean {
+        private InputStream input;
+        private Reader text;
+
+        public StreamBean() {
+        }
+
+        StreamBean(final InputStream input, final Reader text) {
+            this.input = input;
+            this.text = text;
+        }
+
+        public InputStream getInput() {
+            return input;
+        }
+
+        public void setInput(final InputStream input) {
+            this.input = input;
+        }
+
+        public Reader getText() {
+            return text;
+        }
+
+        public void setText(final Reader text) {
+            this.text = text;
+        }
+    }
+
+    public static final class OpeningStreamBean {
+        int getterCalls;
+        TrackingInputStream openedInput;
+
+        public InputStream getInput() {
+            getterCalls++;
+            openedInput = new TrackingInputStream(new byte[] { 7 });
+            return openedInput;
+        }
+
+        public void setInput(final InputStream input) {
+        }
+    }
+
+    public static final class ScalarAndStreamBean {
+        private InputStream input;
+        int scalarGetterCalls;
+
+        public InputStream getInput() {
+            return input;
+        }
+
+        public void setInput(final InputStream input) {
+            this.input = input;
+        }
+
+        public String getSequence() {
+            return "value-" + ++scalarGetterCalls;
+        }
+
+        public void setSequence(final String sequence) {
+        }
+    }
+
+    public static final class CustomStreamBean {
+        static {
+            TypeFactory.registerType(new CustomStreamType());
+        }
+
+        // A distinct backing-field name forces this fixture through the observable property getter.
+        private InputStream sourceInput;
+        int getterCalls;
+
+        @com.landawn.abacus.annotation.Type(name = "CallableQuerySelectionCustomStream")
+        public InputStream getInput() {
+            getterCalls++;
+            return sourceInput;
+        }
+
+        public void setInput(final InputStream input) {
+            sourceInput = input;
+        }
+    }
+
+    private static final class CustomStreamType extends AbstractType<InputStream> {
+        CustomStreamType() {
+            super("CallableQuerySelectionCustomStream");
+        }
+
+        @Override
+        public Class<InputStream> javaType() {
+            return InputStream.class;
+        }
+
+        @Override
+        public String stringOf(final InputStream input) {
+            return input == null ? null : "custom-stream";
+        }
+
+        @Override
+        public InputStream valueOf(final String str) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void set(final CallableStatement statement, final String name, final InputStream input) throws SQLException {
+            statement.setBinaryStream(name, input);
+        }
+    }
+
+    private static final class TrackingInputStream extends ByteArrayInputStream {
+        boolean closed;
+
+        TrackingInputStream(final byte[] value) {
+            super(value);
+        }
+
+        @Override
+        public void close() throws IOException {
+            closed = true;
+            super.close();
+        }
+    }
+
+    private static final class TrackingReader extends StringReader {
+        boolean closed;
+
+        TrackingReader(final String value) {
+            super(value);
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+            super.close();
+        }
+    }
+
+    public static class HolderStreamBean {
+        private Optional<InputStream> jdkOptStream;
+        private Optional<InputStream> secondOptStream;
+        private Optional<Object> optObjStream;
+
+        public Optional<InputStream> getJdkOptStream() {
+            return jdkOptStream;
+        }
+
+        public void setJdkOptStream(final Optional<InputStream> jdkOptStream) {
+            this.jdkOptStream = jdkOptStream;
+        }
+
+        public Optional<InputStream> getSecondOptStream() {
+            return secondOptStream;
+        }
+
+        public void setSecondOptStream(final Optional<InputStream> secondOptStream) {
+            this.secondOptStream = secondOptStream;
+        }
+
+        public Optional<Object> getOptObjStream() {
+            return optObjStream;
+        }
+
+        public void setOptObjStream(final Optional<Object> optObjStream) {
+            this.optObjStream = optObjStream;
+        }
     }
 }

@@ -53,18 +53,6 @@ class PreparedQueryResultTest extends PreparedQueryTestSupport {
         verify(mockResultSet).close();
     }
 
-    //    @Test
-    //    public void testFindFirstWithFilter() throws SQLException {
-    //        when(mockResultSet.next()).thenReturn(true, true, true);
-    //        when(mockResultSet.getInt(1)).thenReturn(5, 10, 15);
-    //
-    //        Optional<Integer> result = query.findFirst(rs -> rs.getInt(1) > 8, rs -> rs.getInt(1));
-    //
-    //        assertTrue(result.isPresent());
-    //        assertEquals(10, result.get());
-    //        verify(mockResultSet).close();
-    //    }
-
     @Test
     public void testFindFirstBiRowMapper() throws SQLException {
         when(mockResultSet.next()).thenReturn(true);
@@ -312,17 +300,6 @@ class PreparedQueryResultTest extends PreparedQueryTestSupport {
         assertEquals(1, results.size());
         assertEquals(Arrays.asList(1), results.get(0));
     }
-
-    //    @Test
-    //    public void testListWithBiFilter() throws SQLException {
-    //        when(mockResultSet.next()).thenReturn(true, true, true, false);
-    //        when(mockResultSet.getString(1)).thenReturn("skip", "take1", "take2");
-    //
-    //        List<String> result = query.list((rs, labels) -> rs.getString(1).startsWith("take"), (rs, labels) -> rs.getString(1));
-    //
-    //        assertEquals(Arrays.asList("take1", "take2"), result);
-    //        verify(mockResultSet).close();
-    //    }
 
     @Test
     public void testListAllResultSetsRowMapper() throws SQLException {

@@ -5,6 +5,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.sql.Connection;
@@ -987,6 +989,65 @@ class JdbcCodeGenerationSqlTest extends JdbcCodeGenerationUtilTestSupport {
         assertTrue(thrown.getMessage().contains("matches both"), () -> "unexpected message: " + thrown.getMessage());
         assertTrue(thrown.getMessage().contains("user_id"), () -> "unexpected message: " + thrown.getMessage());
         assertTrue(thrown.getMessage().contains("userId"), () -> "unexpected message: " + thrown.getMessage());
+    }
+
+    @Test
+    void resolveKeyColumnNames_prefersExactMatchOverCaseVariant() throws SQLException {
+        when(resultSetMetaData.getColumnCount()).thenReturn(3);
+        when(resultSetMetaData.getColumnLabel(1)).thenReturn("USER_ID");
+        when(resultSetMetaData.getColumnLabel(2)).thenReturn("user_id");
+        when(resultSetMetaData.getColumnLabel(3)).thenReturn("status");
+
+        assertEquals("UPDATE order_history SET USER_ID = ?, status = ? WHERE user_id = ?",
+                JdbcCodeGenerationUtil.generateUpdateSql(connection, "order_history", "user_id"));
+        assertEquals("UPDATE order_history SET user_id = ?, status = ? WHERE USER_ID = ?",
+                JdbcCodeGenerationUtil.generateUpdateSql(connection, "order_history", "USER_ID"));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateUpdateSql(connection, "order_history", "User_Id"))
+                .getMessage()
+                .contains("Ambiguous key column"));
+    }
+
+    @Test
+    void generateSelectAndInsertSql_rejectInvalidTableNamesBeforeConnectionAccess() {
+        final Connection unusedConn = mock(Connection.class);
+
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateSelectSql(unusedConn, "order"));
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateSelectSql(unusedConn, "order", null, null));
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateInsertSql(unusedConn, "order"));
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateInsertSql(unusedConn, "order", null));
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateNamedInsertSql(unusedConn, "order"));
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateNamedInsertSql(unusedConn, "order", null));
+
+        verifyNoInteractions(unusedConn);
+    }
+
+    @Test
+    void emptyCamelCaseNormalizationDoesNotMatchOrExcludeUnderscoreColumns() throws SQLException {
+        when(connection.prepareStatement("SELECT * FROM t WHERE 1 > 2")).thenReturn(preparedStatement);
+        when(resultSetMetaData.getColumnCount()).thenReturn(2);
+        when(resultSetMetaData.getColumnLabel(1)).thenReturn("_");
+        when(resultSetMetaData.getColumnName(1)).thenReturn("_");
+        when(resultSetMetaData.getColumnLabel(2)).thenReturn("name");
+        when(resultSetMetaData.getColumnName(2)).thenReturn("name");
+
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateUpdateSql(connection, "t", "---"));
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateUpdateSql(connection, "t", "__"));
+        assertEquals("UPDATE t SET name = ? WHERE _ = ?", JdbcCodeGenerationUtil.generateUpdateSql(connection, "t", "_"));
+        assertEquals("SELECT _, name FROM t", JdbcCodeGenerationUtil.generateSelectSql(connection, "t", List.of(""), null));
+        assertEquals("SELECT _, name FROM t", JdbcCodeGenerationUtil.generateSelectSql(connection, "t", List.of("   "), null));
+    }
+
+    @Test
+    void namedParametersRejectEmptyAndIdentifierIgnorableCodePoints() throws SQLException {
+        when(connection.prepareStatement("SELECT * FROM t WHERE 1 > 2")).thenReturn(preparedStatement);
+        when(resultSetMetaData.getColumnCount()).thenReturn(1);
+        when(resultSetMetaData.getColumnLabel(1)).thenReturn("a\u00ADb");
+        when(resultSetMetaData.getColumnName(1)).thenReturn("a\u00ADb");
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateNamedUpdateSql(connection, "t"));
+
+        when(resultSetMetaData.getColumnLabel(1)).thenReturn("_");
+        when(resultSetMetaData.getColumnName(1)).thenReturn("_");
+        assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateNamedUpdateSql(connection, "t"));
     }
 
     // Tests for the Connection-based catch blocks (lines 930-931, 1001-1002, 1060-1061,

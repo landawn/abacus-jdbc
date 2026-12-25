@@ -87,14 +87,6 @@ public class HandlerTest extends TestBase {
     }
 
     @Test
-    public void testBetaAnnotation() throws Exception {
-        try (var in = Handler.class.getResourceAsStream(Handler.class.getSimpleName() + ".class")) {
-            assertNotNull(in);
-            assertTrue(new String(in.readAllBytes(), java.nio.charset.StandardCharsets.ISO_8859_1).contains("Lcom/landawn/abacus/annotation/Beta;"));
-        }
-    }
-
-    @Test
     public void testDefaultFilter() throws Exception {
         String[] expected = { ".*" };
         assertArrayEquals(expected, (String[]) Handler.class.getMethod("filter").getDefaultValue());
@@ -103,6 +95,14 @@ public class HandlerTest extends TestBase {
     @Test
     public void testDefaultExternalCallsOnly() throws Exception {
         assertEquals(false, Handler.class.getMethod("externalCallsOnly").getDefaultValue());
+    }
+
+    @Test
+    public void testBetaAnnotation() throws Exception {
+        try (var in = Handler.class.getResourceAsStream(Handler.class.getSimpleName() + ".class")) {
+            assertNotNull(in);
+            assertTrue(new String(in.readAllBytes(), java.nio.charset.StandardCharsets.ISO_8859_1).contains("Lcom/landawn/abacus/annotation/Beta;"));
+        }
     }
 
     @Test

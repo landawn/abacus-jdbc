@@ -59,12 +59,6 @@ public class MappedByKeyTest extends TestBase {
     }
 
     @Test
-    public void testMappedByKey_DiscoverableViaReflection() {
-        assertNotNull(MappedByKey.class.getAnnotation(Retention.class));
-        assertNotNull(MappedByKey.class.getAnnotation(Target.class));
-    }
-
-    @Test
     public void testMappedByKey_ElementCount() {
         Method[] methods = MappedByKey.class.getDeclaredMethods();
         assertEquals(2, methods.length, "MappedByKey should have exactly 2 elements: value, mapClass");

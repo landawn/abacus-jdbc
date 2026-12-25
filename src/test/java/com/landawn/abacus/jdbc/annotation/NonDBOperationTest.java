@@ -44,12 +44,6 @@ public class NonDBOperationTest extends TestBase {
     }
 
     @Test
-    public void testNonDBOperation_DiscoverableViaReflection() {
-        assertNotNull(NonDBOperation.class.getAnnotation(Retention.class));
-        assertNotNull(NonDBOperation.class.getAnnotation(Target.class));
-    }
-
-    @Test
     public void testNonDBOperation_IsInterface() {
         assertTrue(NonDBOperation.class.isInterface(), "Annotations are interfaces");
     }

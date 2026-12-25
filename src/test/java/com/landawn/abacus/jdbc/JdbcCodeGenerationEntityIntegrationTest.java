@@ -2,26 +2,48 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.annotation.Annotation;
+import java.lang.reflect.Field;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+
+import com.landawn.abacus.jdbc.JdbcCodeGenerationUtil.EntityCodeConfig;
+import com.landawn.abacus.util.EnumType;
+import com.landawn.abacus.util.NamingPolicy;
+import com.landawn.abacus.util.Tuple;
 
 @Tag("integration")
 class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTestSupport {
@@ -1230,5 +1252,435 @@ class JdbcCodeGenerationEntityIntegrationTest extends JdbcCodeGenerationUtilTest
         compileAndLoad(directory, "NarrowedLombokCheckEntity", code);
         assertTrue(Files.exists(directory.resolve("com/landawn/abacus/jdbc/NarrowedLombokCheckEntity$NarrowedLombokCheckEntityBuilder.class")),
                 "Lombok builder generated");
+    }
+
+    @Nested
+    @TestInstance(TestInstance.Lifecycle.PER_CLASS)
+    class BuiltInNameShadowing {
+
+        private static final String PACKAGE = "com.example.shadowing";
+
+        private Connection conn;
+
+        private final List<URLClassLoader> loaders = new ArrayList<>();
+
+        @BeforeAll
+        void createTables() throws SQLException {
+            conn = DriverManager.getConnection("jdbc:h2:mem:JdbcCodeGenerationBuiltInNameShadowingTest;DB_CLOSE_DELAY=-1");
+
+            try (Statement stmt = conn.createStatement()) {
+                for (final String table : List.of("orders", "enum_type", "naming_policy", "read_only", "non_updatable", "type", "json_xml_config",
+                        "joined_by")) {
+                    stmt.execute("CREATE TABLE " + table + " (id BIGINT PRIMARY KEY, kind VARCHAR(20), payload VARCHAR(200))");
+                }
+            }
+        }
+
+        @AfterAll
+        void dropDatabase() throws SQLException {
+            try (Connection c = conn;
+                 Statement stmt = c.createStatement()) {
+                stmt.execute("SHUTDOWN");
+            }
+        }
+
+        @AfterEach
+        void closeLoaders() throws Exception {
+            for (final URLClassLoader loader : loaders) {
+                loader.close();
+            }
+            loaders.clear();
+        }
+
+        private EntityCodeConfig.EntityCodeConfigBuilder config(final String className) {
+            return EntityCodeConfig.builder().packageName(PACKAGE).className(className);
+        }
+
+        private Class<?> compileAndLoadShadowed(final Path directory, final String code) throws Exception {
+            final Matcher classMatcher = Pattern.compile("(?m)^public class (\\S+) \\{").matcher(code);
+            assertTrue(classMatcher.find(), code);
+            final String className = classMatcher.group(1);
+            final String packageName = code.startsWith("package ") ? code.substring("package ".length(), code.indexOf(';')) : "";
+
+            final Path caseDirectory = Files.createTempDirectory(directory, "case");
+            final Path out = caseDirectory.resolve("out");
+            Files.createDirectories(out);
+            final Path source = caseDirectory.resolve("src").resolve(packageName.replace('.', '/')).resolve(className + ".java");
+            Files.createDirectories(source.getParent());
+            Files.writeString(source, code, StandardCharsets.UTF_8);
+
+            final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
+            final int exitCode = TestJavaCompiler.run(diagnostics, "-encoding", "UTF-8", "-classpath", System.getProperty("java.class.path"), "-processor",
+                    "lombok.launch.AnnotationProcessorHider$AnnotationProcessor", "-d", out.toString(), source.toString());
+            assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8) + "\n" + code);
+
+            final URLClassLoader loader = new URLClassLoader(new URL[] { out.toUri().toURL() }, JdbcCodeGenerationEntityIntegrationTest.class.getClassLoader());
+            loaders.add(loader);
+            return Class.forName(packageName.isEmpty() ? className : packageName + "." + className, false, loader);
+        }
+
+        private String generate(final String table, final EntityCodeConfig config) {
+            return config == null ? JdbcCodeGenerationUtil.generateEntityClass(conn, table) : JdbcCodeGenerationUtil.generateEntityClass(conn, table, config);
+        }
+
+        private void assertCollision(final String expectedImport, final String table, final EntityCodeConfig config) {
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> generate(table, config));
+            assertTrue(failure.getMessage().contains("collides with the imported type '" + expectedImport + "'"), failure.getMessage());
+        }
+
+        private Set<String> annotationTypeNames(final Field field) {
+            final Set<String> names = new HashSet<>();
+
+            for (final Annotation annotation : field.getAnnotations()) {
+                names.add(annotation.annotationType().getName());
+            }
+
+            return names;
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "enum_type", "naming_policy", "read_only", "non_updatable", "type", "json_xml_config", "joined_by" })
+        void aTableNamedLikeABuiltInTypeGeneratesACompilableEntity(final String table, @TempDir final Path directory) throws Exception {
+            for (final EntityCodeConfig config : new EntityCodeConfig[] { null,
+                    EntityCodeConfig.builder().generateCopyMethod(true).generateBuilder(true).generatePropNameTable(true).build() }) {
+                final String code = generate(table, config);
+                final Class<?> cls = compileAndLoadShadowed(directory, code);
+
+                assertFalse(code.contains("import com.landawn.abacus.util."), code);
+                assertFalse(code.contains("import com.landawn.abacus.annotation." + cls.getSimpleName() + ";"), code);
+                assertEquals(table, cls.getAnnotation(com.landawn.abacus.annotation.Table.class).name());
+                assertNotNull(cls.getDeclaredField("id").getAnnotation(com.landawn.abacus.annotation.Id.class));
+            }
+        }
+
+        @Test
+        void aClassNamedLikeABuiltInTypeMayReferToItself(@TempDir final Path directory) throws Exception {
+            for (final String className : List.of("EnumType", "NamingPolicy", "Type", "ReadOnly")) {
+                final String code = generate("orders",
+                        config(className).generateCopyMethod(true)
+                                .additionalClassBodySource("    private " + className + " parent;\n    private java.util.List<" + className + "> children;\n")
+                                .build());
+
+                assertFalse(code.contains("import com.landawn.abacus.util." + className + ";"), code);
+                assertFalse(code.contains("import com.landawn.abacus.annotation." + className + ";"), code);
+
+                final Class<?> cls = compileAndLoadShadowed(directory, code);
+                assertEquals(cls, cls.getDeclaredField("parent").getType());
+            }
+        }
+
+        @Test
+        void theGeneratorsOwnUsesAreQualifiedInAClassNamedLikeTheBuiltInType(@TempDir final Path directory) throws Exception {
+            final EntityCodeConfig.JsonXmlConfig jsonXmlConfig = EntityCodeConfig.JsonXmlConfig.builder()
+                    .namingPolicy(NamingPolicy.SNAKE_CASE)
+                    .enumerated(EnumType.ORDINAL)
+                    .build();
+
+            String code = generate("orders",
+                    config("EnumType").jsonXmlConfig(jsonXmlConfig).additionalClassBodySource("    private EnumType parent;\n").build());
+            assertTrue(code.contains("@JsonXmlConfig(namingPolicy = NamingPolicy.SNAKE_CASE, enumerated = com.landawn.abacus.util.EnumType.ORDINAL)\n"), code);
+            assertTrue(code.contains("import com.landawn.abacus.util.NamingPolicy;"), code);
+            assertFalse(code.contains("import com.landawn.abacus.util.EnumType;"), code);
+            Class<?> cls = compileAndLoadShadowed(directory, code);
+            assertEquals(EnumType.ORDINAL, cls.getAnnotation(com.landawn.abacus.annotation.JsonXmlConfig.class).enumerated());
+            assertEquals(cls, cls.getDeclaredField("parent").getType());
+
+            code = generate("orders", config("NamingPolicy").jsonXmlConfig(jsonXmlConfig).build());
+            assertTrue(code.contains("@JsonXmlConfig(namingPolicy = com.landawn.abacus.util.NamingPolicy.SNAKE_CASE, enumerated = EnumType.ORDINAL)\n"), code);
+            assertFalse(code.contains("import com.landawn.abacus.util.NamingPolicy;"), code);
+            cls = compileAndLoadShadowed(directory, code);
+            assertEquals(NamingPolicy.SNAKE_CASE, cls.getAnnotation(com.landawn.abacus.annotation.JsonXmlConfig.class).namingPolicy());
+
+            code = generate("orders", config("JsonXmlConfig").jsonXmlConfig(jsonXmlConfig).build());
+            assertTrue(code.contains("@com.landawn.abacus.annotation.JsonXmlConfig(namingPolicy = NamingPolicy.SNAKE_CASE, enumerated = EnumType.ORDINAL)\n"),
+                    code);
+            assertFalse(code.contains("import com.landawn.abacus.annotation.JsonXmlConfig;"), code);
+            cls = compileAndLoadShadowed(directory, code);
+            assertEquals(EnumType.ORDINAL, cls.getAnnotation(com.landawn.abacus.annotation.JsonXmlConfig.class).enumerated());
+
+            code = generate("orders", config("ReadOnly").readOnlyFields(List.of("kind")).build());
+            assertTrue(code.contains("    @com.landawn.abacus.annotation.ReadOnly\n    @Column(name = \"KIND\")"), code);
+            assertFalse(code.contains("import com.landawn.abacus.annotation.ReadOnly;"), code);
+            cls = compileAndLoadShadowed(directory, code);
+            assertNotNull(cls.getDeclaredField("kind").getAnnotation(com.landawn.abacus.annotation.ReadOnly.class));
+
+            code = generate("orders", config("NonUpdatable").nonUpdatableFields(List.of("kind")).build());
+            assertTrue(code.contains("    @com.landawn.abacus.annotation.NonUpdatable\n    @Column(name = \"KIND\")"), code);
+            cls = compileAndLoadShadowed(directory, code);
+            assertNotNull(cls.getDeclaredField("kind").getAnnotation(com.landawn.abacus.annotation.NonUpdatable.class));
+
+            code = generate("orders", config("Type").fieldTypeAnnotationArguments(List.of(Tuple.of("payload", "name = \"json\""))).build());
+            assertTrue(code.contains("    @com.landawn.abacus.annotation.Type(name = \"json\")\n    private String payload;"), code);
+            assertFalse(code.contains("import com.landawn.abacus.annotation.Type;"), code);
+            cls = compileAndLoadShadowed(directory, code);
+            assertEquals("json", cls.getDeclaredField("payload").getAnnotation(com.landawn.abacus.annotation.Type.class).name());
+        }
+
+        @Test
+        void aClassNameStillCollidesWithAnImportThatIsRequestedOrUsed() {
+            assertCollision("com.landawn.abacus.util.EnumType", "orders",
+                    config("EnumType").classNamesToImport(List.of("com.landawn.abacus.util.EnumType")).build());
+            assertCollision("com.acme.NamingPolicy", "orders", config("NamingPolicy").classNamesToImport(List.of("com.acme.NamingPolicy")).build());
+            assertCollision("com.landawn.abacus.annotation.ReadOnly", "orders",
+                    config("ReadOnly").additionalClassBodySource("    @ReadOnly private String note;\n").build());
+            assertCollision("com.landawn.abacus.annotation.Type", "orders",
+                    config("Type").additionalClassBodySource("    @Type(name = \"json\") private String note;\n").build());
+            assertCollision("com.landawn.abacus.annotation.Table", "orders",
+                    config("Table").additionalClassBodySource("    @Table(name = \"t\") public static class Nested { }\n").build());
+            assertCollision("com.landawn.abacus.annotation.Column", "orders",
+                    config("Column").classNamesToImport(List.of("com.landawn.abacus.annotation.Column")).build());
+            assertCollision("jakarta.persistence.Id", "orders",
+                    config("Id").idAnnotationClass(jakarta.persistence.Id.class).additionalClassBodySource("    @Id private long other;\n").build());
+            assertCollision("lombok.Data", "orders", config("Data").classNamesToImport(List.of("lombok.Data")).build());
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "com.landawn.abacus.annotation", "jakarta.persistence", "javax.persistence" })
+        void aClassNamedLikeTheSelectedTableColumnOrIdAnnotationGetsItQualified(final String annotationPackage, @TempDir final Path directory)
+                throws Exception {
+            final Class<? extends Annotation> table = Class.forName(annotationPackage + ".Table").asSubclass(Annotation.class);
+            final Class<? extends Annotation> column = Class.forName(annotationPackage + ".Column").asSubclass(Annotation.class);
+            final Class<? extends Annotation> id = Class.forName(annotationPackage + ".Id").asSubclass(Annotation.class);
+            final String expected = "@" + annotationPackage + ".Table(name = \"orders\")\npublic class Table {";
+
+            for (final String className : List.of("Table", "Column", "Id")) {
+                final String code = generate("orders",
+                        config(className).tableAnnotationClass(table)
+                                .columnAnnotationClass(column)
+                                .idAnnotationClass(id)
+                                .generateBuilder(true)
+                                .generateCopyMethod(true)
+                                .generatePropNameTable(true)
+                                .build());
+
+                assertFalse(code.contains("import " + annotationPackage + "." + className + ";"), code);
+                assertTrue(code.contains(switch (className) {
+                    case "Table" -> expected;
+                    case "Column" -> "    @Id\n    @" + annotationPackage + ".Column(name = \"ID\")\n    private long id;";
+                    default -> "    @" + annotationPackage + ".Id\n    @Column(name = \"ID\")\n    private long id;";
+                }), code);
+
+                final Class<?> cls = compileAndLoadShadowed(directory, code);
+                assertEquals(className, cls.getSimpleName());
+                assertNotNull(cls.getAnnotation(table));
+                assertNotNull(cls.getDeclaredField("id").getAnnotation(id));
+                assertNotNull(cls.getDeclaredField("kind").getAnnotation(column));
+            }
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "com.landawn.abacus.annotation", "jakarta.persistence", "javax.persistence" })
+        void theIdAnnotationIsQualifiedNextToAMemberTypeNamedId(final String annotationPackage, @TempDir final Path directory) throws Exception {
+            final Class<? extends Annotation> idAnnotationClass = Class.forName(annotationPackage + ".Id").asSubclass(Annotation.class);
+
+            for (final String member : List.of("public static class Id { long a; long b; }", "public record Id(long a, long b) { }", "enum Id { A }",
+                    "public @interface Id { }")) {
+                final String code = generate("orders",
+                        config("Orders").idAnnotationClass(idAnnotationClass).additionalClassBodySource("    " + member + "\n    private Id key;\n").build());
+
+                assertTrue(code.contains("    @" + annotationPackage + ".Id\n    @Column(name = \"ID\")\n    private long id;"), code);
+                assertFalse(code.contains("import " + annotationPackage + ".Id;"), code);
+                assertTrue(code.contains("import com.landawn.abacus.annotation.Column;"), code);
+
+                final Class<?> cls = compileAndLoadShadowed(directory, code);
+                assertNotNull(cls.getDeclaredField("id").getAnnotation(idAnnotationClass));
+                assertEquals(PACKAGE + ".Orders$Id", cls.getDeclaredField("key").getType().getName());
+            }
+        }
+
+        @Test
+        void theColumnAnnotationIsQualifiedNextToAMemberTypeNamedColumn(@TempDir final Path directory) throws Exception {
+            for (final Class<? extends Annotation> columnAnnotationClass : List.of(com.landawn.abacus.annotation.Column.class,
+                    jakarta.persistence.Column.class)) {
+                final String annotationName = columnAnnotationClass.getCanonicalName();
+                final String code = generate("orders",
+                        config("Orders").columnAnnotationClass(columnAnnotationClass)
+                                .generateCopyMethod(true)
+                                .additionalClassBodySource("    public static class Column { String name; }\n    private java.util.List<Column> columns;\n")
+                                .build());
+
+                assertTrue(code.contains("    @Id\n    @" + annotationName + "(name = \"ID\")\n    private long id;"), code);
+                assertTrue(code.contains("    @" + annotationName + "(name = \"PAYLOAD\")\n    private String payload;"), code);
+                assertFalse(code.contains("import " + annotationName + ";"), code);
+
+                final Class<?> cls = compileAndLoadShadowed(directory, code);
+                assertNotNull(cls.getDeclaredField("payload").getAnnotation(columnAnnotationClass));
+            }
+        }
+
+        @Test
+        void theTypeAnnotationIsQualifiedNextToAMemberTypeNamedType(@TempDir final Path directory) throws Exception {
+            final String code = generate("orders",
+                    config("Orders").fieldTypeAnnotationArguments(List.of(Tuple.of("payload", "name = \"json\"")))
+                            .additionalClassBodySource("    public enum Type { A, B }\n    private Type orderType;\n")
+                            .build());
+
+            assertTrue(code.contains("    @com.landawn.abacus.annotation.Type(name = \"json\")\n    private String payload;"), code);
+            assertFalse(code.contains("import com.landawn.abacus.annotation.Type;"), code);
+
+            final Class<?> cls = compileAndLoadShadowed(directory, code);
+            assertEquals("json", cls.getDeclaredField("payload").getAnnotation(com.landawn.abacus.annotation.Type.class).name());
+            assertEquals(PACKAGE + ".Orders$Type", cls.getDeclaredField("orderType").getType().getName());
+        }
+
+        @Test
+        void theReadOnlyAndNonUpdatableAnnotationsAreQualifiedNextToMemberTypesOfTheirNames(@TempDir final Path directory) throws Exception {
+            final String retention = "@java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) ";
+            final String code = generate("orders",
+                    config("Orders").readOnlyFields(List.of("kind"))
+                            .nonUpdatableFields(List.of("payload"))
+                            .additionalClassBodySource("    " + retention + "public @interface ReadOnly { }\n    " + retention
+                                    + "public @interface NonUpdatable { }\n" + "    @ReadOnly @NonUpdatable private String note;\n")
+                            .build());
+
+            assertTrue(code.contains("    @com.landawn.abacus.annotation.ReadOnly\n    @Column(name = \"KIND\")\n    private String kind;"), code);
+            assertTrue(code.contains("    @com.landawn.abacus.annotation.NonUpdatable\n    @Column(name = \"PAYLOAD\")\n    private String payload;"), code);
+            assertFalse(code.contains("import com.landawn.abacus.annotation.ReadOnly;"), code);
+            assertFalse(code.contains("import com.landawn.abacus.annotation.NonUpdatable;"), code);
+
+            final Class<?> cls = compileAndLoadShadowed(directory, code);
+            final Field kind = cls.getDeclaredField("kind");
+            final Field payload = cls.getDeclaredField("payload");
+            final Field note = cls.getDeclaredField("note");
+
+            assertNotNull(kind.getAnnotation(com.landawn.abacus.annotation.ReadOnly.class));
+            assertNotNull(payload.getAnnotation(com.landawn.abacus.annotation.NonUpdatable.class));
+            assertEquals(Set.of("com.landawn.abacus.annotation.ReadOnly", "com.landawn.abacus.annotation.Column"), annotationTypeNames(kind));
+            assertEquals(Set.of("com.landawn.abacus.annotation.NonUpdatable", "com.landawn.abacus.annotation.Column"), annotationTypeNames(payload));
+            assertNull(note.getAnnotation(com.landawn.abacus.annotation.ReadOnly.class));
+            assertNull(note.getAnnotation(com.landawn.abacus.annotation.NonUpdatable.class));
+            assertEquals(Set.of(PACKAGE + ".Orders$ReadOnly", PACKAGE + ".Orders$NonUpdatable"), annotationTypeNames(note));
+        }
+
+        @Test
+        void classLevelAnnotationsKeepTheirSimpleNamesNextToMemberTypesOfTheirNames(@TempDir final Path directory) throws Exception {
+            final String code = generate("orders", config("Orders")
+                    .jsonXmlConfig(EntityCodeConfig.JsonXmlConfig.builder().namingPolicy(NamingPolicy.SNAKE_CASE).enumerated(EnumType.ORDINAL).build())
+                    .additionalClassBodySource("    public static class Table { }\n    public static class JsonXmlConfig { }\n    public enum EnumType { A }\n"
+                            + "    public enum NamingPolicy { B }\n    private EnumType enumType = EnumType.A;\n"
+                            + "    private NamingPolicy policy = NamingPolicy.B;\n")
+                    .build());
+
+            assertTrue(code.contains("@JsonXmlConfig(namingPolicy = NamingPolicy.SNAKE_CASE, enumerated = EnumType.ORDINAL)\n@Table(name = \"orders\")\n"),
+                    code);
+
+            for (final String imported : List.of("com.landawn.abacus.annotation.Table", "com.landawn.abacus.annotation.JsonXmlConfig",
+                    "com.landawn.abacus.util.EnumType", "com.landawn.abacus.util.NamingPolicy")) {
+                assertTrue(code.contains("import " + imported + ";"), code);
+            }
+
+            final Class<?> cls = compileAndLoadShadowed(directory, code);
+            assertEquals("orders", cls.getAnnotation(com.landawn.abacus.annotation.Table.class).name());
+            assertEquals(EnumType.ORDINAL, cls.getAnnotation(com.landawn.abacus.annotation.JsonXmlConfig.class).enumerated());
+            assertEquals(NamingPolicy.SNAKE_CASE, cls.getAnnotation(com.landawn.abacus.annotation.JsonXmlConfig.class).namingPolicy());
+            assertEquals(PACKAGE + ".Orders$EnumType", cls.getDeclaredField("enumType").getType().getName());
+        }
+
+        @Test
+        void requestedImportsNestedMembersAndObscuringClassNames(@TempDir final Path directory) throws Exception {
+            String code = generate("orders",
+                    config("Orders").classNamesToImport(List.of("com.landawn.abacus.annotation.Id"))
+                            .additionalClassBodySource("    public static class Id { long a; }\n")
+                            .build());
+            assertTrue(code.contains("import com.landawn.abacus.annotation.Id;"), code);
+            assertTrue(code.contains("    @com.landawn.abacus.annotation.Id\n"), code);
+            compileAndLoadShadowed(directory, code);
+
+            code = generate("orders", config("Orders").readOnlyFields(List.of("kind"))
+                    .additionalClassBodySource(
+                            "    public static class Keys { public static class Id { } public @interface ReadOnly { } public static class Column { } }\n")
+                    .build());
+            assertTrue(code.contains("    @Id\n    @Column(name = \"ID\")\n    private long id;"), code);
+            assertTrue(code.contains("    @ReadOnly\n    @Column(name = \"KIND\")"), code);
+            Class<?> cls = compileAndLoadShadowed(directory, code);
+            assertNotNull(cls.getDeclaredField("kind").getAnnotation(com.landawn.abacus.annotation.ReadOnly.class));
+
+            code = generate("orders", config("Orders").additionalClassBodySource("    public static class Identity { }\n").build());
+            assertTrue(code.contains("    @Id\n    @Column(name = \"ID\")\n    private long id;"), code);
+            cls = compileAndLoadShadowed(directory, code);
+            assertNotNull(cls.getDeclaredField("id").getAnnotation(com.landawn.abacus.annotation.Id.class));
+
+            final EntityCodeConfig obscuring = EntityCodeConfig.builder()
+                    .className("com")
+                    .additionalClassBodySource("    public static class Id { }\n")
+                    .build();
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> generate("orders", obscuring));
+            assertTrue(failure.getMessage().contains("Generated class name 'com' obscures the package of annotation 'com.landawn.abacus.annotation."),
+                    failure.getMessage());
+        }
+    }
+
+    @Nested
+    class IdentifierCasePrimaryKeys {
+
+        @ParameterizedTest
+        @ValueSource(strings = { "", ";DATABASE_TO_UPPER=FALSE", ";DATABASE_TO_LOWER=TRUE" })
+        void caseInsensitiveTableLookupsUseTheStoredSpelling(final String settings) throws SQLException {
+            try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:;CASE_INSENSITIVE_IDENTIFIERS=TRUE" + settings);
+                 Statement stmt = conn.createStatement()) {
+                stmt.execute("CREATE TABLE \"LineItem\" (\"StorageKey\" INT PRIMARY KEY)");
+                for (final String table : List.of("lineitem", conn.getSchema() + ".LINEITEM", conn.getCatalog() + "." + conn.getSchema() + ".lineitem")) {
+                    final String source = JdbcCodeGenerationUtil.generateEntityClass(conn, table);
+                    assertTrue(source.contains("@Id\n    @Column(name = \"StorageKey\")"), source);
+                }
+            }
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { ";DATABASE_TO_UPPER=FALSE", ";DATABASE_TO_LOWER=TRUE", ";DATABASE_TO_UPPER=FALSE;CASE_INSENSITIVE_IDENTIFIERS=TRUE" })
+        void catalogSpellingFollowsH2ResolutionIndependentlyOfTableCase(final String settings) throws SQLException {
+            final String catalog = "TenantDb" + System.nanoTime();
+            try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:" + catalog + settings);
+                 Statement stmt = conn.createStatement()) {
+                stmt.execute("CREATE TABLE ledger (id INT PRIMARY KEY)");
+                final String table = "\"" + catalog.toUpperCase(Locale.ROOT) + "\"." + conn.getSchema() + ".ledger";
+                final String source = JdbcCodeGenerationUtil.generateEntityClassByQuery(conn, table, "SELECT * FROM " + table);
+                assertTrue(source.contains("@Id\n"), source);
+            }
+        }
+
+        @Test
+        void explicitlyDifferentCatalogDoesNotSelectTheCurrentKeyWhenH2FoldsToUpperCase() throws SQLException {
+            final String catalog = "TenantDb" + System.nanoTime();
+            try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:" + catalog + ";CASE_INSENSITIVE_IDENTIFIERS=TRUE");
+                 Statement stmt = conn.createStatement()) {
+                stmt.execute("CREATE TABLE ledger (id INT PRIMARY KEY)");
+                final String source = JdbcCodeGenerationUtil.generateEntityClassByQuery(conn, "\"" + catalog + "\".public.ledger", "SELECT * FROM ledger");
+                assertFalse(source.contains("@Id\n"), source);
+            }
+        }
+
+        @Test
+        void caseInsensitiveTablesStillRespectDistinctQuotedSchemasAndLetters() throws SQLException {
+            try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:;CASE_INSENSITIVE_IDENTIFIERS=TRUE");
+                 Statement stmt = conn.createStatement()) {
+                stmt.execute("CREATE SCHEMA \"Billing\"");
+                stmt.execute("CREATE SCHEMA \"BILLING\"");
+                stmt.execute("CREATE TABLE \"Billing\".\"LineItem\" (id INT PRIMARY KEY)");
+                stmt.execute("CREATE TABLE \"BILLING\".\"LineItem\" (id INT PRIMARY KEY)");
+                stmt.execute("CREATE TABLE \"Billing\".\"L\u0130neItem\" (id INT PRIMARY KEY)");
+                final String sql = "SELECT s.id AS other_schema, t.id AS other_table, p.id AS own_key FROM \"BILLING\".lineitem s "
+                        + "CROSS JOIN \"Billing\".\"L\u0130neItem\" t CROSS JOIN \"Billing\".lineitem p";
+                final String source = JdbcCodeGenerationUtil.generateEntityClassByQuery(conn, "\"Billing\".\"lineitem\"", sql);
+                assertTrue(source.contains("@Id\n    @Column(name = \"OWN_KEY\")"), source);
+                assertFalse(source.contains("@Id\n    @Column(name = \"OTHER_"), source);
+            }
+        }
+
+        @Test
+        void unquotedUnicodeNamesFollowIdentifierFoldingWhileQuotedNamesRemainDistinct() throws SQLException {
+            try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:");
+                 Statement stmt = conn.createStatement()) {
+                stmt.execute("CREATE TABLE STRASSE (id INT PRIMARY KEY)");
+                stmt.execute("CREATE TABLE \"stra\u00dfe\" (id INT PRIMARY KEY)");
+                final String sql = "SELECT q.id AS quoted_key, p.id AS plain_key FROM \"stra\u00dfe\" q CROSS JOIN stra\u00dfe p";
+                final String plain = JdbcCodeGenerationUtil.generateEntityClassByQuery(conn, "stra\u00dfe", sql);
+                assertTrue(plain.contains("@Id\n    @Column(name = \"PLAIN_KEY\")"), plain);
+                assertFalse(plain.contains("@Id\n    @Column(name = \"QUOTED_KEY\")"), plain);
+                final String quoted = JdbcCodeGenerationUtil.generateEntityClassByQuery(conn, "\"stra\u00dfe\"", sql);
+                assertTrue(quoted.contains("@Id\n    @Column(name = \"QUOTED_KEY\")"), quoted);
+                assertFalse(quoted.contains("@Id\n    @Column(name = \"PLAIN_KEY\")"), quoted);
+            }
+        }
     }
 }

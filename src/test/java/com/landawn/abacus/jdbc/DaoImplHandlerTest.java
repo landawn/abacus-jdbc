@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -15,30 +16,47 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.lang.reflect.Method;
+import java.sql.Blob;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.AbstractCollection;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.sql.DataSource;
 
+import org.h2.jdbcx.JdbcDataSource;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.beans.factory.config.ConfigurableBeanFactory;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.jdbc.annotation.Handler;
 import com.landawn.abacus.jdbc.annotation.Query;
 import com.landawn.abacus.jdbc.dao.CrudDao;
+import com.landawn.abacus.jdbc.dao.NonUpdateCrudDao;
 import com.landawn.abacus.jdbc.dao.ReadOnlyCrudDao;
+import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.ImmutableList;
 import com.landawn.abacus.util.Seq;
+import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.Tuple.Tuple3;
 import com.landawn.abacus.util.stream.IntStream;
 import com.landawn.abacus.util.stream.Stream;
@@ -515,5 +533,289 @@ class DaoImplHandlerTest extends TestBase {
     public static class Entity {
         @Id
         private Long id;
+    }
+
+    // ---- Handler result handle scanning ----
+
+    @Table(name = "scan_item")
+    public static final class ScanItem {
+        @Id
+        public long id;
+        public String name;
+    }
+
+    /**
+     * A row that counts how often its cells are iterated. Its first cell is the driver handle the current test
+     * supplies, so that a failing handler has something to release.
+     */
+    public static final class CountingRow extends ArrayList<Object> {
+        private static final long serialVersionUID = 1L;
+        static final AtomicInteger SCANS = new AtomicInteger();
+        static volatile Blob handle;
+
+        public CountingRow() {
+            super.add(handle);
+        }
+
+        public CountingRow(final int initialCapacity) {
+            super(initialCapacity + 1);
+            super.add(handle);
+        }
+
+        @Override
+        public Iterator<Object> iterator() {
+            SCANS.incrementAndGet();
+            return super.iterator();
+        }
+    }
+
+    public interface PlainScanDao extends CrudDao<ScanItem, Long, PlainScanDao> {
+        @Query("SELECT id FROM scan_item ORDER BY id")
+        List<CountingRow> listRows() throws SQLException;
+    }
+
+    @Handler(qualifier = "BEFORE_ONLY", filter = "listRows")
+    public interface BeforeOnlyScanDao extends CrudDao<ScanItem, Long, BeforeOnlyScanDao> {
+        Jdbc.Handler<BeforeOnlyScanDao> BEFORE_ONLY = Jdbc.HandlerFactory.createForBeforeInvoke((proxy, args, signature) -> {
+            // Inspects the arguments only.
+        });
+
+        @Query("SELECT id FROM scan_item ORDER BY id")
+        List<CountingRow> listRows() throws SQLException;
+    }
+
+    @Handler(qualifier = "REJECTING", filter = "listRows")
+    public interface RejectingScanDao extends CrudDao<ScanItem, Long, RejectingScanDao> {
+        Jdbc.Handler<RejectingScanDao> REJECTING = Jdbc.HandlerFactory.createForAfterInvoke((result, proxy, args, signature) -> {
+            throw new IllegalStateException("rejected");
+        });
+
+        @Query("SELECT id FROM scan_item ORDER BY id")
+        List<CountingRow> listRows() throws SQLException;
+    }
+
+    // The external-only handler acts after the call, but never for a call nested in another DAO method.
+    @Handler(qualifier = "AFTER_EXTERNAL", filter = "listRows", externalCallsOnly = true)
+    @Handler(qualifier = "BEFORE_ONLY", filter = { "outer", "listRows" })
+    public interface MixedScanDao extends CrudDao<ScanItem, Long, MixedScanDao> {
+        AtomicInteger AFTER_CALLS = new AtomicInteger();
+
+        Jdbc.Handler<MixedScanDao> AFTER_EXTERNAL = Jdbc.HandlerFactory.createForAfterInvoke((result, proxy, args, signature) -> AFTER_CALLS.incrementAndGet());
+
+        Jdbc.Handler<MixedScanDao> BEFORE_ONLY = Jdbc.HandlerFactory.createForBeforeInvoke((proxy, args, signature) -> {
+            // Inspects the arguments only.
+        });
+
+        @Query("SELECT id FROM scan_item ORDER BY id")
+        List<CountingRow> listRows() throws SQLException;
+
+        default List<CountingRow> outer() throws SQLException {
+            return listRows();
+        }
+    }
+
+    @Nested
+    @Tag("integration")
+    class ResultHandleScanTests {
+        private JdbcDataSource h2DataSource;
+        private Connection keeper;
+
+        @BeforeEach
+        void createTableAndResetRows() throws SQLException {
+            h2DataSource = new JdbcDataSource();
+            h2DataSource.setURL("jdbc:h2:mem:handler_result_scan_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+            keeper = h2DataSource.getConnection();
+            try (Statement statement = keeper.createStatement()) {
+                statement.execute("CREATE TABLE scan_item (id BIGINT PRIMARY KEY, name VARCHAR(40))");
+                statement.execute("INSERT INTO scan_item (id, name) VALUES (1, 'a'), (2, 'b')");
+            }
+            CountingRow.SCANS.set(0);
+            CountingRow.handle = mock(Blob.class);
+        }
+
+        @AfterEach
+        void dropDatabase() throws SQLException {
+            try (Statement statement = keeper.createStatement()) {
+                statement.execute("DROP ALL OBJECTS");
+            } finally {
+                keeper.close();
+            }
+        }
+
+        private int unhandledScans() throws SQLException {
+            final int before = CountingRow.SCANS.get();
+            assertEquals(2, JdbcUtil.createDao(PlainScanDao.class, h2DataSource).listRows().size());
+            return CountingRow.SCANS.getAndSet(before) - before;
+        }
+
+        private int scansOf(final Throwables.Runnable<SQLException> call) throws SQLException {
+            final int before = CountingRow.SCANS.get();
+            call.run();
+            return CountingRow.SCANS.get() - before;
+        }
+
+        @Test
+        void aHandlerActingBeforeTheCallOnlyDoesNotScanTheRows() throws SQLException {
+            final BeforeOnlyScanDao scanDao = JdbcUtil.createDao(BeforeOnlyScanDao.class, h2DataSource);
+            assertEquals(unhandledScans(), scansOf(() -> assertEquals(2, scanDao.listRows().size())));
+            verify(CountingRow.handle, never()).free();
+        }
+
+        @Test
+        void aFailingAfterInvokeStillReleasesTheHandlesOfTheRows() throws SQLException {
+            final RejectingScanDao scanDao = JdbcUtil.createDao(RejectingScanDao.class, h2DataSource);
+            final int unhandled = unhandledScans();
+            final int scans = scansOf(() -> assertEquals("rejected", assertThrows(IllegalStateException.class, scanDao::listRows).getMessage()));
+
+            assertTrue(scans >= unhandled + 2, "Each row is scanned for handles before afterInvoke can replace its cells");
+            verify(CountingRow.handle, atLeastOnce()).free();
+        }
+
+        @Test
+        void anExternalOnlyAfterInvokeScansExternalCallsOnly() throws SQLException {
+            final MixedScanDao scanDao = JdbcUtil.createDao(MixedScanDao.class, h2DataSource);
+            final int unhandled = unhandledScans();
+            MixedScanDao.AFTER_CALLS.set(0);
+
+            assertTrue(scansOf(() -> assertEquals(2, scanDao.listRows().size())) >= unhandled + 2);
+            assertEquals(1, MixedScanDao.AFTER_CALLS.get());
+
+            assertEquals(unhandled, scansOf(() -> assertEquals(2, scanDao.outer().size())), "A nested call scans no row that no afterInvoke can reject");
+            assertEquals(1, MixedScanDao.AFTER_CALLS.get(), "The external-only handler does not run for the nested call");
+            verify(CountingRow.handle, never()).free();
+        }
+    }
+
+    // ---- Local handler resolution vs Spring prototype ----
+
+    public interface LocalHandlerDao extends NonUpdateCrudDao<DaoImplIntegrationTest.UserAccount, Long, LocalHandlerDao> {
+        LocalHandler DAO_LOCAL_LIFECYCLE_HANDLER = new LocalHandler();
+
+        @Handler(qualifier = "DAO_LOCAL_LIFECYCLE_HANDLER")
+        default String getMessage() {
+            return "ok";
+        }
+    }
+
+    public static final class LocalHandler implements Jdbc.Handler<LocalHandlerDao> {
+        final AtomicInteger invocations = new AtomicInteger();
+
+        @Override
+        public void beforeInvoke(final LocalHandlerDao proxy, final Object[] args, final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> methodSignature) {
+            invocations.incrementAndGet();
+        }
+    }
+
+    public static final class PrototypeHandler implements Jdbc.Handler<Object> {
+    }
+
+    @Nested
+    @Tag("integration")
+    class LocalHandlerResolutionTests {
+        @AfterEach
+        void clearContext() {
+            new SpringApplicationContext().setApplicationContext(null);
+        }
+
+        @Test
+        void daoLocalHandlerDoesNotCreateAnUnusedSpringPrototype() {
+            final AtomicInteger created = new AtomicInteger();
+            LocalHandlerDao.DAO_LOCAL_LIFECYCLE_HANDLER.invocations.set(0);
+            try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext();
+                 com.zaxxer.hikari.HikariDataSource ds = (com.zaxxer.hikari.HikariDataSource) JdbcUtil
+                         .createHikariDataSource("jdbc:h2:mem:local_handler_review", "sa", "")) {
+                context.registerBean(SpringApplicationContext.class);
+                context.registerBean("DAO_LOCAL_LIFECYCLE_HANDLER", PrototypeHandler.class, () -> {
+                    created.incrementAndGet();
+                    return new PrototypeHandler();
+                }, definition -> definition.setScope(ConfigurableBeanFactory.SCOPE_PROTOTYPE));
+                context.refresh();
+
+                final LocalHandlerDao localDao = JdbcUtil.createDao(LocalHandlerDao.class, ds);
+                assertEquals("ok", localDao.getMessage());
+                assertEquals(1, LocalHandlerDao.DAO_LOCAL_LIFECYCLE_HANDLER.invocations.get());
+                assertEquals(0, created.get());
+            }
+        }
+    }
+
+    // ---- External-only handler forwarded selection snapshot ----
+
+    @Table("handler_snapshot_item")
+    public static class SnapshotItem {
+        @Id
+        private Long id;
+        private String name;
+        private String label;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
+
+    public static class NoopSnapshotHandler implements Jdbc.Handler<Object> {
+    }
+
+    @Handler(impl = NoopSnapshotHandler.class, filter = { "batchGet" })
+    public interface ExternalListHandlerDao extends CrudDao<SnapshotItem, Long, ExternalListHandlerDao> {
+        @Handler(impl = NoopSnapshotHandler.class, externalCallsOnly = true)
+        @Override
+        List<SnapshotItem> list(Collection<String> selectPropNames, Condition cond) throws SQLException;
+    }
+
+    @Test
+    @Tag("integration")
+    void nestedExternalOnlyHandlerStillSnapshotsForwardedSelection() throws SQLException {
+        final JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:handler_snapshot_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+        try (Connection conn = ds.getConnection();
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE handler_snapshot_item (id BIGINT PRIMARY KEY, name VARCHAR(64), label VARCHAR(64))");
+            stmt.execute("INSERT INTO handler_snapshot_item (id, name, label) VALUES (1, 'a', 'x'), (2, 'b', 'y')");
+        }
+
+        final ExternalListHandlerDao snapshotDao = JdbcUtil.createDao(ExternalListHandlerDao.class, ds);
+        final Collection<String> lyingSelection = new AbstractCollection<>() {
+            private final List<String> backing = List.of("name");
+
+            @Override
+            public Iterator<String> iterator() {
+                return backing.iterator();
+            }
+
+            @Override
+            public int size() {
+                return backing.size();
+            }
+
+            @Override
+            public boolean contains(final Object o) {
+                return "id".equals(o) || backing.contains(o);
+            }
+        };
+
+        final List<SnapshotItem> rows = snapshotDao.batchGet(List.of(1L, 2L), lyingSelection, 1);
+        assertEquals(2, rows.size());
+        assertEquals(Set.of("a", "b"), Set.of(rows.get(0).getName(), rows.get(1).getName()));
     }
 }

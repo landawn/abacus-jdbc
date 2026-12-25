@@ -1,6 +1,7 @@
 package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -8,26 +9,47 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.lang.reflect.Method;
 import java.sql.Array;
+import java.sql.CallableStatement;
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLXML;
+import java.sql.Statement;
 import java.sql.Timestamp;
 import java.sql.Types;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.Set;
 
+import javax.sql.DataSource;
+
+import org.h2.jdbcx.JdbcDataSource;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -35,7 +57,10 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
+import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.jdbc.DaoImplQueryContractIntegrationTest.ReviewRow;
+import com.landawn.abacus.jdbc.DaoImplQueryContractIntegrationTest.ScoreRecord;
 import com.landawn.abacus.jdbc.annotation.Bind;
 import com.landawn.abacus.jdbc.annotation.CacheResult;
 import com.landawn.abacus.jdbc.annotation.CacheSerialization;
@@ -45,16 +70,24 @@ import com.landawn.abacus.jdbc.annotation.Query;
 import com.landawn.abacus.jdbc.annotation.SqlFragment;
 import com.landawn.abacus.jdbc.annotation.SqlScript;
 import com.landawn.abacus.jdbc.annotation.Transactional;
+import com.landawn.abacus.jdbc.dao.CrudDao;
 import com.landawn.abacus.jdbc.dao.Dao;
+import com.landawn.abacus.jdbc.dao.DaoBase;
 import com.landawn.abacus.jdbc.dao.ReadOnlyDao;
+import com.landawn.abacus.type.AbstractType;
+import com.landawn.abacus.type.TypeFactory;
 import com.landawn.abacus.util.Dataset;
+import com.landawn.abacus.util.EntityId;
 import com.landawn.abacus.util.Holder;
+import com.landawn.abacus.util.ImmutableList;
+import com.landawn.abacus.util.RowDataset;
 import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.Tuple.Tuple3;
 import com.landawn.abacus.util.Tuple.Tuple4;
+import com.landawn.abacus.util.stream.Stream;
 import com.landawn.abacus.util.u;
 
-class DaoImplProcedureTest extends JdbcUtilTestSupport {
+public class DaoImplProcedureTest extends JdbcUtilTestSupport {
 
     private ProcedureDao dao;
 
@@ -2499,5 +2532,1021 @@ class DaoImplProcedureTest extends JdbcUtilTestSupport {
 
         @Query(value = "{call bind_values(?, ?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
         Jdbc.OutParamResult arrayInputs(Object[] values) throws SQLException;
+    }
+
+    // ---- Procedure system-time parameter binding validation ----
+
+    interface DuplicateNamedProcedureDao extends Dao<ReviewRow, DuplicateNamedProcedureDao> {
+        @Query(value = "{call p(:a, :b)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
+        Jdbc.OutParamResult run(@Bind("a") String first, @Bind("a") String second) throws SQLException;
+    }
+
+    interface DuplicatePositionalProcedureDao extends Dao<ReviewRow, DuplicatePositionalProcedureDao> {
+        @Query(value = "{call p(?, ?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
+        Jdbc.OutParamResult run(@Bind("a") String first, @Bind("a") String second) throws SQLException;
+    }
+
+    interface SingleReservedBindProcedureDao extends Dao<ReviewRow, SingleReservedBindProcedureDao> {
+        @Query(value = "{call p(:now)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true)
+        Jdbc.OutParamResult run(@Bind("now") Timestamp now) throws SQLException;
+    }
+
+    interface MultiReservedNowBindProcedureDao extends Dao<ReviewRow, MultiReservedNowBindProcedureDao> {
+        @Query(value = "{call p(:now, :a)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true)
+        Jdbc.OutParamResult run(@Bind("now") Timestamp now, @Bind("a") String a) throws SQLException;
+    }
+
+    interface MultiReservedSysDateBindProcedureDao extends Dao<ReviewRow, MultiReservedSysDateBindProcedureDao> {
+        @Query(value = "{call p(:a, :sysDate)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true)
+        Jdbc.OutParamResult run(@Bind("a") String a, @Bind("sysDate") java.sql.Date sysDate) throws SQLException;
+    }
+
+    interface NoInjectionProcedureDao extends Dao<ReviewRow, NoInjectionProcedureDao> {
+        @Query(value = "{call p(:now)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
+        Jdbc.OutParamResult runSingle(@Bind("now") Timestamp now) throws SQLException;
+
+        @Query(value = "{call p(:sysTime, :a)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
+        Jdbc.OutParamResult runMulti(@Bind("sysTime") Timestamp sysTime, @Bind("a") String a) throws SQLException;
+    }
+
+    interface InjectionWithOtherBindsProcedureDao extends Dao<ReviewRow, InjectionWithOtherBindsProcedureDao> {
+        @Query(value = "{call p(:now, :a)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true)
+        Jdbc.OutParamResult runSingle(@Bind("a") String a) throws SQLException;
+
+        @Query(value = "{call p(:a, :b, :sysTime)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true)
+        Jdbc.OutParamResult runMulti(@Bind("a") String a, @Bind("b") String b) throws SQLException;
+    }
+
+    interface PositionalReservedNameProcedureDao extends Dao<ReviewRow, PositionalReservedNameProcedureDao> {
+        @Query(value = "{call p(?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true)
+        Jdbc.OutParamResult run(@Bind("now") Timestamp now) throws SQLException;
+    }
+
+    @Nested
+    class SysTimeBindTests {
+        @Test
+        void singleParameterProcedureBindingReservedSysTimeIsRejected() {
+            final UnsupportedOperationException ex = assertThrows(UnsupportedOperationException.class,
+                    () -> JdbcUtil.createDao(SingleReservedBindProcedureDao.class, mockDataSource));
+            assertTrue(ex.getMessage().contains("injectCurrentTimeParameters"), ex.getMessage());
+            assertTrue(ex.getMessage().contains("run"), ex.getMessage());
+        }
+
+        @SuppressWarnings({ "rawtypes", "unchecked" })
+        @Test
+        void multiParameterProcedureBindingReservedSysTimeIsRejected() {
+            for (final Class<?> daoClass : new Class<?>[] { MultiReservedNowBindProcedureDao.class, MultiReservedSysDateBindProcedureDao.class }) {
+                final UnsupportedOperationException ex = assertThrows(UnsupportedOperationException.class,
+                        () -> JdbcUtil.createDao((Class) daoClass, mockDataSource), daoClass.getSimpleName());
+                assertTrue(ex.getMessage().contains("injectCurrentTimeParameters"), ex.getMessage());
+            }
+        }
+
+        @Test
+        void reservedSysTimeBindWithoutInjectionIsAcceptedAndBindsTheCallerValue() throws SQLException {
+            final NoInjectionProcedureDao localDao = JdbcUtil.createDao(NoInjectionProcedureDao.class, mockDataSource);
+            clearInvocations(mockCallableStatement);
+            final Timestamp ts = Timestamp.valueOf("2001-02-03 04:05:06");
+
+            localDao.runSingle(ts);
+            verify(mockCallableStatement).setTimestamp("now", ts);
+            verify(mockCallableStatement).execute();
+            clearInvocations(mockCallableStatement);
+
+            localDao.runMulti(ts, "x");
+            verify(mockCallableStatement).setTimestamp("sysTime", ts);
+            verify(mockCallableStatement).setString("a", "x");
+            verify(mockCallableStatement).execute();
+        }
+
+        @Test
+        void injectionWithOtherBindNamesIsAcceptedAndInjectsTheCurrentTime() throws SQLException {
+            final InjectionWithOtherBindsProcedureDao localDao = JdbcUtil.createDao(InjectionWithOtherBindsProcedureDao.class, mockDataSource);
+            clearInvocations(mockCallableStatement);
+
+            localDao.runSingle("x");
+            verify(mockCallableStatement).setString("a", "x");
+            verify(mockCallableStatement).setTimestamp(eq("now"), any(Timestamp.class));
+            clearInvocations(mockCallableStatement);
+
+            localDao.runMulti("x", "y");
+            verify(mockCallableStatement).setString("a", "x");
+            verify(mockCallableStatement).setString("b", "y");
+            verify(mockCallableStatement).setTimestamp(eq("sysTime"), any(Timestamp.class));
+        }
+
+        @Test
+        void positionalProcedureWithReservedBindNameIsAcceptedUnderInjection() throws SQLException {
+            final PositionalReservedNameProcedureDao localDao = JdbcUtil.createDao(PositionalReservedNameProcedureDao.class, mockDataSource);
+            clearInvocations(mockCallableStatement);
+            final Timestamp ts = Timestamp.valueOf("2001-02-03 04:05:06");
+
+            localDao.run(ts);
+            verify(mockCallableStatement).setTimestamp(eq("now"), any(Timestamp.class));
+            verify(mockCallableStatement).setTimestamp("now", ts);
+            verify(mockCallableStatement).execute();
+        }
+
+        @Test
+        void twoProcedureArgumentsCannotSetTheSameDriverParameter() {
+            for (final Class<? extends Dao<?, ?>> type : List.of(DuplicateNamedProcedureDao.class, DuplicatePositionalProcedureDao.class)) {
+                final UnsupportedOperationException failure = assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(type, mockDataSource));
+                assertTrue(failure.getMessage().contains("same named parameter"), failure.getMessage());
+            }
+        }
+    }
+
+    // ---- Procedure system-time positional input & variable-width batch validation ----
+
+    public static final class HandlerVisibleArgument implements Jdbc.Handler<DaoBase<?, ?>> {
+        static volatile Object afterArgument;
+
+        @Override
+        public void afterInvoke(final Object result, final DaoBase<?, ?> proxy, final Object[] args,
+                final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> signature) {
+            afterArgument = args[0];
+            if (args[0] instanceof final Set<?> inputs) {
+                @SuppressWarnings("unchecked")
+                final Set<String> strings = (Set<String>) inputs;
+                strings.add("after");
+            }
+        }
+    }
+
+    @Handler(impl = HandlerVisibleArgument.class, filter = "run")
+    interface TrailingNowSetDao extends Dao<ReviewRow, TrailingNowSetDao> {
+        @Query(value = "{call p(:a, :now)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true)
+        Jdbc.OutParamResult run(Set<String> inputs) throws SQLException;
+    }
+
+    interface VariableFragmentDao extends Dao<ReviewRow, VariableFragmentDao> {
+        @Query(value = "{call p({args})}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true, fragmentsContainNamedParameters = true)
+        Jdbc.OutParamResult run(List<String> values, @SqlFragment("args") String fragment) throws SQLException;
+    }
+
+    interface FragmentDao extends Dao<ReviewRow, FragmentDao> {
+        @Query(value = "{call p({args})}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true, fragmentsContainNamedParameters = true)
+        Jdbc.OutParamResult run(String value, @SqlFragment("args") String fragment) throws SQLException;
+    }
+
+    interface PositionalOutDao extends Dao<ReviewRow, PositionalOutDao> {
+        @OutParameter(position = 3, sqlType = Types.VARCHAR)
+        @Query(value = "{call p(:a, :now, :result)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true)
+        Jdbc.OutParamResult run(List<String> inputs) throws SQLException;
+    }
+
+    interface NamedOutDao extends Dao<ReviewRow, NamedOutDao> {
+        @OutParameter(name = "result", sqlType = Types.VARCHAR)
+        @Query(value = "{call p(:a, :now, :result)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true)
+        Jdbc.OutParamResult run(Object[] inputs) throws SQLException;
+    }
+
+    interface VariableBatchDao extends Dao<ReviewRow, VariableBatchDao> {
+        @Query(value = "{call p(:a, :now)}", procedure = true, batch = true, op = QueryOperation.update, injectCurrentTimeParameters = true)
+        int run(List<Object> rows) throws SQLException;
+
+        @Query(value = "{call p(:a, :now)}", procedure = true, batch = true, op = QueryOperation.update, injectCurrentTimeParameters = true)
+        int run(List<Object> rows, int batchSize) throws SQLException;
+    }
+
+    interface LeadingNowListDao extends Dao<ReviewRow, LeadingNowListDao> {
+        @Query(value = "{call p(:now, :a)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true)
+        Jdbc.OutParamResult run(List<String> inputs) throws SQLException;
+    }
+
+    interface LeadingNowArrayDao extends Dao<ReviewRow, LeadingNowArrayDao> {
+        @Query(value = "{call p(:now, :a)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true)
+        Jdbc.OutParamResult run(Object[] inputs) throws SQLException;
+    }
+
+    interface MiddleSysTimeListDao extends Dao<ReviewRow, MiddleSysTimeListDao> {
+        @Query(value = "{call p(:a, :sysTime, :b)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true)
+        Jdbc.OutParamResult run(List<String> inputs) throws SQLException;
+    }
+
+    interface LeadingNowBatchDao extends Dao<ReviewRow, LeadingNowBatchDao> {
+        @Query(value = "{call p(:now, :a)}", procedure = true, batch = true, op = QueryOperation.update, injectCurrentTimeParameters = true)
+        int run(List<String> rows) throws SQLException;
+    }
+
+    interface MiddleSysDateBatchDao extends Dao<ReviewRow, MiddleSysDateBatchDao> {
+        @Query(value = "{call p(:a, :sysDate, :b)}", procedure = true, batch = true, op = QueryOperation.update, injectCurrentTimeParameters = true)
+        int run(List<List<String>> rows) throws SQLException;
+    }
+
+    interface LeadingNowBoundBatchDao extends Dao<ReviewRow, LeadingNowBoundBatchDao> {
+        @Query(value = "{call p(:now, :a)}", procedure = true, batch = true, op = QueryOperation.update, injectCurrentTimeParameters = true)
+        int run(@Bind("a") List<String> rows) throws SQLException;
+    }
+
+    interface TrailingNowListDao extends Dao<ReviewRow, TrailingNowListDao> {
+        @Query(value = "{call p(:a, :b, :now)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true)
+        Jdbc.OutParamResult run(List<String> inputs) throws SQLException;
+    }
+
+    interface TrailingNowArrayDao extends Dao<ReviewRow, TrailingNowArrayDao> {
+        @Query(value = "{call p(:a, :now)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true)
+        Jdbc.OutParamResult run(Object[] inputs) throws SQLException;
+    }
+
+    interface TrailingNowBatchDao extends Dao<ReviewRow, TrailingNowBatchDao> {
+        @Query(value = "{call p(:a, :now)}", procedure = true, batch = true, op = QueryOperation.update, injectCurrentTimeParameters = true)
+        int run(List<String> rows) throws SQLException;
+    }
+
+    interface LeadingNowMapDao extends Dao<ReviewRow, LeadingNowMapDao> {
+        @Query(value = "{call p(:now, :a)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true)
+        Jdbc.OutParamResult run(Map<String, Object> inputs) throws SQLException;
+    }
+
+    static final class ProcedureBatchLabels extends ArrayList<String> {
+        private static final long serialVersionUID = 1L;
+
+        static {
+            TypeFactory.registerType(ProcedureBatchLabels.class.getCanonicalName(), new AbstractType<ProcedureBatchLabels>("ProcedureBatchLabels") {
+                @Override
+                public Class<ProcedureBatchLabels> javaType() {
+                    return ProcedureBatchLabels.class;
+                }
+
+                @Override
+                public String stringOf(final ProcedureBatchLabels labels) {
+                    return "encoded-" + labels.getFirst();
+                }
+
+                @Override
+                public ProcedureBatchLabels valueOf(final String value) {
+                    return new ProcedureBatchLabels(value);
+                }
+
+                @Override
+                public void set(final PreparedStatement stmt, final int index, final ProcedureBatchLabels labels) throws SQLException {
+                    stmt.setString(index, stringOf(labels));
+                }
+            });
+        }
+
+        ProcedureBatchLabels(final String value) {
+            add(value);
+        }
+    }
+
+    interface EncodedBatchDao extends Dao<ReviewRow, EncodedBatchDao> {
+        @Query(value = "{call p(?)}", procedure = true, batch = true, collectionAsSingleParameter = true, op = QueryOperation.update)
+        int plain(List<ProcedureBatchLabels> rows) throws SQLException;
+
+        @Query(value = "{call p(:a, :now)}", procedure = true, batch = true, batchSize = 1, collectionAsSingleParameter = true, op = QueryOperation.update, injectCurrentTimeParameters = true)
+        int timed(List<ProcedureBatchLabels> rows) throws SQLException;
+
+        @Query(value = "INSERT INTO t(v) VALUES (?)", batch = true, collectionAsSingleParameter = true)
+        void insertPlain(List<ProcedureBatchLabels> rows) throws SQLException;
+    }
+
+    interface SingleValueBatchDao extends Dao<ReviewRow, SingleValueBatchDao> {
+        @Query(value = "{call p(:a, :now, :b)}", procedure = true, batch = true, collectionAsSingleParameter = true, op = QueryOperation.update, injectCurrentTimeParameters = true)
+        int run(List<String> rows) throws SQLException;
+    }
+
+    interface FixedInputBeforeNowAndOutDao extends Dao<ReviewRow, FixedInputBeforeNowAndOutDao> {
+        @Query(value = "{call p(:a, :now, :out)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true)
+        Jdbc.OutParamResult run(String a) throws SQLException;
+    }
+
+    interface LeadingNowDao extends Dao<ReviewRow, LeadingNowDao> {
+        @Query(value = "{call p(:now, :a)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true)
+        Jdbc.OutParamResult run(String a) throws SQLException;
+    }
+
+    interface MiddleSysDateDao extends Dao<ReviewRow, MiddleSysDateDao> {
+        @Query(value = "{call p(:a, :sysDate, :b)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true)
+        Jdbc.OutParamResult run(String a, String b) throws SQLException;
+    }
+
+    interface TrailingNowDao extends Dao<ReviewRow, TrailingNowDao> {
+        @Query(value = "{call p(:a, :now)}", procedure = true, op = QueryOperation.executeAndGetOutParameters, injectCurrentTimeParameters = true)
+        Jdbc.OutParamResult run(String a) throws SQLException;
+    }
+
+    @Nested
+    class SysTimePositionalInputTests {
+        @Test
+        void aSystemTimeMarkerAmongThePositionalInputsIsRejectedAtCreation() {
+            for (final Class<? extends Dao<?, ?>> type : List.of(LeadingNowDao.class, MiddleSysDateDao.class)) {
+                final UnsupportedOperationException failure = assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(type, mockDataSource),
+                        type.getSimpleName());
+                assertTrue(failure.getMessage().contains("@Bind"), failure.getMessage());
+                assertTrue(failure.getMessage().contains("run"), failure.getMessage());
+            }
+        }
+
+        @Test
+        void systemTimeMarkersAfterThePositionalInputsStillWork() throws SQLException {
+            final TrailingNowDao localDao = JdbcUtil.createDao(TrailingNowDao.class, mockDataSource);
+            clearInvocations(mockCallableStatement);
+
+            localDao.run("x");
+            verify(mockCallableStatement).setString(1, "x");
+            verify(mockCallableStatement).setTimestamp(eq("now"), any(Timestamp.class));
+            verify(mockCallableStatement).execute();
+        }
+
+        @Test
+        void aSystemTimeMarkerBeforeAnotherMarkerIsRejectedForVariableSizeInputsAndBatches() {
+            for (final Class<? extends Dao<?, ?>> type : List.of(LeadingNowListDao.class, LeadingNowArrayDao.class, MiddleSysTimeListDao.class,
+                    LeadingNowBatchDao.class, MiddleSysDateBatchDao.class)) {
+                final UnsupportedOperationException failure = assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(type, mockDataSource),
+                        type.getSimpleName());
+                assertTrue(failure.getMessage().contains("system-time"), failure.getMessage());
+                assertTrue(failure.getMessage().contains("run"), failure.getMessage());
+            }
+
+            final UnsupportedOperationException boundBatchFailure = assertThrows(UnsupportedOperationException.class,
+                    () -> JdbcUtil.createDao(LeadingNowBoundBatchDao.class, mockDataSource), LeadingNowBoundBatchDao.class.getSimpleName());
+            assertTrue(boundBatchFailure.getMessage().contains("@Bind is not supported on batch method"), boundBatchFailure.getMessage());
+        }
+
+        @Test
+        void variableSizeInputsBeforeTrailingSystemTimeMarkersStillWork() throws SQLException {
+            final TrailingNowListDao listDao = JdbcUtil.createDao(TrailingNowListDao.class, mockDataSource);
+            final TrailingNowArrayDao arrayDao = JdbcUtil.createDao(TrailingNowArrayDao.class, mockDataSource);
+            clearInvocations(mockCallableStatement);
+
+            listDao.run(List.of("x", "y"));
+            verify(mockCallableStatement).setString(1, "x");
+            verify(mockCallableStatement).setString(2, "y");
+            verify(mockCallableStatement).setTimestamp(eq("now"), any(Timestamp.class));
+            verify(mockCallableStatement).execute();
+
+            clearInvocations(mockCallableStatement);
+            arrayDao.run(new Object[] { "z" });
+            verify(mockCallableStatement).setString(1, "z");
+            verify(mockCallableStatement).setTimestamp(eq("now"), any(Timestamp.class));
+        }
+
+        @Test
+        void aBatchWithTrailingSystemTimeMarkersStillWorks() throws SQLException {
+            when(mockCallableStatement.executeBatch()).thenReturn(new int[] { 1, 1 });
+            final TrailingNowBatchDao localDao = JdbcUtil.createDao(TrailingNowBatchDao.class, mockDataSource);
+            clearInvocations(mockCallableStatement);
+
+            localDao.run(List.of("x", "y"));
+            verify(mockCallableStatement).setString(1, "x");
+            verify(mockCallableStatement).setString(1, "y");
+            verify(mockCallableStatement, times(2)).setTimestamp(eq("now"), any(Timestamp.class));
+            verify(mockCallableStatement, times(2)).addBatch();
+        }
+
+        @Test
+        void layoutsThatCannotReceiveAPositionalInputAreStillAccepted() throws SQLException {
+            final LeadingNowMapDao mapDao = JdbcUtil.createDao(LeadingNowMapDao.class, mockDataSource);
+            JdbcUtil.createDao(SingleValueBatchDao.class, mockDataSource);
+            JdbcUtil.createDao(FixedInputBeforeNowAndOutDao.class, mockDataSource);
+            clearInvocations(mockCallableStatement);
+
+            mapDao.run(Map.of("a", "x"));
+            verify(mockCallableStatement, never()).setString(anyInt(), any());
+            verify(mockCallableStatement).setTimestamp(eq("now"), any(Timestamp.class));
+        }
+
+        @Test
+        void variableInputsMayEndBeforeAClockAndRegisteredOutput() throws SQLException {
+            final PositionalOutDao positional = JdbcUtil.createDao(PositionalOutDao.class, mockDataSource);
+            final NamedOutDao named = JdbcUtil.createDao(NamedOutDao.class, mockDataSource);
+            clearInvocations(mockCallableStatement);
+
+            positional.run(List.of("x"));
+            named.run(new Object[] { "y" });
+            verify(mockCallableStatement).registerOutParameter(3, Types.VARCHAR);
+            verify(mockCallableStatement).registerOutParameter("result", Types.VARCHAR);
+            verify(mockCallableStatement, times(2)).setTimestamp(eq("now"), any(Timestamp.class));
+            verify(mockCallableStatement, times(2)).execute();
+        }
+
+        @Test
+        void actualArgumentAndBatchRowWidthsAreCheckedBeforeBinding() {
+            final TrailingNowListDao list = JdbcUtil.createDao(TrailingNowListDao.class, mockDataSource);
+            final TrailingNowArrayDao array = JdbcUtil.createDao(TrailingNowArrayDao.class, mockDataSource);
+            final VariableBatchDao batch = JdbcUtil.createDao(VariableBatchDao.class, mockDataSource);
+            clearInvocations(mockCallableStatement);
+
+            assertThrows(IllegalArgumentException.class, () -> list.run(List.of("x", "y", "z")));
+            assertThrows(IllegalArgumentException.class, () -> array.run(new Object[] { "x", "y" }));
+            assertThrows(IllegalArgumentException.class, () -> batch.run(List.of(List.of("x"), List.of("y", "z"))));
+            assertThrows(IllegalArgumentException.class, () -> batch.run(List.of(new Object[] { "x" }, new Object[] { "y", "z" })));
+            verifyNoInteractions(mockCallableStatement);
+        }
+
+        @Test
+        void validationUsesTheSameBatchSnapshotAsTheDriver() {
+            final VariableBatchDao localDao = JdbcUtil.createDao(VariableBatchDao.class, mockDataSource);
+            final List<Object> rows = new ArrayList<>() {
+                @Override
+                public Object[] toArray() {
+                    final Object[] snapshot = super.toArray();
+                    clear();
+                    return snapshot;
+                }
+            };
+            rows.add(List.of("a", "would overwrite now"));
+            clearInvocations(mockCallableStatement);
+
+            assertThrows(IllegalArgumentException.class, () -> localDao.run(rows));
+            assertTrue(rows.isEmpty());
+            verifyNoInteractions(mockCallableStatement);
+        }
+
+        @Test
+        void preparationCannotGrowABatchRowIntoTheTimePosition() throws SQLException {
+            final VariableBatchDao localDao = JdbcUtil.createDao(VariableBatchDao.class, mockDataSource);
+            final List<String> row = new ArrayList<>(List.of("second"));
+            when(mockConnection.prepareCall(anyString())).thenAnswer(invocation -> {
+                row.add("overlap");
+                return mockCallableStatement;
+            });
+            when(mockCallableStatement.executeBatch()).thenReturn(new int[] { 1, 1 });
+
+            localDao.run(List.of(List.of("first"), row));
+
+            assertTrue(row.contains("overlap"));
+            verify(mockCallableStatement).setString(1, "first");
+            verify(mockCallableStatement).setString(1, "second");
+            verify(mockCallableStatement, never()).setString(eq(2), anyString());
+            verify(mockCallableStatement, times(2)).setTimestamp(eq("now"), any(Timestamp.class));
+            verify(mockCallableStatement, times(2)).addBatch();
+        }
+
+        @ParameterizedTest
+        @ValueSource(ints = { 1, 2, 3 })
+        void laterMutableProcedureRowsAreSnapshottedAlongsideAnEarlierScalar(final int batchSize) throws SQLException {
+            final VariableBatchDao localDao = JdbcUtil.createDao(VariableBatchDao.class, mockDataSource);
+            final List<String> list = new ArrayList<>(List.of("second"));
+            final Object[] array = { "third" };
+            when(mockConnection.prepareCall(anyString())).thenAnswer(invocation -> {
+                list.set(0, "changed");
+                array[0] = "changed";
+                return mockCallableStatement;
+            });
+            when(mockCallableStatement.executeBatch())
+                    .thenReturn(batchSize == 1 ? new int[] { 1 } : batchSize == 2 ? new int[] { 1, 1 } : new int[] { 1, 1, 1 }, new int[] { 1 });
+
+            assertEquals(3, localDao.run(List.of("first", list, array), batchSize));
+            assertEquals("changed", list.get(0));
+            assertEquals("changed", array[0]);
+            verify(mockCallableStatement).setString(1, "first");
+            verify(mockCallableStatement).setString(1, "second");
+            verify(mockCallableStatement).setString(1, "third");
+            verify(mockCallableStatement, never()).setString(1, "changed");
+            verify(mockCallableStatement, times(3)).setTimestamp(eq("now"), any(Timestamp.class));
+        }
+
+        @Test
+        void collectionAndArrayFirstChunksAcceptScalarAndNullRows() throws SQLException {
+            final VariableBatchDao localDao = JdbcUtil.createDao(VariableBatchDao.class, mockDataSource);
+            when(mockCallableStatement.executeBatch()).thenReturn(new int[] { 1, 1 });
+            assertEquals(4, localDao.run(java.util.Arrays.asList(List.of("one"), "two", new String[] { "three" }, null), 2));
+            verify(mockCallableStatement).setString(1, "one");
+            verify(mockCallableStatement).setString(1, "two");
+            verify(mockCallableStatement).setString(1, "three");
+            verify(mockCallableStatement).setObject(1, null);
+            verify(mockCallableStatement, times(4)).setTimestamp(eq("now"), any(Timestamp.class));
+        }
+
+        @Test
+        void preparationCannotGrowASingleCallIntoTheTimePosition() throws SQLException {
+            final TrailingNowListDao localDao = JdbcUtil.createDao(TrailingNowListDao.class, mockDataSource);
+            final List<String> inputs = new ArrayList<>(List.of("first", "second"));
+            when(mockConnection.prepareCall(anyString())).thenAnswer(invocation -> {
+                inputs.add("overlap");
+                return mockCallableStatement;
+            });
+
+            localDao.run(inputs);
+
+            assertTrue(inputs.contains("overlap"));
+            verify(mockCallableStatement).setString(1, "first");
+            verify(mockCallableStatement).setString(2, "second");
+            verify(mockCallableStatement, never()).setString(eq(3), anyString());
+            verify(mockCallableStatement).setTimestamp(eq("now"), any(Timestamp.class));
+        }
+
+        @Test
+        void variableInputsFollowTheClockPositionInEachExpandedFragment() throws SQLException {
+            final VariableFragmentDao localDao = JdbcUtil.createDao(VariableFragmentDao.class, mockDataSource);
+            clearInvocations(mockCallableStatement);
+
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> localDao.run(List.of("x"), ":a, :now, :b"));
+            assertTrue(failure.getMessage().contains("marker 2"), failure.getMessage());
+            verifyNoInteractions(mockCallableStatement);
+
+            localDao.run(List.of("x", "y"), ":a, :b");
+            verify(mockCallableStatement).setString(1, "x");
+            verify(mockCallableStatement).setString(2, "y");
+            verify(mockCallableStatement, never()).setTimestamp(anyString(), any(Timestamp.class));
+            verify(mockCallableStatement).execute();
+        }
+
+        @Test
+        void theExpandedSqlDeterminesTheTimeMarkerPosition() throws SQLException {
+            final FragmentDao localDao = JdbcUtil.createDao(FragmentDao.class, mockDataSource);
+            clearInvocations(mockCallableStatement);
+            assertThrows(IllegalArgumentException.class, () -> localDao.run("x", ":now, :value"));
+            verifyNoInteractions(mockCallableStatement);
+
+            localDao.run("x", ":value, :now");
+            verify(mockCallableStatement).setString(1, "x");
+            verify(mockCallableStatement).setTimestamp(eq("now"), any(Timestamp.class));
+        }
+
+        @Test
+        void theSnapshotUsedForBindingDoesNotReplaceTheHandlerVisibleArgument() throws SQLException {
+            HandlerVisibleArgument.afterArgument = null;
+            final TrailingNowSetDao localDao = JdbcUtil.createDao(TrailingNowSetDao.class, mockDataSource);
+            final Set<String> inputs = new LinkedHashSet<>(List.of("x"));
+            clearInvocations(mockCallableStatement);
+
+            localDao.run(inputs);
+
+            assertTrue(HandlerVisibleArgument.afterArgument == inputs);
+            assertTrue(inputs.contains("after"));
+            verify(mockCallableStatement).setString(1, "x");
+            verify(mockCallableStatement).setTimestamp(eq("now"), any(Timestamp.class));
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = { false, true })
+        void aCollectionBoundAsOneParameterKeepsItsRegisteredJdbcType(final boolean timed) throws SQLException {
+            final List<ProcedureBatchLabels> rows = List.of(new ProcedureBatchLabels("alpha"), new ProcedureBatchLabels("beta"));
+            final EncodedBatchDao localDao = JdbcUtil.createDao(EncodedBatchDao.class, mockDataSource);
+            when(mockCallableStatement.executeBatch()).thenReturn(timed ? new int[] { 1 } : new int[] { 1, 1 });
+            assertEquals(2, timed ? localDao.timed(rows) : localDao.plain(rows));
+            verify(mockCallableStatement).setString(1, "encoded-alpha");
+            verify(mockCallableStatement).setString(1, "encoded-beta");
+            verify(mockCallableStatement, times(timed ? 2 : 0)).setTimestamp(eq("now"), any(Timestamp.class));
+            verify(mockCallableStatement, times(2)).addBatch();
+            verify(mockCallableStatement, times(timed ? 2 : 1)).executeBatch();
+            verify(mockCallableStatement).close();
+        }
+
+        @Test
+        void aCollectionBoundAsOneParameterKeepsItsRegisteredJdbcTypeInBatchInsert() throws SQLException {
+            final List<ProcedureBatchLabels> rows = List.of(new ProcedureBatchLabels("alpha"), new ProcedureBatchLabels("beta"));
+            final EncodedBatchDao localDao = JdbcUtil.createDao(EncodedBatchDao.class, mockDataSource);
+            when(mockPreparedStatement.executeBatch()).thenReturn(new int[] { 1, 1 });
+            localDao.insertPlain(rows);
+            verify(mockPreparedStatement).setString(1, "encoded-alpha");
+            verify(mockPreparedStatement).setString(1, "encoded-beta");
+            verify(mockPreparedStatement, times(2)).addBatch();
+            verify(mockPreparedStatement).executeBatch();
+            verify(mockPreparedStatement).close();
+        }
+
+        @Test
+        void aSingleValueProcedureBatchSkipsEmptyInputAndClosesOnBindingFailure() throws SQLException {
+            final EncodedBatchDao localDao = JdbcUtil.createDao(EncodedBatchDao.class, mockDataSource);
+            assertEquals(0, localDao.plain(null));
+            assertEquals(0, localDao.timed(List.of()));
+            verify(mockConnection, never()).prepareCall(anyString());
+
+            final SQLException failure = new SQLException("binding failed");
+            doThrow(failure).when(mockCallableStatement).setString(1, "encoded-bad");
+            assertSame(failure, assertThrows(SQLException.class, () -> localDao.plain(List.of(new ProcedureBatchLabels("bad")))));
+            verify(mockCallableStatement, never()).executeBatch();
+            verify(mockCallableStatement).close();
+        }
+
+        @Test
+        void aRegisteredCollectionStillSuppliesPositionsWhenDecompositionIsEnabled() throws SQLException {
+            final VariableBatchDao localDao = JdbcUtil.createDao(VariableBatchDao.class, mockDataSource);
+            when(mockCallableStatement.executeBatch()).thenReturn(new int[] { 1 });
+            assertEquals(1, localDao.run(List.of(new ProcedureBatchLabels("alpha"))));
+            verify(mockCallableStatement).setString(1, "alpha");
+            verify(mockCallableStatement).setTimestamp(eq("now"), any(Timestamp.class));
+            verify(mockCallableStatement).close();
+        }
+    }
+
+    // ---- Procedure entity parameter binding rules ----
+
+    interface PositionalBoundBeanDao extends CrudDao<ReviewRow, Long, PositionalBoundBeanDao> {
+        @Query(value = "{call update_score(?)}", procedure = true, op = QueryOperation.update)
+        int updateScore(@Bind("score") ReviewRow row) throws SQLException;
+    }
+
+    interface PositionalBoundRecordDao extends CrudDao<ReviewRow, Long, PositionalBoundRecordDao> {
+        @Query(value = "{call update_score(?)}", procedure = true, op = QueryOperation.update)
+        int updateScore(@Bind("score") ScoreRecord score) throws SQLException;
+    }
+
+    interface PositionalBoundEntityIdDao extends CrudDao<ReviewRow, Long, PositionalBoundEntityIdDao> {
+        @Query(value = "{call update_score(?)}", procedure = true, op = QueryOperation.update)
+        int updateScore(@Bind("score") EntityId score) throws SQLException;
+    }
+
+    interface PositionalSingleValueBeanDao extends CrudDao<ReviewRow, Long, PositionalSingleValueBeanDao> {
+        @Query(value = "{call update_score(?)}", procedure = true, op = QueryOperation.update, collectionAsSingleParameter = true)
+        int updateScore(ReviewRow row) throws SQLException;
+    }
+
+    interface PositionalBoundMapDao extends CrudDao<ReviewRow, Long, PositionalBoundMapDao> {
+        @Query(value = "{call update_score(?)}", procedure = true, op = QueryOperation.update)
+        int updateScore(@Bind("score") Map<String, Object> score) throws SQLException;
+    }
+
+    interface NamedBoundBeanDao extends CrudDao<ReviewRow, Long, NamedBoundBeanDao> {
+        @Query(value = "{call update_score(:score)}", procedure = true, op = QueryOperation.update)
+        int updateScore(@Bind("score") ReviewRow row) throws SQLException;
+    }
+
+    interface NamedUnboundBeanDao extends CrudDao<ReviewRow, Long, NamedUnboundBeanDao> {
+        @Query(value = "{call update_score(:id, :score)}", procedure = true, op = QueryOperation.update)
+        int updateScore(ReviewRow row) throws SQLException;
+    }
+
+    interface NamedUnboundRecordDao extends CrudDao<ReviewRow, Long, NamedUnboundRecordDao> {
+        @Query(value = "{call update_score(:score)}", procedure = true, op = QueryOperation.update)
+        int updateScore(ScoreRecord score) throws SQLException;
+    }
+
+    interface NamedUnboundEntityIdDao extends CrudDao<ReviewRow, Long, NamedUnboundEntityIdDao> {
+        @Query(value = "{call update_score(:score)}", procedure = true, op = QueryOperation.update)
+        int updateScore(EntityId score) throws SQLException;
+    }
+
+    interface NamedSingleValueBeanDao extends CrudDao<ReviewRow, Long, NamedSingleValueBeanDao> {
+        @Query(value = "{call update_score(:score)}", procedure = true, op = QueryOperation.update, collectionAsSingleParameter = true)
+        int updateScore(ReviewRow row) throws SQLException;
+    }
+
+    interface NamedUnboundMapDao extends CrudDao<ReviewRow, Long, NamedUnboundMapDao> {
+        @Query(value = "{call update_score(:score)}", procedure = true, op = QueryOperation.update)
+        int updateScore(Map<String, Object> score) throws SQLException;
+    }
+
+    @Nested
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    class EntityParameterBindingTests {
+        private DataSource dataSource;
+        private CallableStatement statement;
+
+        @BeforeEach
+        void setUp() throws SQLException {
+            dataSource = mock(DataSource.class);
+            final Connection connection = mock(Connection.class);
+            final DatabaseMetaData metadata = mock(DatabaseMetaData.class);
+            statement = mock(CallableStatement.class);
+            when(dataSource.getConnection()).thenReturn(connection);
+            when(connection.getMetaData()).thenReturn(metadata);
+            when(metadata.getDatabaseProductName()).thenReturn("H2");
+            when(metadata.getDatabaseProductVersion()).thenReturn("2");
+            when(connection.prepareCall(anyString())).thenReturn(statement);
+            when(statement.executeUpdate()).thenReturn(1);
+        }
+
+        @Test
+        void positionalProcedureRejectsBoundEntityParameters() {
+            for (final Class<?> daoClass : new Class<?>[] { PositionalBoundBeanDao.class, PositionalBoundRecordDao.class, PositionalBoundEntityIdDao.class,
+                    PositionalSingleValueBeanDao.class }) {
+                final UnsupportedOperationException e = assertThrows(UnsupportedOperationException.class,
+                        () -> JdbcUtil.createDao((Class) daoClass, dataSource), daoClass.getSimpleName());
+                assertTrue(e.getMessage().contains("positional procedure call"), e.getMessage());
+                assertTrue(e.getMessage().contains("pass a Map"), e.getMessage());
+            }
+        }
+
+        @Test
+        void positionalProcedureStillAcceptsABoundMap() throws SQLException {
+            final PositionalBoundMapDao localDao = JdbcUtil.createDao(PositionalBoundMapDao.class, dataSource);
+            assertEquals(1, localDao.updateScore(Map.of("score", 42)));
+            verify(statement).executeUpdate();
+        }
+
+        @Test
+        void namedProcedureBindsABoundBeanAsOneValue() throws SQLException {
+            final NamedBoundBeanDao localDao = JdbcUtil.createDao(NamedBoundBeanDao.class, dataSource);
+            final ReviewRow row = new ReviewRow();
+            row.setScore(7);
+            assertEquals(1, localDao.updateScore(row));
+            assertTrue(mockingDetails(statement).getInvocations()
+                    .stream()
+                    .anyMatch(call -> call.getMethod().getName().startsWith("set") && call.getArguments().length == 2 && "score".equals(call.getArgument(0))),
+                    mockingDetails(statement).getInvocations().toString());
+            verify(statement).executeUpdate();
+        }
+
+        @Test
+        void namedProcedureRejectsAnUnboundEntityParameterAtCreation() {
+            for (final Class<?> daoClass : new Class<?>[] { NamedUnboundBeanDao.class, NamedUnboundRecordDao.class, NamedUnboundEntityIdDao.class }) {
+                final UnsupportedOperationException e = assertThrows(UnsupportedOperationException.class,
+                        () -> JdbcUtil.createDao((Class) daoClass, dataSource), daoClass.getSimpleName());
+                assertTrue(e.getMessage().contains("cannot supply the parameters of a procedure call"), e.getMessage());
+                assertTrue(e.getMessage().contains("@Bind"), e.getMessage());
+                assertTrue(e.getMessage().contains("collectionAsSingleParameter"), e.getMessage());
+            }
+        }
+
+        @Test
+        void namedProcedureStillBindsABeanAsOneValueWithCollectionAsSingleParameter() throws SQLException {
+            final NamedSingleValueBeanDao localDao = JdbcUtil.createDao(NamedSingleValueBeanDao.class, dataSource);
+            final ReviewRow row = new ReviewRow();
+            assertEquals(1, localDao.updateScore(row));
+            verify(statement).setString(eq(1), anyString());
+            verify(statement).executeUpdate();
+        }
+
+        @Test
+        void namedProcedureStillAcceptsAnUnboundMap() throws SQLException {
+            final NamedUnboundMapDao localDao = JdbcUtil.createDao(NamedUnboundMapDao.class, dataSource);
+            assertEquals(1, localDao.updateScore(Map.of("score", 42)));
+            verify(statement).executeUpdate();
+        }
+    }
+
+    // ---- Procedure Tuple2<List<T>, OutParamResult> with QueryOperation.query ----
+
+    @Table("proc_tuple_row")
+    public static class ProcTupleRow {
+        private String v;
+
+        public String getV() {
+            return v;
+        }
+
+        public void setV(final String v) {
+            this.v = v;
+        }
+    }
+
+    public interface ProcTupleRowsDao extends Dao<ProcTupleRow, ProcTupleRowsDao> {
+        @Query(value = "{call proc_tuple_rows()}", procedure = true, op = QueryOperation.query)
+        Tuple2<List<String>, Jdbc.OutParamResult> rows() throws SQLException;
+
+        @Query(value = "{call proc_tuple_rows()}", procedure = true)
+        Tuple2<List<String>, Jdbc.OutParamResult> rowsByDefault() throws SQLException;
+    }
+
+    public static ResultSet procTupleRows(final Connection connection) throws SQLException {
+        return connection.createStatement().executeQuery("SELECT 'a' AS v UNION ALL SELECT 'b'");
+    }
+
+    @Nested
+    class TupleQueryListTests {
+        private Connection keeper;
+        private JdbcDataSource ds;
+
+        @BeforeEach
+        void setUp() throws SQLException {
+            ds = new JdbcDataSource();
+            ds.setURL("jdbc:h2:mem:proc_tuple_query_list;DB_CLOSE_DELAY=-1");
+            keeper = ds.getConnection();
+            try (Statement stmt = keeper.createStatement()) {
+                stmt.execute("CREATE ALIAS proc_tuple_rows FOR 'com.landawn.abacus.jdbc.DaoImplProcedureTest.procTupleRows'");
+            }
+        }
+
+        @AfterEach
+        void tearDown() throws SQLException {
+            try (Statement stmt = keeper.createStatement()) {
+                stmt.execute("SHUTDOWN");
+            } finally {
+                keeper.close();
+            }
+        }
+
+        @Test
+        void queryOperationWithAListTypedFirstElementReadsTheRows() throws SQLException {
+            final ProcTupleRowsDao localDao = JdbcUtil.createDao(ProcTupleRowsDao.class, ds);
+
+            assertEquals(List.of("a", "b"), localDao.rows()._1);
+            assertEquals(localDao.rowsByDefault()._1, localDao.rows()._1);
+        }
+    }
+
+    // ---- @OutParameter validation, scale/typeName, and procedure dispatch ----
+
+    public interface NegativeOutPositionDao extends Dao<ProcTupleRow, NegativeOutPositionDao> {
+        @Query(value = "{call p(?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
+        @OutParameter(position = -2, sqlType = Types.INTEGER)
+        Jdbc.OutParamResult call() throws SQLException;
+    }
+
+    public interface NegativePositionWithNameOutDao extends Dao<ProcTupleRow, NegativePositionWithNameOutDao> {
+        @Query(value = "{call p(?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
+        @OutParameter(name = "x", position = -2, sqlType = Types.INTEGER)
+        Jdbc.OutParamResult call() throws SQLException;
+    }
+
+    public interface MixedStyleOutDao extends Dao<ProcTupleRow, MixedStyleOutDao> {
+        @Query(value = "{call p(?, ?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
+        @OutParameter(position = 1, sqlType = Types.INTEGER)
+        @OutParameter(name = "msg", sqlType = Types.VARCHAR)
+        Jdbc.OutParamResult call() throws SQLException;
+    }
+
+    public interface InvalidScaleOutDao extends Dao<ProcTupleRow, InvalidScaleOutDao> {
+        @Query(value = "{call p(?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
+        @OutParameter(position = 1, sqlType = Types.DECIMAL, scale = -2)
+        Jdbc.OutParamResult call() throws SQLException;
+    }
+
+    public interface BlankTypeNameOutDao extends Dao<ProcTupleRow, BlankTypeNameOutDao> {
+        @Query(value = "{call p(?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
+        @OutParameter(position = 1, sqlType = Types.STRUCT, typeName = "  ")
+        Jdbc.OutParamResult call() throws SQLException;
+    }
+
+    public interface BothScaleAndTypeNameOutDao extends Dao<ProcTupleRow, BothScaleAndTypeNameOutDao> {
+        @Query(value = "{call p(?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
+        @OutParameter(position = 1, sqlType = Types.DECIMAL, scale = 2, typeName = "MY_TYPE")
+        Jdbc.OutParamResult call() throws SQLException;
+    }
+
+    public interface ZeroScaleAndTypeNameOutDao extends Dao<ProcTupleRow, ZeroScaleAndTypeNameOutDao> {
+        @Query(value = "{call p(?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
+        @OutParameter(position = 1, sqlType = Types.DECIMAL, scale = 0, typeName = "MY_TYPE")
+        Jdbc.OutParamResult call() throws SQLException;
+    }
+
+    public interface ScaleAndTypeNameOutDao extends Dao<ProcTupleRow, ScaleAndTypeNameOutDao> {
+        @Query(value = "{call p(?, ?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
+        @OutParameter(position = 1, sqlType = Types.DECIMAL, scale = 2)
+        @OutParameter(position = 2, sqlType = Types.STRUCT, typeName = "SCHEMA.ADDR")
+        Jdbc.OutParamResult positionalOut() throws SQLException;
+
+        @Query(value = "{call p(?, ?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
+        @OutParameter(name = "amount", sqlType = Types.NUMERIC, scale = 4)
+        @OutParameter(name = "payload", sqlType = Types.ARRAY, typeName = "SCHEMA.IDS")
+        Jdbc.OutParamResult namedOut() throws SQLException;
+
+        @Query(value = "{call p(?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
+        @OutParameter(position = 1, sqlType = Types.DECIMAL, scale = 0)
+        Jdbc.OutParamResult positionalZeroScaleOut() throws SQLException;
+
+        @Query(value = "{call p(?)}", procedure = true, op = QueryOperation.executeAndGetOutParameters)
+        @OutParameter(name = "whole", sqlType = Types.NUMERIC, scale = 0)
+        Jdbc.OutParamResult namedZeroScaleOut() throws SQLException;
+    }
+
+    public interface ValidProcedureEnhancementsDao extends Dao<ProcTupleRow, ValidProcedureEnhancementsDao> {
+        @Query(value = "{call p(?)}", procedure = true)
+        @OutParameter(position = 1, sqlType = Types.INTEGER)
+        Jdbc.OutParamResult defaultOutParamResult() throws SQLException;
+
+        @Query(value = "{call p()}", procedure = true, op = QueryOperation.listAll)
+        Collection<List<String>> listAllAsCollection() throws SQLException;
+
+        @Query(value = "{call p()}", procedure = true, op = QueryOperation.queryAll)
+        Collection<Dataset> queryAllAsCollection() throws SQLException;
+
+        @Query(value = "{call p()}", procedure = true, op = QueryOperation.queryAll)
+        List<RowDataset> queryAllAsRowDataset() throws SQLException;
+
+        @Query(value = "{call p()}", procedure = true, op = QueryOperation.queryAll)
+        List<Object> queryAllAsObject() throws SQLException;
+
+        @Query(value = "{call p()}", procedure = true, op = QueryOperation.queryAll)
+        Tuple2<List<Object>, Jdbc.OutParamResult> queryAllTupleAsObject() throws SQLException;
+
+        @Query(value = "{call p()}", procedure = true, op = QueryOperation.streamAll)
+        Stream<Object> streamAllAsObject();
+
+        @Query(value = "{call p()}", procedure = true, op = QueryOperation.query)
+        Tuple2<Object, Jdbc.OutParamResult> queryTupleAsObject() throws SQLException;
+
+        @Query(value = "{call p()}", procedure = true, op = QueryOperation.query)
+        Tuple2<Cloneable, Jdbc.OutParamResult> queryTupleAsCloneable() throws SQLException;
+    }
+
+    public interface InvalidNonDatasetQueryAllDao extends Dao<ProcTupleRow, InvalidNonDatasetQueryAllDao> {
+        @Query(value = "{call p()}", procedure = true, op = QueryOperation.queryAll)
+        List<String> bad() throws SQLException;
+    }
+
+    public interface InvalidNonDatasetQueryAllTupleDao extends Dao<ProcTupleRow, InvalidNonDatasetQueryAllTupleDao> {
+        @Query(value = "{call p()}", procedure = true, op = QueryOperation.queryAll)
+        Tuple2<List<String>, Jdbc.OutParamResult> bad() throws SQLException;
+    }
+
+    public interface InvalidNonDatasetStreamAllDao extends Dao<ProcTupleRow, InvalidNonDatasetStreamAllDao> {
+        @Query(value = "{call p()}", procedure = true, op = QueryOperation.streamAll)
+        Stream<String> bad();
+    }
+
+    public interface InvalidNonDatasetTupleDao extends Dao<ProcTupleRow, InvalidNonDatasetTupleDao> {
+        @Query(value = "{call p()}", procedure = true, op = QueryOperation.query)
+        Tuple2<String, Jdbc.OutParamResult> bad() throws SQLException;
+    }
+
+    public interface InvalidTupleListWithDatasetDao extends Dao<ProcTupleRow, InvalidTupleListWithDatasetDao> {
+        @Query(value = "{call p()}", procedure = true, op = QueryOperation.list)
+        Tuple2<Dataset, Jdbc.OutParamResult> bad() throws SQLException;
+    }
+
+    public interface TupleQueryWithListDao extends Dao<ProcTupleRow, TupleQueryWithListDao> {
+        @Query(value = "{call p()}", procedure = true, op = QueryOperation.query)
+        Tuple2<List<String>, Jdbc.OutParamResult> rows() throws SQLException;
+    }
+
+    public interface InvalidSetListAllDao extends Dao<ProcTupleRow, InvalidSetListAllDao> {
+        @Query(value = "{call p()}", procedure = true, op = QueryOperation.listAll)
+        Set<List<String>> bad() throws SQLException;
+    }
+
+    public interface InvalidQueueListAllDao extends Dao<ProcTupleRow, InvalidQueueListAllDao> {
+        @Query(value = "{call p()}", procedure = true, op = QueryOperation.listAll)
+        Queue<List<String>> bad() throws SQLException;
+    }
+
+    public interface InvalidSetQueryAllDao extends Dao<ProcTupleRow, InvalidSetQueryAllDao> {
+        @Query(value = "{call p()}", procedure = true, op = QueryOperation.queryAll)
+        Set<Dataset> bad() throws SQLException;
+    }
+
+    public interface InvalidQueueQueryAllDao extends Dao<ProcTupleRow, InvalidQueueQueryAllDao> {
+        @Query(value = "{call p()}", procedure = true, op = QueryOperation.queryAll)
+        Queue<Dataset> bad() throws SQLException;
+    }
+
+    private static DataSource mockProcedureMetaDataSource() throws SQLException {
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        final DatabaseMetaData meta = mock(DatabaseMetaData.class);
+        when(ds.getConnection()).thenReturn(conn);
+        when(conn.getMetaData()).thenReturn(meta);
+        when(meta.getDatabaseProductName()).thenReturn("H2");
+        when(meta.getDatabaseProductVersion()).thenReturn("2.2");
+        return ds;
+    }
+
+    @Test
+    void negativeOutParameterPositionReportsGreaterThanZero() throws SQLException {
+        final DataSource ds = mockProcedureMetaDataSource();
+        final UnsupportedOperationException ex = assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(NegativeOutPositionDao.class, ds));
+        assertTrue(ex.getMessage().contains("must be greater than 0"), ex.getMessage());
+    }
+
+    @Test
+    void outParameter_validationAndScaleTypeNameRegistration() throws SQLException {
+        final DataSource metaDs = mockProcedureMetaDataSource();
+
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(NegativePositionWithNameOutDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(MixedStyleOutDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidScaleOutDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(BlankTypeNameOutDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(BothScaleAndTypeNameOutDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(ZeroScaleAndTypeNameOutDao.class, metaDs));
+
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        final CallableStatement cs = mock(CallableStatement.class);
+        when(ds.getConnection()).thenReturn(conn);
+        when(conn.prepareCall(anyString())).thenReturn(cs);
+        when(cs.getConnection()).thenReturn(conn);
+        when(cs.getUpdateCount()).thenReturn(-1);
+
+        final ScaleAndTypeNameOutDao scaleDao = JdbcUtil.createDao(ScaleAndTypeNameOutDao.class, ds);
+        scaleDao.positionalOut();
+        verify(cs).registerOutParameter(1, Types.DECIMAL, 2);
+        verify(cs).registerOutParameter(2, Types.STRUCT, "SCHEMA.ADDR");
+
+        scaleDao.namedOut();
+        verify(cs).registerOutParameter("amount", Types.NUMERIC, 4);
+        verify(cs).registerOutParameter("payload", Types.ARRAY, "SCHEMA.IDS");
+
+        scaleDao.positionalZeroScaleOut();
+        verify(cs).registerOutParameter(1, Types.DECIMAL, 0);
+
+        scaleDao.namedZeroScaleOut();
+        verify(cs).registerOutParameter("whole", Types.NUMERIC, 0);
+    }
+
+    @Test
+    void procedureDispatch_defaultOutParamResultCollectionReturnsAndInvertedDatasetChecks() throws SQLException {
+        final DataSource metaDs = mockProcedureMetaDataSource();
+
+        assertDoesNotThrow(() -> JdbcUtil.createDao(ValidProcedureEnhancementsDao.class, metaDs));
+
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidNonDatasetQueryAllDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidNonDatasetQueryAllTupleDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidNonDatasetStreamAllDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidNonDatasetTupleDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidTupleListWithDatasetDao.class, metaDs));
+        assertDoesNotThrow(() -> JdbcUtil.createDao(TupleQueryWithListDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidSetListAllDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidQueueListAllDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidSetQueryAllDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidQueueQueryAllDao.class, metaDs));
+
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        final CallableStatement cs = mock(CallableStatement.class);
+        when(ds.getConnection()).thenReturn(conn);
+        when(conn.prepareCall(anyString())).thenReturn(cs);
+        when(cs.getConnection()).thenReturn(conn);
+        when(cs.getUpdateCount()).thenReturn(-1);
+        when(cs.getInt(1)).thenReturn(99);
+
+        final ValidProcedureEnhancementsDao enhancementDao = JdbcUtil.createDao(ValidProcedureEnhancementsDao.class, ds);
+        final Jdbc.OutParamResult out = enhancementDao.defaultOutParamResult();
+        assertEquals(99, (Integer) out.getOutParamValue(1));
     }
 }

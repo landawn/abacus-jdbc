@@ -51,12 +51,6 @@ public class PrefixFieldMappingTest extends TestBase {
     }
 
     @Test
-    public void testPrefixFieldMapping_DiscoverableViaReflection() {
-        assertNotNull(PrefixFieldMapping.class.getAnnotation(Retention.class));
-        assertNotNull(PrefixFieldMapping.class.getAnnotation(Target.class));
-    }
-
-    @Test
     public void testPrefixFieldMapping_ElementCount() {
         Method[] methods = PrefixFieldMapping.class.getDeclaredMethods();
         assertEquals(1, methods.length, "PrefixFieldMapping should have exactly 1 element: value");

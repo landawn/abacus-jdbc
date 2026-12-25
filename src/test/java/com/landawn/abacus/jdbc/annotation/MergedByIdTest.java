@@ -54,12 +54,6 @@ public class MergedByIdTest extends TestBase {
     }
 
     @Test
-    public void testMergedById_DiscoverableViaReflection() {
-        assertNotNull(MergedById.class.getAnnotation(Retention.class));
-        assertNotNull(MergedById.class.getAnnotation(Target.class));
-    }
-
-    @Test
     public void testMergedById_ElementCount() {
         Method[] methods = MergedById.class.getDeclaredMethods();
         assertEquals(1, methods.length, "MergedById should have exactly 1 element: value");

@@ -195,35 +195,6 @@ class PreparedQueryExecutionTest extends PreparedQueryTestSupport {
         verify(mockStmt).execute();
     }
 
-    //    @Test
-    //    public void teststreamAllResultSets() throws SQLException {
-    //        when(mockStmt.getMoreResults()).thenReturn(true, false);
-    //        when(mockStmt.getUpdateCount()).thenReturn(-1);
-    //        when(mockResultSet.next()).thenReturn(true, false);
-    //
-    //        try (Stream<Dataset> stream = query.streamAllResultSets()) {
-    //            long count = stream.count();
-    //            assertEquals(1, count);
-    //        }
-    //    }
-    //
-    //    @Test
-    //    public void teststreamAllResultSetsWithExtractor() throws SQLException {
-    //        when(mockStmt.getMoreResults()).thenReturn(false);
-    //        when(mockStmt.getUpdateCount()).thenReturn(-1);
-    //        when(mockResultSet.next()).thenReturn(true, false);
-    //
-    //        try (Stream<Integer> stream = query.streamAllResultSets(rs -> {
-    //            int count = 0;
-    //            while (rs.next())
-    //                count++;
-    //            return count;
-    //        })) {
-    //            List<Integer> result = stream.collect(Collectors.toList());
-    //            assertEquals(Arrays.asList(1), result);
-    //        }
-    //    }
-
     @Test
     public void testExists() throws SQLException {
         when(mockResultSet.next()).thenReturn(true);

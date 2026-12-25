@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -15,6 +16,7 @@ import static org.mockito.Mockito.when;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -1538,6 +1540,158 @@ class SpringJpaTransactionParticipationTest extends TestBase {
         // The default lookup resolves the public no-arg method of that name.
         assertEquals(String.class.getMethod("isEmpty"), new JdbcUtil.MethodValue("isEmpty").methodOf(String.class));
         assertThrows(NoSuchMethodException.class, () -> new JdbcUtil.MethodValue("isEmpty").methodOf(Integer.class));
+    }
+
+    @Test
+    void markJpaTransactionsRollbackOnlyUnwrapsErrorAndPreservesVmErrorPrecedence() {
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        final ConnectionHolder ormHolder = new ConnectionHolder(() -> conn);
+        final EntityManagerFactoryInfo emf1 = mock(EntityManagerFactoryInfo.class);
+        final EntityManagerFactoryInfo emf2 = mock(EntityManagerFactoryInfo.class);
+
+        try {
+            TransactionSynchronizationManager.bindResource(ds, ormHolder);
+
+            final AssertionError firstError = new AssertionError("jpa-tx-1-error");
+            final OutOfMemoryError secondVmError = new OutOfMemoryError("jpa-tx-2-oom");
+            final AtomicBoolean tx1Invoked = new AtomicBoolean(false);
+            final AtomicBoolean tx2Invoked = new AtomicBoolean(false);
+
+            final EntityTransaction tx1 = mock(EntityTransaction.class);
+            when(tx1.isActive()).thenReturn(true);
+            doAnswer(inv -> {
+                tx1Invoked.set(true);
+                throw firstError;
+            }).when(tx1).setRollbackOnly();
+
+            final EntityTransaction tx2 = mock(EntityTransaction.class);
+            when(tx2.isActive()).thenReturn(true);
+            doAnswer(inv -> {
+                tx2Invoked.set(true);
+                throw secondVmError;
+            }).when(tx2).setRollbackOnly();
+
+            final EntityManager em1 = mock(EntityManager.class);
+            when(em1.getTransaction()).thenReturn(tx1);
+            final EntityManager em2 = mock(EntityManager.class);
+            when(em2.getTransaction()).thenReturn(tx2);
+
+            when(emf1.getDataSource()).thenReturn(ds);
+            when(emf2.getDataSource()).thenReturn(ds);
+
+            TransactionSynchronizationManager.bindResource(emf1, new EntityManagerHolder(em1));
+            TransactionSynchronizationManager.bindResource(emf2, new EntityManagerHolder(em2));
+
+            final OutOfMemoryError thrown = assertThrows(OutOfMemoryError.class, () -> JdbcUtil.markSpringTransactionRollbackOnly(ds));
+            assertSame(secondVmError, thrown);
+            assertTrue(tx1Invoked.get() && tx2Invoked.get(), "must attempt to mark every JPA transaction");
+            assertTrue(List.of(thrown.getSuppressed()).contains(firstError));
+        } finally {
+            TransactionSynchronizationManager.unbindResourceIfPossible(emf2);
+            TransactionSynchronizationManager.unbindResourceIfPossible(emf1);
+            TransactionSynchronizationManager.unbindResourceIfPossible(ds);
+        }
+    }
+
+    @Test
+    void markJpaTransactionsRollbackOnlyRestoresInterruptOnSneakyInterruptedException() {
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        final EntityManagerFactoryInfo emf = mock(EntityManagerFactoryInfo.class);
+
+        try {
+            TransactionSynchronizationManager.bindResource(ds, new ConnectionHolder(() -> conn));
+
+            final InterruptedException interrupted = new InterruptedException("jpa-interrupted");
+            final EntityTransaction tx = mock(EntityTransaction.class);
+            when(tx.isActive()).thenReturn(true);
+            doAnswer(inv -> sneakyThrow(interrupted)).when(tx).setRollbackOnly();
+
+            final EntityManager em = mock(EntityManager.class);
+            when(em.getTransaction()).thenReturn(tx);
+
+            when(emf.getDataSource()).thenReturn(ds);
+            TransactionSynchronizationManager.bindResource(emf, new EntityManagerHolder(em));
+
+            final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> JdbcUtil.markSpringTransactionRollbackOnly(ds));
+            assertSame(interrupted, thrown.getCause());
+            assertTrue(Thread.interrupted(), "interrupt flag must be restored when wrapping InterruptedException");
+        } finally {
+            TransactionSynchronizationManager.unbindResourceIfPossible(emf);
+            TransactionSynchronizationManager.unbindResourceIfPossible(ds);
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void jpaOwnerTransactionsAndDataSourceOfUnwrapErrorAndRestoreInterrupt() {
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        final EntityManagerFactory emfKey = mock(EntityManagerFactory.class);
+        final EntityManagerFactoryInfo failingFactory = mock(EntityManagerFactoryInfo.class);
+        final EntityManagerFactoryInfo interruptedFactory = mock(EntityManagerFactoryInfo.class);
+
+        try {
+            TransactionSynchronizationManager.bindResource(ds, new ConnectionHolder(() -> conn));
+
+            // jpaOwnerTransactions (getEntityManager throws AssertionError)
+            final AssertionError emError = new AssertionError("em-error");
+            final EntityManagerHolder errorHolder = new EntityManagerHolder(mock(EntityManager.class)) {
+                @Override
+                public EntityManager getEntityManager() {
+                    throw emError;
+                }
+            };
+            TransactionSynchronizationManager.bindResource(emfKey, errorHolder);
+
+            assertSame(emError, assertThrows(AssertionError.class,
+                    () -> JdbcUtil.SpringRollbackActions.canMarkRollbackOnly(ds, TransactionSynchronizationManager.getResource(ds))));
+            TransactionSynchronizationManager.unbindResource(emfKey);
+
+            // jpaOwnerTransactions (getEntityManager sneaky-throws InterruptedException)
+            final EntityManagerHolder interruptedHolder = new EntityManagerHolder(mock(EntityManager.class)) {
+                @Override
+                public EntityManager getEntityManager() {
+                    return sneakyThrow(new InterruptedException("em-interrupted"));
+                }
+            };
+            TransactionSynchronizationManager.bindResource(emfKey, interruptedHolder);
+            assertFalse(JdbcUtil.SpringRollbackActions.canMarkRollbackOnly(ds, TransactionSynchronizationManager.getResource(ds)));
+            assertTrue(Thread.interrupted(), "interrupt flag must be restored in jpaOwnerTransactions");
+            TransactionSynchronizationManager.unbindResource(emfKey);
+
+            // dataSourceOf (getDataSource throws AssertionError / sneaky InterruptedException)
+            final EntityTransaction activeTx = mock(EntityTransaction.class);
+            when(activeTx.isActive()).thenReturn(true);
+            final EntityManager activeEm = mock(EntityManager.class);
+            when(activeEm.getTransaction()).thenReturn(activeTx);
+
+            final AssertionError dsError = new AssertionError("ds-error");
+            when(failingFactory.getDataSource()).thenThrow(dsError);
+            TransactionSynchronizationManager.bindResource(failingFactory, new EntityManagerHolder(activeEm));
+
+            assertSame(dsError, assertThrows(AssertionError.class,
+                    () -> JdbcUtil.SpringRollbackActions.canMarkRollbackOnly(ds, TransactionSynchronizationManager.getResource(ds))));
+            TransactionSynchronizationManager.unbindResource(failingFactory);
+
+            when(interruptedFactory.getDataSource()).thenAnswer(inv -> sneakyThrow(new InterruptedException("ds-interrupted")));
+            TransactionSynchronizationManager.bindResource(interruptedFactory, new EntityManagerHolder(activeEm));
+
+            assertFalse(JdbcUtil.SpringRollbackActions.canMarkRollbackOnly(ds, TransactionSynchronizationManager.getResource(ds)));
+            assertTrue(Thread.interrupted(), "interrupt flag must be restored in dataSourceOf");
+        } finally {
+            TransactionSynchronizationManager.unbindResourceIfPossible(interruptedFactory);
+            TransactionSynchronizationManager.unbindResourceIfPossible(failingFactory);
+            TransactionSynchronizationManager.unbindResourceIfPossible(emfKey);
+            TransactionSynchronizationManager.unbindResourceIfPossible(ds);
+            Thread.interrupted();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable, R> R sneakyThrow(final Throwable t) throws E {
+        throw (E) t;
     }
 
     public interface ItemDao extends CrudDao<Item, Long, ItemDao> {

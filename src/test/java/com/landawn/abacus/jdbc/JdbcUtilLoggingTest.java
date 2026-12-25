@@ -1,5 +1,7 @@
 package com.landawn.abacus.jdbc;
 
+import static com.landawn.abacus.jdbc.FailingLogAppender.withLoggerFailingOn;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -8,18 +10,26 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Savepoint;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import org.apache.logging.log4j.Level;
@@ -31,17 +41,24 @@ import org.apache.logging.log4j.core.LoggerContext;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Property;
 import org.apache.logging.log4j.core.filter.AbstractFilter;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Answers;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.function.TriConsumer;
 import com.zaxxer.hikari.pool.HikariProxyPreparedStatement;
+
+import oracle.jdbc.internal.OraclePreparedStatement;
 
 class JdbcUtilLoggingTest extends JdbcUtilTestSupport {
 
@@ -320,6 +337,23 @@ class JdbcUtilLoggingTest extends JdbcUtilTestSupport {
 
         JdbcUtil.disableSqlLog();
         assertFalse(JdbcUtil.isSqlLogEnabled());
+    }
+
+    @Test
+    void disableSqlLogRemovesThreadLocalEvenAfterCustomMaxLength() {
+        try {
+            JdbcUtil.enableSqlLog(4096);
+            assertTrue(JdbcUtil.isSqlLogEnabled());
+            assertEquals(4096, JdbcUtil.sqlLogConfig().maxSqlLogLength);
+            assertNotNull(JdbcUtil.isSQLLogEnabled_TL.get());
+
+            JdbcUtil.disableSqlLog();
+            assertFalse(JdbcUtil.isSqlLogEnabled());
+            assertEquals(JdbcUtil.DEFAULT_MAX_SQL_LOG_LENGTH, JdbcUtil.sqlLogConfig().maxSqlLogLength);
+            assertNull(JdbcUtil.isSQLLogEnabled_TL.get());
+        } finally {
+            JdbcUtil.disableSqlLog();
+        }
     }
 
     @Test
@@ -639,6 +673,17 @@ class JdbcUtilLoggingTest extends JdbcUtilTestSupport {
     }
 
     @Test
+    void defaultSqlExtractor_handlesNullUnwrap() throws SQLException {
+        final HikariProxyPreparedStatement stmt = mock(HikariProxyPreparedStatement.class);
+        when(stmt.isWrapperFor(Statement.class)).thenReturn(true);
+        when(stmt.unwrap(Statement.class)).thenReturn(null);
+        when(stmt.toString()).thenReturn("SELECT 42");
+
+        assertEquals("SELECT 42", JdbcUtil.DEFAULT_SQL_EXTRACTOR.apply(stmt));
+        verify(stmt).unwrap(Statement.class);
+    }
+
+    @Test
     public void testDefaultMaxSqlLogLength() {
         assertEquals(1024, JdbcUtil.DEFAULT_MAX_SQL_LOG_LENGTH);
     }
@@ -659,5 +704,423 @@ class JdbcUtilLoggingTest extends JdbcUtilTestSupport {
 
     private enum ExecutionOperation {
         QUERY, UPDATE, LARGE_UPDATE, EXECUTE
+    }
+
+    @Test
+    void defaultSqlExtractor_fallsBackToToStringWhenOracleOriginalSqlIsNull() throws Exception {
+        final OraclePreparedStatement oracleStmt = mock(OraclePreparedStatement.class);
+        when(oracleStmt.getOriginalSql()).thenReturn(null);
+        when(oracleStmt.toString()).thenReturn("SELECT 1 FROM DUAL");
+
+        assertEquals("SELECT 1 FROM DUAL", JdbcUtil.DEFAULT_SQL_EXTRACTOR.apply(oracleStmt));
+    }
+
+    // ---- JdbcFailures.logBeforeThrowing & Logger VM Error Handling ----
+
+    private static void assertSuppresses(final Throwable thrown, final Throwable suppressed) {
+        assertTrue(Arrays.asList(thrown.getSuppressed()).contains(suppressed), () -> thrown + " does not suppress " + suppressed);
+    }
+
+    static void assertLoggerFailure(final Throwable[] failures) {
+        assertEquals(1, failures.length);
+        Throwable cause = failures[0];
+
+        while (cause != null && (cause.getMessage() == null || !cause.getMessage().contains("logger failure"))) {
+            cause = cause.getCause();
+        }
+
+        assertNotNull(cause, "the logger's failure: " + failures[0]);
+    }
+
+    @Test
+    void logBeforeThrowing_virtualMachineErrorOfTheLoggerWinsOverTheReportedFailure() {
+        final SQLException failure = new SQLException("reported");
+        final OutOfMemoryError logError = new OutOfMemoryError("appender");
+
+        assertSame(logError, assertThrows(OutOfMemoryError.class, () -> JdbcFailures.logBeforeThrowing(() -> {
+            throw logError;
+        }, failure)));
+        assertArrayEquals(new Throwable[] { failure }, logError.getSuppressed());
+        assertEquals(0, failure.getSuppressed().length);
+    }
+
+    @Test
+    void logBeforeThrowing_ordinaryLoggerErrorIsSuppressedOnTheReportedFailure() {
+        final SQLException failure = new SQLException("reported");
+        final AssertionError logError = new AssertionError("appender");
+
+        assertDoesNotThrow(() -> JdbcFailures.logBeforeThrowing(() -> {
+            throw logError;
+        }, failure));
+        assertArrayEquals(new Throwable[] { logError }, failure.getSuppressed());
+    }
+
+    @Test
+    void logBeforeThrowing_reportedVirtualMachineErrorStaysPrimary() {
+        final OutOfMemoryError failure = new OutOfMemoryError("reported");
+        final StackOverflowError logError = new StackOverflowError("appender");
+
+        assertDoesNotThrow(() -> JdbcFailures.logBeforeThrowing(() -> {
+            throw logError;
+        }, failure));
+        assertArrayEquals(new Throwable[] { logError }, failure.getSuppressed());
+    }
+
+    @Test
+    void logBeforeThrowing_ignoredLoggerExceptionLeavesTheFailureUntouched() {
+        final SQLException failure = new SQLException("reported");
+
+        assertDoesNotThrow(() -> JdbcFailures.logBeforeThrowing(() -> {
+            throw new IllegalStateException("appender");
+        }, failure));
+        assertEquals(0, failure.getSuppressed().length);
+    }
+
+    @Test
+    void getDBProductInfo_virtualMachineErrorOfTheWarningPropagates() throws SQLException {
+        final SQLException failure = new SQLException("metadata unavailable");
+        when(mockConnection.getMetaData()).thenThrow(failure);
+        final OutOfMemoryError logError = new OutOfMemoryError("appender");
+
+        FailingLogAppender.withLoggerThrowingErrorOn(JdbcUtil.class, "Failed to read database product metadata", new AtomicInteger(), () -> logError,
+                () -> assertSame(logError, assertThrows(OutOfMemoryError.class, () -> JdbcUtil.getDBProductInfo(mockConnection))));
+        assertSuppresses(logError, failure);
+        assertEquals(0, failure.getSuppressed().length);
+    }
+
+    @Test
+    void createConnection_virtualMachineErrorOfTheWarningPropagates() {
+        final String url = "jdbc:h2:mem:log_vm_" + UUID.randomUUID() + ";NO_SUCH_SETTING_FOR_THIS_TEST=1";
+        final StackOverflowError logError = new StackOverflowError("appender");
+
+        FailingLogAppender.withLoggerThrowingErrorOn(JdbcUtil.class, "Failed to create JDBC connection", new AtomicInteger(), () -> logError,
+                () -> assertSame(logError, assertThrows(StackOverflowError.class, () -> JdbcUtil.createConnection(org.h2.Driver.class, url, "sa", ""))));
+        assertEquals(1, logError.getSuppressed().length);
+        assertTrue(logError.getSuppressed()[0] instanceof SQLException, () -> String.valueOf(logError.getSuppressed()[0]));
+    }
+
+    private enum DdlWarningSite {
+        CREATE_IN_UNUSABLE_TRANSACTION, CREATE, DROP_RETRY, DROP
+    }
+
+    private SQLException arrangeDdlFailure(final DdlWarningSite site) throws SQLException {
+        final SQLException ddl = new SQLException("DDL failed", "42000");
+        switch (site) {
+            case CREATE_IN_UNUSABLE_TRANSACTION -> {
+                final Savepoint probeSavepoint = mock(Savepoint.class);
+                final Savepoint createSavepoint = mock(Savepoint.class);
+                when(mockDatabaseMetaData.getDatabaseProductName()).thenReturn("PostgreSQL");
+                when(mockConnection.getAutoCommit()).thenReturn(false);
+                when(mockConnection.setSavepoint()).thenReturn(probeSavepoint, createSavepoint);
+                when(mockPreparedStatement.execute()).thenThrow(new SQLException("relation \"users\" does not exist", "42P01"), ddl);
+                doThrow(new SQLException("rollback failed")).when(mockConnection).rollback(createSavepoint);
+            }
+            case CREATE -> when(mockPreparedStatement.execute()).thenThrow(new SQLException("missing", "42S02"), ddl, new SQLException("missing", "42S02"));
+            case DROP_RETRY -> {
+                final PreparedStatement retry = mock(PreparedStatement.class);
+                when(mockDatabaseMetaData.getIdentifierQuoteString()).thenReturn("\"");
+                when(mockDatabaseMetaData.getTables(null, "app", "users", null)).thenReturn(mockResultSet);
+                when(mockResultSet.next()).thenReturn(true);
+                when(mockPreparedStatement.execute()).thenThrow(new SQLException("quoted table missing", "42S02"));
+                when(mockConnection.prepareStatement("DROP TABLE app.users")).thenReturn(retry);
+                when(retry.execute()).thenThrow(ddl);
+            }
+            case DROP -> when(mockPreparedStatement.execute()).thenReturn(false).thenThrow(ddl);
+        }
+        return ddl;
+    }
+
+    private void runDdlWarning(final DdlWarningSite site, final Supplier<Error> logError, final Runnable assertion) {
+        final String message = site == DdlWarningSite.CREATE_IN_UNUSABLE_TRANSACTION || site == DdlWarningSite.CREATE ? "Failed to create table"
+                : "Failed to drop table";
+        final AtomicInteger warnings = new AtomicInteger();
+        if (site == DdlWarningSite.DROP_RETRY) {
+            try (var policy = mockStatic(SqlIdentifierUtil.class, Answers.CALLS_REAL_METHODS)) {
+                policy.when(SqlIdentifierUtil::isIdentifierQuotingEnabled).thenReturn(true);
+                FailingLogAppender.withLoggerThrowingErrorOn(JdbcUtil.class, message, warnings, logError, assertion);
+            }
+        } else {
+            FailingLogAppender.withLoggerThrowingErrorOn(JdbcUtil.class, message, warnings, logError, assertion);
+        }
+        assertEquals(1, warnings.get());
+    }
+
+    private static Throwable callDdlForWarning(final DdlWarningSite site, final java.sql.Connection conn) {
+        return switch (site) {
+            case CREATE_IN_UNUSABLE_TRANSACTION, CREATE -> assertThrows(Throwable.class,
+                    () -> JdbcUtil.createTableIfNotExists(conn, "users", "CREATE TABLE users(id INT)"));
+            case DROP_RETRY -> assertThrows(Throwable.class, () -> JdbcUtil.dropTableIfExists(conn, "app.users"));
+            case DROP -> assertThrows(Throwable.class, () -> JdbcUtil.dropTableIfExists(conn, "users"));
+        };
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "CREATE_IN_UNUSABLE_TRANSACTION", "CREATE", "DROP_RETRY", "DROP" })
+    void ddlFailureWarning_appenderErrorIsSuppressedOnTheDdlFailure(final String siteName) throws SQLException {
+        final DdlWarningSite site = DdlWarningSite.valueOf(siteName);
+        final SQLException ddl = arrangeDdlFailure(site);
+        final AssertionError logError = new AssertionError("appender");
+
+        runDdlWarning(site, () -> logError, () -> {
+            final Throwable thrown = callDdlForWarning(site, mockConnection);
+            assertTrue(thrown instanceof UncheckedSQLException, () -> String.valueOf(thrown));
+            assertSame(ddl, thrown.getCause());
+        });
+        assertSuppresses(ddl, logError);
+        verify(mockConnection, never()).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "CREATE_IN_UNUSABLE_TRANSACTION", "CREATE", "DROP_RETRY", "DROP" })
+    void ddlFailureWarning_virtualMachineErrorOfTheAppenderPropagates(final String siteName) throws SQLException {
+        final DdlWarningSite site = DdlWarningSite.valueOf(siteName);
+        final SQLException ddl = arrangeDdlFailure(site);
+        final OutOfMemoryError logError = new OutOfMemoryError("appender");
+
+        runDdlWarning(site, () -> logError, () -> assertSame(logError, callDdlForWarning(site, mockConnection)));
+        assertSuppresses(logError, ddl);
+        assertFalse(Arrays.asList(ddl.getSuppressed()).contains(logError));
+        verify(mockConnection, never()).close();
+    }
+
+    // ---- SQL Log & Perf Log Toggle Under Logger Failures ----
+
+    @Nested
+    class SqlLogToggleLoggerFailure {
+
+        private SqlLogConfig previousSqlLogConfig;
+        private SqlLogConfig previousSqlPerfLogConfig;
+
+        @BeforeEach
+        void startFromTheDefaults() {
+            previousSqlLogConfig = JdbcUtil.isSQLLogEnabled_TL.get();
+            previousSqlPerfLogConfig = JdbcUtil.sqlPerfLogThresholdMillis_TL.get();
+            JdbcUtil.isSQLLogEnabled_TL.remove();
+            JdbcUtil.sqlPerfLogThresholdMillis_TL.remove();
+        }
+
+        @AfterEach
+        void restoreThreadLocals() {
+            restore(JdbcUtil.isSQLLogEnabled_TL, previousSqlLogConfig);
+            restore(JdbcUtil.sqlPerfLogThresholdMillis_TL, previousSqlPerfLogConfig);
+        }
+
+        private static void restore(final ThreadLocal<SqlLogConfig> threadLocal, final SqlLogConfig previous) {
+            if (previous == null) {
+                threadLocal.remove();
+            } else {
+                threadLocal.set(previous);
+            }
+        }
+
+        @Test
+        void loggerFailingWhileDisablingLeavesTheCallersSqlLogSetting() {
+            final AtomicInteger failures = new AtomicInteger();
+            final AtomicInteger runs = new AtomicInteger();
+            JdbcUtil.enableSqlLog(2048);
+
+            withLoggerFailingOn("Disabled SQL logging", failures, () -> {
+                assertThrows(RuntimeException.class, () -> JdbcUtil.runWithSqlLogDisabled(runs::incrementAndGet));
+                assertTrue(JdbcUtil.isSqlLogEnabled());
+                assertEquals(2048, JdbcUtil.sqlLogConfig().maxSqlLogLength);
+
+                assertThrows(RuntimeException.class, () -> JdbcUtil.callWithSqlLogDisabled(runs::incrementAndGet));
+                assertTrue(JdbcUtil.isSqlLogEnabled());
+                assertEquals(2048, JdbcUtil.sqlLogConfig().maxSqlLogLength);
+            });
+
+            assertEquals(0, runs.get());
+            assertEquals(2, failures.get());
+        }
+
+        @Test
+        void loggerFailingWhileRestoringStillRestoresTheCallersSqlLogSetting() {
+            final AtomicInteger failures = new AtomicInteger();
+            final AtomicInteger runs = new AtomicInteger();
+            JdbcUtil.enableSqlLog(2048);
+
+            withLoggerFailingOn("Enabled SQL logging", failures, () -> {
+                assertThrows(RuntimeException.class, () -> JdbcUtil.runWithSqlLogDisabled(() -> {
+                    assertFalse(JdbcUtil.isSqlLogEnabled());
+                    runs.incrementAndGet();
+                }));
+                assertTrue(JdbcUtil.isSqlLogEnabled());
+                assertEquals(2048, JdbcUtil.sqlLogConfig().maxSqlLogLength);
+
+                assertThrows(RuntimeException.class, () -> JdbcUtil.callWithSqlLogDisabled(() -> {
+                    assertFalse(JdbcUtil.isSqlLogEnabled());
+                    return runs.incrementAndGet();
+                }));
+                assertTrue(JdbcUtil.isSqlLogEnabled());
+                assertEquals(2048, JdbcUtil.sqlLogConfig().maxSqlLogLength);
+            });
+
+            assertEquals(2, runs.get());
+            assertEquals(2, failures.get());
+        }
+
+        @Test
+        void loggerFailingWhileRestoringKeepsTheActionsFailurePrimary() {
+            final AtomicInteger failures = new AtomicInteger();
+            JdbcUtil.enableSqlLog(2048);
+
+            withLoggerFailingOn("Enabled SQL logging", failures, () -> {
+                final IllegalArgumentException actionFailure = new IllegalArgumentException("action");
+                assertSame(actionFailure, assertThrows(IllegalArgumentException.class, () -> JdbcUtil.runWithSqlLogDisabled(() -> {
+                    assertFalse(JdbcUtil.isSqlLogEnabled());
+                    throw actionFailure;
+                })));
+                assertLoggerFailure(actionFailure.getSuppressed());
+                assertTrue(JdbcUtil.isSqlLogEnabled());
+                assertEquals(2048, JdbcUtil.sqlLogConfig().maxSqlLogLength);
+
+                final java.io.IOException callableFailure = new java.io.IOException("callable");
+                assertSame(callableFailure, assertThrows(java.io.IOException.class, () -> JdbcUtil.callWithSqlLogDisabled(() -> {
+                    assertFalse(JdbcUtil.isSqlLogEnabled());
+                    throw callableFailure;
+                })));
+                assertLoggerFailure(callableFailure.getSuppressed());
+                assertTrue(JdbcUtil.isSqlLogEnabled());
+                assertEquals(2048, JdbcUtil.sqlLogConfig().maxSqlLogLength);
+            });
+
+            assertEquals(2, failures.get());
+        }
+
+        @Test
+        void virtualMachineErrorWhileRestoringPropagatesWithTheActionsFailureSuppressed() {
+            JdbcUtil.enableSqlLog(2048);
+            final SqlLogConfig original = JdbcUtil.sqlLogConfig();
+            final StackOverflowError restoreError = new StackOverflowError("restore overflow");
+            final InterruptedException actionFailure = new InterruptedException("action interrupted");
+
+            try (var jdbcUtil = mockStatic(JdbcUtil.class, Answers.CALLS_REAL_METHODS)) {
+                jdbcUtil.when(() -> JdbcUtil.setSqlLogConfig(original, false)).thenThrow(restoreError);
+
+                assertSame(restoreError, assertThrows(StackOverflowError.class, () -> JdbcUtil.runWithSqlLogDisabled(() -> {
+                    throw actionFailure;
+                })));
+                assertTrue(Thread.interrupted(), "the suppressed InterruptedException of the action must re-set the interrupt flag");
+                assertArrayEquals(new Throwable[] { actionFailure }, restoreError.getSuppressed());
+            } finally {
+                Thread.interrupted();
+            }
+        }
+
+        @Test
+        void theCallersSqlLogSettingIsRestoredAfterTheAction() {
+            final AtomicInteger failures = new AtomicInteger();
+
+            withLoggerFailingOn("never logged", failures, () -> {
+                JdbcUtil.enableSqlLog(2048);
+
+                final Integer result = JdbcUtil.callWithSqlLogDisabled(() -> {
+                    assertFalse(JdbcUtil.isSqlLogEnabled());
+                    return 7;
+                });
+
+                assertEquals(7, result);
+                assertTrue(JdbcUtil.isSqlLogEnabled());
+                assertEquals(2048, JdbcUtil.sqlLogConfig().maxSqlLogLength);
+
+                final IllegalArgumentException actionFailure = new IllegalArgumentException("action");
+                assertSame(actionFailure, assertThrows(IllegalArgumentException.class, () -> JdbcUtil.runWithSqlLogDisabled(() -> {
+                    JdbcUtil.enableSqlLog(8);
+                    throw actionFailure;
+                })));
+                assertTrue(JdbcUtil.isSqlLogEnabled());
+                assertEquals(2048, JdbcUtil.sqlLogConfig().maxSqlLogLength);
+
+                JdbcUtil.disableSqlLog();
+                assertNull(JdbcUtil.isSQLLogEnabled_TL.get());
+                JdbcUtil.runWithSqlLogDisabled(() -> JdbcUtil.enableSqlLog(8));
+                assertFalse(JdbcUtil.isSqlLogEnabled());
+                assertEquals(JdbcUtil.DEFAULT_MAX_SQL_LOG_LENGTH, JdbcUtil.sqlLogConfig().maxSqlLogLength);
+                assertNull(JdbcUtil.isSQLLogEnabled_TL.get());
+            });
+
+            assertEquals(0, failures.get());
+        }
+
+        @Test
+        void enableSqlLogStoresTheSettingBeforeAFailingLogger() {
+            final AtomicInteger failures = new AtomicInteger();
+
+            withLoggerFailingOn("Enabled SQL logging", failures, () -> {
+                assertThrows(RuntimeException.class, () -> JdbcUtil.enableSqlLog(2048));
+                assertTrue(JdbcUtil.isSqlLogEnabled());
+                assertEquals(2048, JdbcUtil.sqlLogConfig().maxSqlLogLength);
+
+                assertThrows(RuntimeException.class, () -> JdbcUtil.enableSqlLog(64));
+                assertTrue(JdbcUtil.isSqlLogEnabled());
+                assertEquals(64, JdbcUtil.sqlLogConfig().maxSqlLogLength);
+            });
+
+            assertEquals(2, failures.get());
+        }
+
+        @Test
+        void disableSqlLogStoresTheSettingBeforeAFailingLogger() {
+            final AtomicInteger failures = new AtomicInteger();
+            JdbcUtil.enableSqlLog(2048);
+
+            withLoggerFailingOn("Disabled SQL logging", failures, () -> {
+                assertThrows(RuntimeException.class, JdbcUtil::disableSqlLog);
+                assertFalse(JdbcUtil.isSqlLogEnabled());
+                assertEquals(JdbcUtil.DEFAULT_MAX_SQL_LOG_LENGTH, JdbcUtil.sqlLogConfig().maxSqlLogLength,
+                        "disableSqlLog() resets the length to default so the ThreadLocal entry is removed");
+                assertNull(JdbcUtil.isSQLLogEnabled_TL.get());
+            });
+
+            assertEquals(1, failures.get());
+        }
+
+        @Test
+        void disablingSqlLogBackToTheDefaultsRemovesTheThreadLocalBeforeAFailingLogger() {
+            final AtomicInteger failures = new AtomicInteger();
+            JdbcUtil.enableSqlLog();
+            assertNotNull(JdbcUtil.isSQLLogEnabled_TL.get());
+
+            withLoggerFailingOn("Disabled SQL logging", failures, () -> {
+                assertThrows(RuntimeException.class, JdbcUtil::disableSqlLog);
+                assertNull(JdbcUtil.isSQLLogEnabled_TL.get());
+                assertFalse(JdbcUtil.isSqlLogEnabled());
+                assertEquals(JdbcUtil.DEFAULT_MAX_SQL_LOG_LENGTH, JdbcUtil.sqlLogConfig().maxSqlLogLength);
+            });
+
+            assertEquals(1, failures.get());
+        }
+
+        @Test
+        void setSqlPerfLogThresholdMillisStoresTheSettingBeforeAFailingLogger() {
+            final AtomicInteger failures = new AtomicInteger();
+
+            withLoggerFailingOn("Set SQL performance logging threshold", failures, () -> {
+                assertThrows(RuntimeException.class, () -> JdbcUtil.setSqlPerfLogThresholdMillis(250, 2048));
+                assertEquals(250, JdbcUtil.getSqlPerfLogThresholdMillis());
+                assertEquals(2048, JdbcUtil.sqlPerfLogConfig().maxSqlLogLength);
+                assertNotNull(JdbcUtil.sqlPerfLogThresholdMillis_TL.get());
+
+                assertThrows(RuntimeException.class, () -> JdbcUtil.setSqlPerfLogThresholdMillis(JdbcUtil.DEFAULT_SQL_PERF_LOG_THRESHOLD_MILLIS));
+                assertNull(JdbcUtil.sqlPerfLogThresholdMillis_TL.get());
+                assertEquals(JdbcUtil.DEFAULT_SQL_PERF_LOG_THRESHOLD_MILLIS, JdbcUtil.getSqlPerfLogThresholdMillis());
+                assertEquals(JdbcUtil.DEFAULT_MAX_SQL_LOG_LENGTH, JdbcUtil.sqlPerfLogConfig().maxSqlLogLength);
+            });
+
+            assertEquals(2, failures.get());
+        }
+
+        @Test
+        void disablingSqlPerfLogStoresTheSettingBeforeAFailingLogger() {
+            final AtomicInteger failures = new AtomicInteger();
+
+            withLoggerFailingOn("Disabled SQL performance logging", failures, () -> {
+                assertThrows(RuntimeException.class, () -> JdbcUtil.setSqlPerfLogThresholdMillis(-1));
+                assertEquals(-1, JdbcUtil.getSqlPerfLogThresholdMillis());
+                assertNotNull(JdbcUtil.sqlPerfLogThresholdMillis_TL.get());
+            });
+
+            assertEquals(1, failures.get());
+        }
     }
 }

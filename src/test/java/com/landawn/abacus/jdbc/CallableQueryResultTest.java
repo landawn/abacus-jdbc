@@ -6,30 +6,47 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.sql.Blob;
+import java.sql.CallableStatement;
+import java.sql.Clob;
+import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.SQLXML;
 import java.sql.Statement;
 import java.sql.Types;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InOrder;
 import org.mockito.Mockito;
+import org.mockito.stubbing.Answer;
 
 import com.landawn.abacus.exception.DuplicateResultException;
+import com.landawn.abacus.jdbc.Jdbc.OutParamResult;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.RowDataset;
+import com.landawn.abacus.util.Tuple;
+import com.landawn.abacus.util.Tuple.Tuple2;
 
+@Tag("2025")
 class CallableQueryResultTest extends CallableQueryTestSupport {
 
     @ParameterizedTest
@@ -1508,6 +1525,83 @@ class CallableQueryResultTest extends CallableQueryTestSupport {
         assertEquals(0, result._1.size());
     }
 
+    @Test
+    void listAllResultSetsAndGetOutParameters_byClass_mapsMultipleResultSetsWithDifferentColumnOrder() throws SQLException {
+        final CallableStatement cs = mock(CallableStatement.class);
+        final ResultSet rs1 = mockSimpleRowResultSet(false, 10, "One");
+        final ResultSet rs2 = mockSimpleRowResultSet(true, 20, "Two");
+
+        when(cs.execute()).thenReturn(true);
+        when(cs.getResultSet()).thenReturn(rs1, rs2);
+        when(cs.getMoreResults()).thenReturn(true, false);
+        when(cs.getUpdateCount()).thenReturn(-1);
+        when(cs.getInt("total")).thenReturn(2);
+
+        final Tuple2<List<List<SimpleRow>>, OutParamResult> result = new CallableQuery(cs).registerOutParameter("total", Types.INTEGER)
+                .listAllResultSetsAndGetOutParameters(SimpleRow.class);
+
+        assertEquals(2, result._1.size());
+        assertEquals(10, result._1.get(0).get(0).getId());
+        assertEquals("One", result._1.get(0).get(0).getName());
+        assertEquals(20, result._1.get(1).get(0).getId());
+        assertEquals("Two", result._1.get(1).get(0).getName());
+        assertEquals(Integer.valueOf(2), result._2.getOutParamValue("total"));
+    }
+
+    private static ResultSet mockSimpleRowResultSet(final boolean reverseColumns, final int id, final String name) throws SQLException {
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData md = mock(ResultSetMetaData.class);
+        final AtomicBoolean closed = new AtomicBoolean();
+        doAnswer(inv -> {
+            closed.set(true);
+            return null;
+        }).when(rs).close();
+        when(rs.isClosed()).thenAnswer(inv -> closed.get());
+        when(rs.getMetaData()).thenReturn(md);
+        when(md.getColumnCount()).thenReturn(2);
+        if (reverseColumns) {
+            when(md.getColumnLabel(1)).thenReturn("name");
+            when(md.getColumnLabel(2)).thenReturn("id");
+            when(rs.getString(1)).thenReturn(name);
+            when(rs.getInt(2)).thenReturn(id);
+            when(rs.getObject(1)).thenReturn(name);
+            when(rs.getObject(2)).thenReturn(id);
+        } else {
+            when(md.getColumnLabel(1)).thenReturn("id");
+            when(md.getColumnLabel(2)).thenReturn("name");
+            when(rs.getInt(1)).thenReturn(id);
+            when(rs.getString(2)).thenReturn(name);
+            when(rs.getObject(1)).thenReturn(id);
+            when(rs.getObject(2)).thenReturn(name);
+        }
+        when(rs.next()).thenReturn(true, false);
+        return rs;
+    }
+
+    public static class SimpleRow {
+        private int id;
+        private String name;
+
+        public SimpleRow() {
+        }
+
+        public int getId() {
+            return id;
+        }
+
+        public void setId(final int id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
     // --- listAllResultSetsAndGetOutParameters(RowMapper): empty path (L3318-3341) ---
 
     @Test
@@ -1598,6 +1692,448 @@ class CallableQueryResultTest extends CallableQueryTestSupport {
         assertFalse(callableQuery.queryForInt().isPresent());
     }
 
+    @Test
+    void testListAndGetOutParameters_ReusableQueryNoOutParams_ReturnsEmptyWhenNoResultSet() throws SQLException {
+        final CallableStatement stmt = mock(CallableStatement.class);
+        when(stmt.execute()).thenReturn(false);
+        when(stmt.getUpdateCount()).thenReturn(-1);
+
+        try (CallableQuery query = new CallableQuery(stmt).closeAfterExecution(false)) {
+            final Tuple2<List<String>, Jdbc.OutParamResult> r1 = query.listAndGetOutParameters(String.class);
+            assertTrue(r1._1.isEmpty());
+
+            final Tuple2<List<List<String>>, Jdbc.OutParamResult> r2 = query.listAllResultSetsAndGetOutParameters(String.class);
+            assertTrue(r2._1.isEmpty());
+
+            final Tuple2<List<List<String>>, Jdbc.OutParamResult> r3 = query.listAllResultSetsAndGetOutParameters(rs -> rs.getString(1));
+            assertTrue(r3._1.isEmpty());
+
+            final Tuple2<List<List<String>>, Jdbc.OutParamResult> r4 = query.listAllResultSetsAndGetOutParameters(rs -> true, rs -> rs.getString(1));
+            assertTrue(r4._1.isEmpty());
+
+            final Tuple2<List<List<String>>, Jdbc.OutParamResult> r5 = query.listAllResultSetsAndGetOutParameters((rs, labels) -> rs.getString(1));
+            assertTrue(r5._1.isEmpty());
+
+            final Tuple2<List<List<String>>, Jdbc.OutParamResult> r6 = query.listAllResultSetsAndGetOutParameters((rs, labels) -> true,
+                    (rs, labels) -> rs.getString(1));
+            assertTrue(r6._1.isEmpty());
+        }
+    }
+
+    @Test
+    void drainRemainingResultsForOutParams_nonStreamingIteratorCloseFailure_isUnwrapped() throws Exception {
+        final SQLException failure = new SQLException("close failed");
+        final com.landawn.abacus.util.stream.ObjIteratorEx<ResultSet> iter = new com.landawn.abacus.util.stream.ObjIteratorEx<>() {
+            @Override
+            public boolean hasNext() {
+                return false;
+            }
+
+            @Override
+            public ResultSet next() {
+                throw new java.util.NoSuchElementException();
+            }
+
+            @Override
+            public void closeResource() {
+                throw new com.landawn.abacus.exception.UncheckedSQLException(failure);
+            }
+        };
+        final java.lang.reflect.Method drain = CallableQuery.class.getDeclaredMethod("drainRemainingResultsForOutParams",
+                com.landawn.abacus.util.stream.ObjIteratorEx.class);
+        drain.setAccessible(true);
+
+        final java.lang.reflect.InvocationTargetException thrown = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                () -> drain.invoke(callableQuery, iter));
+        assertSame(failure, thrown.getCause());
+        verify(callableStatement, never()).getMoreResults();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "2, 2, false", "3, 2, false", "3, 3, false", "3, 3, true" })
+    void aLaterOwnedResultIsReleasedIfQueryClosePreventsDelivery(final int resultCount, final int ownedPosition, final boolean includeOutputs)
+            throws SQLException {
+        final Blob owned = mock(Blob.class);
+        final Blob loan = mock(Blob.class);
+        final ResultSet[] results = procedureWithOwnedBlob(resultCount, owned, ownedPosition, loan);
+        final Jdbc.BiResultExtractor<List<Blob>> ownedRows = Jdbc.ResultExtractor.toList(Jdbc.Columns.ColumnOne.GET_BLOB).toBiResultExtractor();
+        final Jdbc.BiResultExtractor<Blob> borrowed = (rows, labels) -> rows.next() ? rows.getBlob(1) : null;
+        final IllegalStateException closeFailure = new IllegalStateException("close handler failed");
+        final CallableQuery query = new CallableQuery(callableStatement);
+        query.onClose(() -> {
+            throw closeFailure;
+        });
+
+        assertSame(closeFailure, assertThrows(IllegalStateException.class, () -> {
+            if (resultCount == 2) {
+                query.query2ResultSets(borrowed, ownedRows);
+            } else if (includeOutputs) {
+                query.query3ResultSetsAndGetOutParameters(borrowed, borrowed, ownedRows);
+            } else if (ownedPosition == 2) {
+                query.query3ResultSets(borrowed, ownedRows, borrowed);
+            } else {
+                query.query3ResultSets(borrowed, borrowed, ownedRows);
+            }
+        }));
+        verify(owned).free();
+        verify(loan, never()).free();
+        for (final ResultSet result : results) {
+            verify(result).close();
+        }
+    }
+
+    // ============================================================================
+    // Lazy column labels for BiRowMapper / BiRowFilter reads
+    // ============================================================================
+
+    @ParameterizedTest
+    @ValueSource(ints = { 0, 1, 2, 3, 4, 5 })
+    void allResultsSkipMetadataOnlyForEmptyCursors(final int mode) throws SQLException {
+        final ResultSet empty = lazyFirstResultSet(false);
+        when(empty.getMetaData()).thenThrow(new SQLException("No metadata for an empty cursor"));
+        final ResultSet populated = Mockito.mock(ResultSet.class);
+        final ResultSetMetaData metadata = Mockito.mock(ResultSetMetaData.class);
+        when(populated.next()).thenReturn(true, true, false);
+        when(populated.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnLabel(1)).thenReturn("name");
+        when(populated.getString(1)).thenReturn("a", "b");
+        when(callableStatement.getResultSet()).thenReturn(empty, populated);
+        // Without driver metadata, iteration may use getMoreResults(KEEP_CURRENT_RESULT).
+        final DatabaseMetaData driver = Mockito.mock(DatabaseMetaData.class);
+        when(driver.supportsMultipleOpenResults()).thenReturn(false);
+        when(callableStatement.getConnection().getMetaData()).thenReturn(driver);
+        when(callableStatement.getMoreResults()).thenReturn(true, false);
+        final Jdbc.BiRowMapper<String> mapper = (rs, labels) -> rs.getString(1);
+        final Jdbc.BiRowFilter filter = (rs, labels) -> labels.equals(List.of("name"));
+
+        final List<List<String>> rows = switch (mode) {
+            case 0 -> callableQuery.listAllResultSets(String.class);
+            case 1 -> callableQuery.listAllResultSets(mapper);
+            case 2 -> callableQuery.listAllResultSets(filter, mapper);
+            case 3 -> callableQuery.listAllResultSetsAndGetOutParameters(String.class)._1;
+            case 4 -> callableQuery.listAllResultSetsAndGetOutParameters(mapper)._1;
+            default -> callableQuery.listAllResultSetsAndGetOutParameters(filter, mapper)._1;
+        };
+
+        assertEquals(List.of(List.of(), List.of("a", "b")), rows);
+        verify(empty, never()).getMetaData();
+        verify(populated).getMetaData();
+        if (mode >= 3) {
+            verify(callableStatement).getInt(1);
+        }
+    }
+
+    @Test
+    void listLimitCountsAcceptedRowsAndStopsAtTheLimit() throws SQLException {
+        final ResultSet rs = lazyFirstResultSet(true, true, true, false);
+        final ResultSetMetaData metadata = Mockito.mock(ResultSetMetaData.class);
+        when(rs.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnLabel(1)).thenReturn("name");
+        when(rs.getString(1)).thenReturn("a", "b");
+
+        assertEquals(List.of("b"), callableQuery.list((row, labels) -> "b".equals(row.getString(1)), (row, labels) -> row.getString(1), 1));
+        verify(rs, times(2)).next();
+        verify(rs).getMetaData();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void emptyFirstResultSetIsNotAskedForItsMetadata(final boolean withFilter) throws SQLException {
+        final ResultSet rs = lazyFirstResultSet(false);
+        when(rs.getMetaData()).thenThrow(new SQLException("metadata is not available"));
+        final List<List<String>> labelsSeen = new ArrayList<>();
+
+        final Tuple2<List<String>, Jdbc.OutParamResult> result = listWithLazyLabels(withFilter, labelsSeen);
+
+        assertEquals(List.of(), result._1);
+        assertEquals(Integer.valueOf(42), result._2.getOutParamValue(1));
+        assertTrue(labelsSeen.isEmpty());
+        verify(rs, never()).getMetaData();
+        assertTrue(callableQuery.isClosed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void labelsAreReadOnceWithTheFirstRow(final boolean withFilter) throws SQLException {
+        final ResultSet rs = lazyFirstResultSet(true, true, true, false);
+        final ResultSetMetaData metaData = Mockito.mock(ResultSetMetaData.class);
+        when(metaData.getColumnCount()).thenReturn(1);
+        when(metaData.getColumnLabel(1)).thenReturn("name");
+        when(rs.getMetaData()).thenReturn(metaData);
+        when(rs.getString(1)).thenReturn("a", "b", "c");
+        final List<List<String>> labelsSeen = new ArrayList<>();
+
+        final Tuple2<List<String>, Jdbc.OutParamResult> result = listWithLazyLabels(withFilter, labelsSeen);
+
+        assertEquals(List.of("a", "b", "c"), result._1);
+        assertEquals(Integer.valueOf(42), result._2.getOutParamValue(1));
+        assertEquals(withFilter ? 6 : 3, labelsSeen.size());
+        for (final List<String> labels : labelsSeen) {
+            assertEquals(List.of("name"), labels);
+            assertSame(labelsSeen.get(0), labels);
+        }
+        verify(rs, times(1)).getMetaData();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void failingLabelReadOfANonEmptyResultSetFailsTheCall(final boolean withFilter) throws SQLException {
+        final ResultSet rs = lazyFirstResultSet(true, false);
+        final SQLException metadataFailure = new SQLException("metadata is not available");
+        when(rs.getMetaData()).thenThrow(metadataFailure);
+        final List<List<String>> labelsSeen = new ArrayList<>();
+
+        assertSame(metadataFailure, assertThrows(SQLException.class, () -> listWithLazyLabels(withFilter, labelsSeen)));
+
+        assertTrue(labelsSeen.isEmpty());
+        assertTrue(callableQuery.isClosed);
+        verify(callableStatement).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void reusableQueryStaysOpenAfterAnEmptyResult(final boolean withFilter) throws SQLException {
+        final ResultSet rs = lazyFirstResultSet(false);
+        callableQuery.closeAfterExecution(false);
+
+        assertEquals(List.of(), listWithLazyLabels(withFilter, new ArrayList<>())._1);
+        assertEquals(List.of(), listWithLazyLabels(withFilter, new ArrayList<>())._1);
+
+        verify(rs, never()).getMetaData();
+        assertFalse(callableQuery.isClosed);
+        callableQuery.close();
+    }
+
+    // ============================================================================
+    // ColumnOne.get(Class) handle ownership in OUT-parameter list methods
+    // ============================================================================
+
+    @ParameterizedTest
+    @ValueSource(strings = { "list", "listFiltered", "all", "allFiltered" })
+    void failedOutGetterReleasesABlobReadByColumnOneGetBlobClass(final String mode) throws SQLException {
+        final Blob blob = mock(Blob.class);
+        final ResultSet rows = singleColumnResult();
+        when(rows.getBlob(1)).thenReturn(blob);
+        stubResults(rows);
+        final SQLException failure = new SQLException("output");
+        callableQuery.registerOutParameter(1, Types.INTEGER);
+        when(callableStatement.getInt(1)).thenThrow(failure);
+
+        assertSame(failure, assertThrows(SQLException.class, () -> invokeColumnOneOutList(mode, Jdbc.Columns.ColumnOne.get(Blob.class))));
+        verify(blob).free();
+        verify(rows).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "list", "listFiltered", "all", "allFiltered" })
+    void failedOutGetterReleasesAClobReadByColumnOneGetClobClass(final String mode) throws SQLException {
+        final Clob clob = mock(Clob.class);
+        final ResultSet rows = singleColumnResult();
+        when(rows.getClob(1)).thenReturn(clob);
+        stubResults(rows);
+        final SQLException failure = new SQLException("output");
+        callableQuery.registerOutParameter(1, Types.INTEGER);
+        when(callableStatement.getInt(1)).thenThrow(failure);
+
+        assertSame(failure, assertThrows(SQLException.class, () -> invokeColumnOneOutList(mode, Jdbc.Columns.ColumnOne.get(Clob.class))));
+        verify(clob).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "list", "listFiltered", "all", "allFiltered" })
+    void successfulCallDeliversTheBlobUnfreed(final String mode) throws SQLException {
+        final Blob blob = mock(Blob.class);
+        final ResultSet rows = singleColumnResult();
+        when(rows.getBlob(1)).thenReturn(blob);
+        stubResults(rows);
+        callableQuery.registerOutParameter(1, Types.INTEGER);
+        when(callableStatement.getInt(1)).thenReturn(7);
+
+        final Tuple2<?, Jdbc.OutParamResult> result = invokeColumnOneOutList(mode, Jdbc.Columns.ColumnOne.get(Blob.class));
+
+        final Object rowsOrResultSets = result._1;
+        final List<?> delivered = mode.startsWith("all") ? (List<?>) ((List<?>) rowsOrResultSets).get(0) : (List<?>) rowsOrResultSets;
+        assertEquals(List.of(blob), delivered);
+        assertEquals(Integer.valueOf(7), result._2.getOutParamValue(1));
+        verify(blob, never()).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void anOutParameterCannotFreeAnArrayBorrowedByARow(final boolean allResults) throws SQLException {
+        final java.sql.Array external = mock(java.sql.Array.class);
+        final java.sql.Array owned = mock(java.sql.Array.class);
+        final Blob blob = mock(Blob.class);
+        final ResultSet rows = singleColumnResult();
+        when(rows.getMetaData().getColumnCount()).thenReturn(2);
+        when(rows.getBlob(2)).thenReturn(blob);
+        stubResults(rows);
+        callableQuery.registerOutParameter(1, Types.ARRAY).registerOutParameter(2, Types.ARRAY).registerOutParameter(3, Types.INTEGER);
+        when(callableStatement.getArray(1)).thenReturn(external);
+        when(callableStatement.getArray(2)).thenReturn(owned);
+        final SQLException failure = new SQLException("last output");
+        when(callableStatement.getInt(3)).thenThrow(failure);
+
+        final Jdbc.RowMapper<Object[]> mapper = Jdbc.RowMapper.builder().get(1, (rs, i) -> external).get(2, Jdbc.ColumnGetter.GET_BLOB).toArray();
+        if (allResults) {
+            assertSame(failure, assertThrows(SQLException.class, () -> callableQuery.listAllResultSetsAndGetOutParameters(mapper)));
+        } else {
+            assertSame(failure, assertThrows(SQLException.class, () -> callableQuery.listAndGetOutParameters(mapper)));
+        }
+        verify(external, never()).free();
+        verify(owned).free();
+        verify(blob).free();
+    }
+
+    // ============================================================================
+    // First ResultSet close propagation in OUT-parameter reads
+    // ============================================================================
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void firstColumnOwnershipSurvivesAFailedOutRead(final boolean all) throws SQLException {
+        for (final boolean owned : new boolean[] { true, false }) {
+            final ResultSet rs = mock(ResultSet.class);
+            final Blob handle = mock(Blob.class);
+            when(rs.next()).thenReturn(true, false);
+            when(rs.getBlob(1)).thenReturn(handle);
+            final CallableStatement stmt = bufferedStatement(rs);
+            final SQLException failure = new SQLException("out");
+            when(stmt.getObject(1)).thenThrow(failure);
+            final Jdbc.RowMapper<Blob> mapper = owned ? Jdbc.Columns.ColumnOne.get(Blob.class) : Jdbc.Columns.ColumnOne.get(Type.of(Blob.class));
+            try (CallableQuery query = new CallableQuery(stmt).registerOutParameter(1, Types.JAVA_OBJECT)) {
+                assertSame(failure, assertThrows(SQLException.class, () -> {
+                    if (all) {
+                        query.listAllResultSetsAndGetOutParameters(mapper);
+                    } else {
+                        query.listAndGetOutParameters(mapper);
+                    }
+                }));
+                verify(handle, owned ? times(1) : never()).free();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "queryExtractor", "queryBiExtractor", "queryDataset", "listRowMapper" })
+    void closeFailureOfTheFirstResultSetPropagates(final String operation) throws SQLException {
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        when(rs.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(0);
+        final SQLException closeFailure = new SQLException("close");
+        doThrow(closeFailure).when(rs).close();
+        final CallableStatement cstmt = bufferedStatement(rs);
+        final CallableQuery query = new CallableQuery(cstmt);
+
+        final SQLException thrown = assertThrows(SQLException.class, () -> {
+            switch (operation) {
+                case "queryExtractor" -> query.queryAndGetOutParameters(r -> "extracted");
+                case "queryBiExtractor" -> query.queryAndGetOutParameters((r, labels) -> "extracted");
+                case "queryDataset" -> query.queryAndGetOutParameters();
+                default -> query.listAndGetOutParameters(r -> "row");
+            }
+        });
+
+        assertSame(closeFailure, thrown);
+        verify(rs).close();
+        verify(cstmt).close();
+        assertTrue(query.isClosed);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void reusableQueryStillDrainsAfterTheCloseFailure(final boolean dataset) throws SQLException {
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        when(rs.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(0);
+        final SQLException closeFailure = new SQLException("close");
+        doThrow(closeFailure).when(rs).close();
+        final CallableStatement cstmt = bufferedStatement(rs);
+
+        try (CallableQuery query = new CallableQuery(cstmt).closeAfterExecution(false)) {
+            final Jdbc.ResultExtractor<?> extractor = dataset ? Jdbc.ResultExtractor.TO_DATASET : r -> "extracted";
+            final SQLException thrown = assertThrows(SQLException.class, () -> query.queryAndGetOutParameters(extractor));
+
+            assertSame(closeFailure, thrown);
+            // The statement stays open for reuse, so its remaining results are discarded.
+            verify(cstmt).getMoreResults();
+            verify(cstmt, never()).close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void ownedResultIsReleasedWhenTheCloseFails(final boolean reusable) throws SQLException {
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        final Blob blob = mock(Blob.class);
+        when(rs.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnLabel(1)).thenReturn("DATA");
+        when(rs.next()).thenReturn(true, false);
+        when(rs.getObject(1)).thenReturn(blob);
+        when(rs.getBlob(1)).thenReturn(blob);
+        final SQLException closeFailure = new SQLException("close");
+        doThrow(closeFailure).when(rs).close();
+        final CallableStatement cstmt = bufferedStatement(rs);
+
+        try (CallableQuery query = new CallableQuery(cstmt).closeAfterExecution(!reusable)) {
+            final SQLException thrown = assertThrows(SQLException.class,
+                    () -> query.queryAndGetOutParameters(Jdbc.ResultExtractor.toList(Jdbc.Columns.ColumnOne.GET_BLOB)));
+
+            assertSame(closeFailure, thrown);
+            // The list never reaches the caller, so the query frees the handle it read.
+            verify(blob).free();
+        }
+    }
+
+    // ============================================================================
+    // Missing initial ResultSet claim handling
+    // ============================================================================
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void allResultsIncludeTheFirstRealResult(final boolean lazy) throws SQLException {
+        final CallableStatement statement = mock(CallableStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        final CallableQuery query = procedureWithMissingFirstResult(statement, rows);
+        if (lazy) {
+            try (var stream = query.streamAllResultSets(CallableQueryResultTest::readId)) {
+                verify(statement, never()).execute();
+                assertEquals(List.of(42), stream.toList());
+            }
+        } else {
+            assertEquals(List.of(42), query.queryAllResultSets(CallableQueryResultTest::readId));
+        }
+        verify(rows).close();
+        verify(statement).close();
+    }
+
+    @Test
+    void missingResultsDoNotOccupyTuplePositions() throws SQLException {
+        final CallableStatement statement = mock(CallableStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        final Jdbc.BiResultExtractor<Integer> reader = (rs, labels) -> readId(rs);
+        assertEquals(Tuple.of(42, null), procedureWithMissingFirstResult(statement, rows).query2ResultSets(reader, reader));
+        verify(rows).close();
+        verify(statement).close();
+    }
+
+    @Test
+    void actualEndOfResultsIsNeverAdvanced() throws SQLException {
+        final CallableStatement statement = mock(CallableStatement.class);
+        when(statement.execute()).thenReturn(false);
+        when(statement.getUpdateCount()).thenReturn(-1);
+        assertEquals(List.of(), new CallableQuery(statement).queryAllResultSets(CallableQueryResultTest::readId));
+        verify(statement, never()).getMoreResults();
+        verify(statement, never()).getMoreResults(anyInt());
+        verify(statement).close();
+    }
+
     // resultSetForAllMethods helper
     private ResultSet resultSetWithZeroColumns() throws SQLException {
         ResultSet rs = Mockito.mock(ResultSet.class);
@@ -1606,5 +2142,103 @@ class CallableQueryResultTest extends CallableQueryTestSupport {
         when(meta.getColumnCount()).thenReturn(0);
         when(rs.next()).thenReturn(false);
         return rs;
+    }
+
+    private ResultSet[] procedureWithOwnedBlob(final int count, final Blob owned, final int ownedPosition, final Blob loan) throws SQLException {
+        final ResultSet[] results = new ResultSet[count];
+        for (int i = 0; i < count; i++) {
+            final ResultSet result = results[i] = mock(ResultSet.class);
+            final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+            when(result.getMetaData()).thenReturn(metadata);
+            when(metadata.getColumnCount()).thenReturn(1);
+            when(metadata.getColumnLabel(1)).thenReturn("payload");
+            when(result.next()).thenReturn(true, false);
+            when(result.getBlob(1)).thenReturn(i + 1 == ownedPosition ? owned : loan);
+        }
+        final int[] next = { 0 };
+        final Answer<Boolean> advance = invocation -> ++next[0] < count;
+        when(callableStatement.execute()).thenReturn(true);
+        when(callableStatement.getResultSet()).thenAnswer(invocation -> results[next[0]]);
+        when(callableStatement.getMoreResults()).thenAnswer(advance);
+        when(callableStatement.getMoreResults(anyInt())).thenAnswer(advance);
+        when(callableStatement.getUpdateCount()).thenReturn(-1);
+        return results;
+    }
+
+    private ResultSet lazyFirstResultSet(final boolean... nextResults) throws SQLException {
+        final ResultSet rs = Mockito.mock(ResultSet.class);
+        Boolean[] rest = new Boolean[nextResults.length - 1];
+        for (int i = 1; i < nextResults.length; i++) {
+            rest[i - 1] = nextResults[i];
+        }
+        when(rs.next()).thenReturn(nextResults[0], rest);
+        when(callableStatement.execute()).thenReturn(true);
+        when(callableStatement.getResultSet()).thenReturn(rs);
+        // Real drivers return -1 once the results are drained (Mockito's default 0 would never end the drain).
+        when(callableStatement.getUpdateCount()).thenReturn(-1);
+        when(callableStatement.getInt(1)).thenReturn(42);
+        callableQuery.registerOutParameter(1, Types.INTEGER);
+        return rs;
+    }
+
+    private Tuple2<List<String>, Jdbc.OutParamResult> listWithLazyLabels(final boolean withFilter, final List<List<String>> labelsSeen) throws SQLException {
+        final Jdbc.BiRowMapper<String> mapper = (rs, labels) -> {
+            labelsSeen.add(labels);
+            return rs.getString(1);
+        };
+
+        return withFilter ? callableQuery.listAndGetOutParameters((rs, labels) -> {
+            labelsSeen.add(labels);
+            return true;
+        }, mapper) : callableQuery.listAndGetOutParameters(mapper);
+    }
+
+    private Tuple2<?, Jdbc.OutParamResult> invokeColumnOneOutList(final String mode, final Jdbc.RowMapper<Object> mapper) throws SQLException {
+        return switch (mode) {
+            case "list" -> callableQuery.listAndGetOutParameters(mapper);
+            case "listFiltered" -> callableQuery.listAndGetOutParameters(Jdbc.RowFilter.ALWAYS_TRUE, mapper);
+            case "all" -> callableQuery.listAllResultSetsAndGetOutParameters(mapper);
+            case "allFiltered" -> callableQuery.listAllResultSetsAndGetOutParameters(Jdbc.RowFilter.ALWAYS_TRUE, mapper);
+            default -> throw new AssertionError(mode);
+        };
+    }
+
+    private static ResultSet singleColumnResult() throws SQLException {
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        when(rs.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnLabel(1)).thenReturn("item");
+        when(rs.next()).thenReturn(true, false);
+        return rs;
+    }
+
+    private static CallableStatement bufferedStatement(final ResultSet rs) throws SQLException {
+        final CallableStatement cstmt = mock(CallableStatement.class);
+        when(cstmt.execute()).thenReturn(true);
+        when(cstmt.getResultSet()).thenReturn(rs);
+        when(cstmt.getMoreResults()).thenReturn(false);
+        when(cstmt.getUpdateCount()).thenReturn(-1);
+        return cstmt;
+    }
+
+    private static CallableQuery procedureWithMissingFirstResult(final CallableStatement statement, final ResultSet rows) throws SQLException {
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnLabel(1)).thenReturn("id");
+        when(rows.getMetaData()).thenReturn(metadata);
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getInt(1)).thenReturn(42);
+
+        // Some drivers report a result set, return null, then supply the first real result on advancement.
+        when(statement.execute()).thenReturn(true);
+        when(statement.getResultSet()).thenReturn(null, rows);
+        when(statement.getUpdateCount()).thenReturn(-1);
+        when(statement.getMoreResults()).thenReturn(true, false);
+        return new CallableQuery(statement);
+    }
+
+    private static int readId(final ResultSet rs) throws SQLException {
+        return rs.next() ? rs.getInt(1) : -1;
     }
 }

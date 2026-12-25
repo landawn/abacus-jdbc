@@ -8,7 +8,9 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
@@ -16,23 +18,29 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.sql.DataSource;
 
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.Logger;
+import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.datasource.ConnectionHandle;
 import org.springframework.jdbc.datasource.ConnectionHolder;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.JdbcTransactionObjectSupport;
 import org.springframework.transaction.TransactionSystemException;
 import org.springframework.transaction.support.DefaultTransactionStatus;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import com.landawn.abacus.TestBase;
 
@@ -1200,6 +1208,168 @@ class SpringTransactionOwnersTest extends TestBase {
             verified.completed();
             other.completed();
         }
+    }
+
+    // ---- Failure warning diagnostics ----
+
+    private static final String DEADLOCK_FAILURE = "java.sql.SQLException: deadlock detected";
+
+    @Test
+    void unknownOutcomeReportedBeforeTheException_stillLogsTheException() {
+        final var owner = SpringTransactionOwners.began(new Object(), new Object(), () -> false, "tx");
+        final AtomicInteger failureLines = new AtomicInteger();
+
+        try {
+            owner.cacheWrite("warned_table");
+            FailingLogAppender.withAppender(SpringTransactionOwners.class, DEADLOCK_FAILURE, failureLines, () -> {
+            }, () -> {
+                owner.uncertain(); // the synchronization's afterCompletion(STATUS_UNKNOWN) logs the warning
+                owner.uncertain(new SQLException("deadlock detected")); // the listener's afterCommit(status, failure)
+                owner.uncertain(new SQLException("a later failure"));
+            });
+
+            assertEquals(1, failureLines.get(), "the reported failure is logged once");
+        } finally {
+            owner.completed();
+        }
+    }
+
+    @Test
+    void failedSpringCommit_warningNamesTheCommitFailure() throws Exception {
+        final Connection connection = mock(Connection.class);
+        when(connection.getAutoCommit()).thenReturn(true);
+        doThrow(new SQLException("deadlock detected")).when(connection).commit();
+        final DataSource dataSource = mock(DataSource.class);
+        when(dataSource.getConnection()).thenReturn(connection);
+        final DataSourceTransactionManager manager = SpringTestTransactions.manager(dataSource);
+        final AtomicReference<SpringTransactionOwners.Owner> owner = new AtomicReference<>();
+        final AtomicInteger failureLines = new AtomicInteger();
+
+        try {
+            FailingLogAppender.withAppender(SpringTransactionOwners.class, "TransactionSystemException: JDBC commit failed", failureLines, () -> {
+            }, () -> assertThrows(TransactionSystemException.class, () -> new TransactionTemplate(manager).executeWithoutResult(status -> {
+                owner.set(SpringTransactionOwners.require(TransactionSynchronizationManager.getResource(dataSource)));
+                owner.get().cacheWrite("warned_table");
+            })));
+
+            assertEquals(1, failureLines.get(), "the warning names the commit failure");
+            assertTrue(recordOf(owner.get().id()).failure().startsWith(TransactionSystemException.class.getName()));
+        } finally {
+            if (owner.get() != null) {
+                owner.get().completed();
+            }
+        }
+    }
+
+    @Test
+    void exceptionReportedFirst_isNamedByTheSingleWarning() {
+        final var owner = SpringTransactionOwners.began(new Object(), new Object(), () -> false, "tx");
+        final AtomicInteger failureLines = new AtomicInteger();
+
+        try {
+            owner.cacheWrite("warned_table");
+            FailingLogAppender.withAppender(SpringTransactionOwners.class, DEADLOCK_FAILURE, failureLines, () -> {
+            }, () -> {
+                owner.uncertain(new SQLException("deadlock detected"));
+                owner.uncertain();
+            });
+
+            assertEquals(1, failureLines.get(), "no follow-up line when the warning already named the failure");
+        } finally {
+            owner.completed();
+        }
+    }
+
+    @Test
+    void transactionBlockingNoCache_logsNothing() {
+        final var owner = SpringTransactionOwners.began(new Object(), new Object(), () -> false, "tx");
+        final AtomicInteger lines = new AtomicInteger();
+
+        try {
+            FailingLogAppender.withAppender(SpringTransactionOwners.class, "Spring transaction id=", lines, () -> {
+            }, () -> {
+                owner.uncertain();
+                owner.uncertain(new SQLException("deadlock detected"));
+            });
+
+            assertEquals(0, lines.get());
+        } finally {
+            owner.completed();
+        }
+    }
+
+    @Test
+    void ofTransaction_returnsNullForNullExecution() {
+        assertNull(SpringTransactionOwners.ofTransaction(null));
+    }
+
+    @Test
+    void forEachParticipantLog_invokesParticipantAfterClearedSyncWeakRefAndGuardsNullReservation() throws Exception {
+        // 1. Owner.forEachParticipantLog still invokes participant logs when synchronization is a cleared WeakReference.
+        final JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:owners_weak_ref_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+        ds.setUser("sa");
+        ds.setPassword("");
+        try (Connection keeper = ds.getConnection()) {
+            final DataSourceTransactionManager manager = SpringTestTransactions.manager(ds);
+
+            new TransactionTemplate(manager).executeWithoutResult(status -> {
+                final SqlTransaction participating = JdbcUtil.beginTransaction(ds);
+                try {
+                    final SpringTransactionOwners.Owner owner = SpringTransactionOwners.of(JdbcUtil.boundSpringResource(ds));
+                    assertNotNull(owner);
+                    assertNotNull(owner.synchronization());
+
+                    final var syncField = SpringTransactionOwners.Owner.class.getDeclaredField("synchronization");
+                    syncField.setAccessible(true);
+                    final WeakReference<?> syncRef = (WeakReference<?>) syncField.get(owner);
+                    assertNotNull(syncRef);
+                    syncRef.clear();
+
+                    assertNotNull(syncField.get(owner), "WeakReference wrapper stays non-null while referent is cleared");
+                    assertNull(owner.synchronization());
+
+                    final AtomicInteger invoked = new AtomicInteger();
+                    owner.forEachParticipantLog(true, log -> invoked.incrementAndGet());
+                    assertEquals(1, invoked.get(), "forEachParticipantLog must check synchronization() == null, not synchronization == null");
+                } catch (final ReflectiveOperationException e) {
+                    throw new AssertionError(e);
+                } finally {
+                    participating.commit();
+                }
+            });
+        }
+
+        // 2. UnsynchronizedNestedEntry.matchesReservation & confirmUnsynchronizedPendingReservation guard null reservations.
+        final SpringTransactionOwners.Owner owner = new SpringTransactionOwners.Owner(() -> false, "null-reservation-guard");
+        final Object liveScope = new Object();
+        final Object clearedScope = new Object();
+        final RollbackActionLog.SavepointReservation liveReservation = new RollbackActionLog.SavepointReservation(liveScope);
+        final RollbackActionLog.SavepointReservation clearedReservation = new RollbackActionLog.SavepointReservation(clearedScope);
+        owner.addUnsynchronizedPendingReservation(clearedReservation);
+        owner.addUnsynchronizedPendingReservation(liveReservation);
+        Reference.reachabilityFence(clearedScope);
+
+        // Clear the WeakReference inside the first UnsynchronizedNestedEntry so reservationRef.refersTo(null) == true.
+        final var entriesField = SpringTransactionOwners.Owner.class.getDeclaredField("unsynchronizedNestedEntries");
+        entriesField.setAccessible(true);
+        final List<?> entries = (List<?>) entriesField.get(owner);
+        final Object firstEntry = entries.get(0);
+        final var resRefField = firstEntry.getClass().getDeclaredField("reservationRef");
+        resRefField.setAccessible(true);
+        ((WeakReference<?>) resRefField.get(firstEntry)).clear();
+
+        final var matchesReservation = firstEntry.getClass().getDeclaredMethod("matchesReservation", RollbackActionLog.SavepointReservation.class);
+        matchesReservation.setAccessible(true);
+        assertFalse((Boolean) matchesReservation.invoke(firstEntry, new Object[] { null }),
+                "matchesReservation(null) must return false even when reservationRef is cleared");
+
+        // confirmUnsynchronizedPendingReservation(null, null) is a safe no-op; (null, confirmedScope) confirms the scope cleanly.
+        owner.confirmUnsynchronizedPendingReservation(null, null);
+        final Object confirmedScope = new Object();
+        owner.confirmUnsynchronizedPendingReservation(null, confirmedScope);
+        assertEquals(List.of(liveReservation, confirmedScope), owner.activeUnsynchronizedNestedEntries());
+        Reference.reachabilityFence(liveScope);
     }
 
     /** Records a tracked transaction that is never reported ended by its status, with no name. */

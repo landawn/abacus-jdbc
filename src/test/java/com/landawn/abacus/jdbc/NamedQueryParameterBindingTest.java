@@ -12,6 +12,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -40,6 +41,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.InOrder;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.annotation.Column;
@@ -779,6 +782,32 @@ class NamedQueryParameterBindingTest extends NamedQueryBindingTestSupport {
     }
 
     @Test
+    void addBatchParameters_singleParamScalarTypeCache_reusesTypeAcrossInterleavedNull() throws SQLException {
+        final PreparedStatement ps = mock(PreparedStatement.class);
+        final List<Object> rows = Arrays.asList("a", null, "b", 42);
+
+        try (NamedQuery nq = new NamedQuery(ps, ParsedSql.parse("SELECT :x"));
+             MockedStatic<JdbcUtil> jdbc = Mockito.mockStatic(JdbcUtil.class, Mockito.CALLS_REAL_METHODS)) {
+            nq.addBatchParameters(rows.iterator());
+
+            // Count only parameter lookups. First-use initialization in abacus-common can also call Type.of(String.class).
+            jdbc.verify(() -> JdbcUtil.runtimeParameterType("a"));
+            jdbc.verify(() -> JdbcUtil.runtimeParameterType("b"), never());
+            jdbc.verify(() -> JdbcUtil.runtimeParameterType(42));
+        }
+
+        final InOrder order = inOrder(ps);
+        order.verify(ps).setString(1, "a");
+        order.verify(ps).addBatch();
+        order.verify(ps).setObject(1, null);
+        order.verify(ps).addBatch();
+        order.verify(ps).setString(1, "b");
+        order.verify(ps).addBatch();
+        order.verify(ps).setInt(1, 42);
+        order.verify(ps).addBatch();
+    }
+
+    @Test
     void testAddBatchParameters_SingleValueCalendarElementsAreNotBoundAsBeans() throws SQLException {
         // See testSetParameters_Object_SingleValueCalendarIsNotBoundAsBean: the first-row dispatch must also treat
         // a Calendar as a single value when the SQL has exactly one placeholder.
@@ -862,6 +891,7 @@ class NamedQueryParameterBindingTest extends NamedQueryBindingTestSupport {
     void testAddBatchParameters_Collection_Empty() throws SQLException {
         NamedQuery result = namedQuery.addBatchParameters(new ArrayList<>());
         assertSame(namedQuery, result);
+        assertFalse(namedQuery.isClosed);
         verify(mockPreparedStatement, org.mockito.Mockito.never()).addBatch();
     }
 

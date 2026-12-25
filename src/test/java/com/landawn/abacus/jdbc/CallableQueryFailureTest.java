@@ -5,13 +5,19 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.math.BigInteger;
+import java.sql.CallableStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
@@ -25,10 +31,13 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import com.landawn.abacus.util.Beans;
 import com.landawn.abacus.util.Throwables;
 
 class CallableQueryFailureTest extends CallableQueryTestSupport {
@@ -260,6 +269,83 @@ class CallableQueryFailureTest extends CallableQueryTestSupport {
                 operation("listAllResultSetsAndGetOutParameters(biRowMapper)", q -> q.listAllResultSetsAndGetOutParameters((rs, labels) -> rs.getString(1))),
                 operation("listAllResultSetsAndGetOutParameters(biRowFilter,biRowMapper)",
                         q -> q.listAllResultSetsAndGetOutParameters((rs, labels) -> true, (rs, labels) -> rs.getString(1))));
+    }
+
+    @ParameterizedTest(name = "withNames={0}, closeFails={1}")
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void failingBeanDiscoveryClosesTheQuery(final boolean withNames, final boolean closeFails) throws SQLException {
+        final CallableStatement stmt = mock(CallableStatement.class);
+        final IllegalStateException closeFailure = new IllegalStateException("close handler failed");
+        final NoClassDefFoundError discoveryFailure = new NoClassDefFoundError("a member type of the argument class is missing");
+        final ProcedureArguments arguments = new ProcedureArguments();
+        arguments.setName("n1");
+
+        final CallableQuery query = new CallableQuery(stmt);
+        if (closeFails) {
+            // A failing close handler escapes close(); a statement close failure is only logged.
+            query.onClose(() -> {
+                throw closeFailure;
+            });
+        }
+
+        try (MockedStatic<Beans> beans = Mockito.mockStatic(Beans.class, Mockito.CALLS_REAL_METHODS)) {
+            beans.when(() -> Beans.isBeanClass(ProcedureArguments.class)).thenThrow(discoveryFailure);
+
+            assertSame(discoveryFailure, assertThrows(NoClassDefFoundError.class, () -> {
+                if (withNames) {
+                    query.setParameters(arguments, List.of("name"));
+                } else {
+                    query.setParameters(arguments);
+                }
+            }));
+        }
+
+        assertTrue(query.isClosed);
+        verify(stmt).close();
+        verify(stmt, never()).setObject(anyString(), any());
+        verify(stmt, never()).setString(anyString(), any());
+        if (closeFails) {
+            assertEquals(1, discoveryFailure.getSuppressed().length);
+            assertSame(closeFailure, discoveryFailure.getSuppressed()[0]);
+        } else {
+            assertEquals(0, discoveryFailure.getSuppressed().length);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void failedBeanDiscoveryWithIllegalArgumentClosesTheCallableStatement(final boolean selectedProperties) throws SQLException {
+        final CallableStatement statement = mock(CallableStatement.class);
+        final CallableQuery query = new CallableQuery(statement);
+        final IllegalArgumentException failure = new IllegalArgumentException("invalid bean");
+
+        try (var beans = mockStatic(Beans.class)) {
+            beans.when(() -> Beans.isBeanClass(DiscoveryItem.class)).thenThrow(failure);
+            assertSame(failure, assertThrows(IllegalArgumentException.class, () -> {
+                if (selectedProperties) {
+                    query.setParameters(new DiscoveryItem(3), List.of("id"));
+                } else {
+                    query.setParameters(new DiscoveryItem(3));
+                }
+            }));
+        }
+
+        verify(statement).close();
+    }
+
+    public static class ProcedureArguments {
+        private String name;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    private record DiscoveryItem(int id) {
     }
 
     private static QueryOperation operation(final String name, final Throwables.Consumer<CallableQuery, SQLException> operation) {

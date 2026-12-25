@@ -845,4 +845,119 @@ class ResultSetProxyObjectMappingTest extends ResultSetProxyTestSupport {
         verify(delegate, times(1)).getMetaData();
         verify(delegate, times(1)).findColumn("c");
     }
+
+    @ParameterizedTest
+    @ValueSource(ints = { -1, -2, Integer.MAX_VALUE })
+    void getObject_invalidColumnCountDoesNotCrashIndexOrLabelReads(final int columnCount) throws SQLException {
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        final Blob blob = mock(Blob.class);
+        final Timestamp ts = Timestamp.valueOf("2026-10-11 12:34:56.0");
+        final byte[] payload = { 1, 2, 3 };
+
+        when(delegate.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(columnCount);
+        when(delegate.findColumn("col")).thenReturn(1);
+        when(blob.length()).thenReturn(3L);
+        when(blob.getBytes(1, 3)).thenReturn(payload);
+        when(delegate.getObject(1)).thenReturn(blob, new oracle.sql.TIMESTAMP(ts));
+        when(metadata.getColumnClassName(1)).thenReturn("java.sql.Timestamp");
+        when(delegate.getTimestamp(1)).thenReturn(ts);
+
+        assertArrayEquals(payload, (byte[]) proxy.getObject(1));
+        assertEquals(ts, proxy.getObject("col"));
+        verify(blob).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "java.lang.Object", "java.util.Date" })
+    void getObject_genericColumnQueriesColumnClassNameOnlyOnceForMultipleDates(final String declaredType) throws SQLException {
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        final Date d1 = Date.valueOf("2026-01-01");
+        final Date d2 = Date.valueOf("2026-01-02");
+        final Timestamp ts = Timestamp.valueOf("2026-01-03 04:05:06.123");
+
+        when(delegate.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnClassName(1)).thenReturn(declaredType);
+        when(delegate.getObject(1)).thenReturn(d1, d2, new oracle.sql.DATE(), ts, "text");
+        when(delegate.getDate(1)).thenReturn(d2);
+
+        assertSame(d1, proxy.getObject(1));
+        assertSame(d2, proxy.getObject(1));
+        assertSame(d2, proxy.getObject(1));
+        assertSame(ts, proxy.getObject(1));
+        assertEquals("text", proxy.getObject(1));
+
+        verify(metadata, times(1)).getColumnClassName(1);
+        verify(delegate, never()).getTimestamp(1);
+        verify(delegate, times(1)).getDate(1);
+    }
+
+    @Test
+    void getObject_timestampColumnAfterTextCachesGenericTimestampSentinel() throws SQLException {
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        final Date d1 = Date.valueOf("2026-02-01");
+        final Date d2 = Date.valueOf("2026-02-02");
+        final Timestamp ts1 = Timestamp.valueOf("2026-02-01 10:20:30.0");
+        final Timestamp ts2 = Timestamp.valueOf("2026-02-02 11:22:33.0");
+
+        when(delegate.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnClassName(1)).thenReturn("java.sql.Timestamp");
+        when(delegate.getObject(1)).thenReturn("first", d1, d2, "last");
+        when(delegate.getTimestamp(1)).thenReturn(ts1, ts2);
+
+        assertEquals("first", proxy.getObject(1));
+        assertSame(ts1, proxy.getObject(1));
+        assertSame(ts2, proxy.getObject(1));
+        assertEquals("last", proxy.getObject(1));
+
+        verify(metadata, times(1)).getColumnClassName(1);
+        verify(delegate, times(2)).getTimestamp(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "oracle.sql.TIMESTAMPTZ", "oracle.sql.TIMESTAMPLTZ" })
+    void getObject_zonedOracleTimestampColumnReadsDateViaGetTimestampAndCaches(final String declaredType) throws SQLException {
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        final Timestamp ts1 = Timestamp.valueOf("2026-03-01 08:00:00.0");
+        final Timestamp ts2 = Timestamp.valueOf("2026-03-02 09:00:00.0");
+
+        when(delegate.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnClassName(1)).thenReturn(declaredType);
+        when(delegate.getObject(1)).thenReturn(Date.valueOf("2026-03-01"));
+        when(delegate.getTimestamp(1)).thenReturn(ts1, ts2);
+
+        assertSame(ts1, proxy.getObject(1));
+        assertSame(ts2, proxy.getObject(1));
+
+        verify(metadata, times(1)).getColumnClassName(1);
+        verify(delegate, times(2)).getObject(1);
+        verify(delegate, times(2)).getTimestamp(1);
+    }
+
+    @Test
+    void getObject_nullMetadataMaterializesBlobAndClobAndConvertsOracleDate() throws SQLException {
+        final Blob blob = mock(Blob.class);
+        final Clob clob = mock(Clob.class);
+        final Timestamp ts = Timestamp.valueOf("2026-04-01 05:06:07.0");
+        when(delegate.getMetaData()).thenReturn(null);
+        when(blob.length()).thenReturn(2L);
+        when(blob.getBytes(1, 2)).thenReturn(new byte[] { 9, 8 });
+        when(clob.length()).thenReturn(2L);
+        when(clob.getSubString(1, 2)).thenReturn("ok");
+        when(delegate.getObject(1)).thenReturn(blob, clob, new oracle.sql.DATE());
+        when(delegate.getTimestamp(1)).thenReturn(ts);
+
+        assertArrayEquals(new byte[] { 9, 8 }, (byte[]) proxy.getObject(1));
+        assertEquals("ok", proxy.getObject(1));
+        assertSame(ts, proxy.getObject(1));
+        verify(blob).free();
+        verify(clob).free();
+        assertThrows(SQLException.class, () -> {
+            when(delegate.getObject(2)).thenThrow(new SQLException("boom"));
+            proxy.getObject(2);
+        });
+    }
 }

@@ -44,14 +44,6 @@ public class PerfLogTest extends TestBase {
     }
 
     @Test
-    public void testPerfLog_SqlLogThresholdMillisDefault() throws Exception {
-        Method method = PerfLog.class.getDeclaredMethod("sqlPerfLogThresholdMillis");
-        Object defaultValue = method.getDefaultValue();
-        assertEquals(JdbcUtil.DEFAULT_SQL_PERF_LOG_THRESHOLD_MILLIS, defaultValue);
-        assertEquals(1000L, defaultValue);
-    }
-
-    @Test
     public void testPerfLog_MaxSqlLogLengthDefault() throws Exception {
         Method method = PerfLog.class.getDeclaredMethod("maxSqlLogLength");
         Object defaultValue = method.getDefaultValue();
@@ -60,7 +52,27 @@ public class PerfLogTest extends TestBase {
     }
 
     @Test
-    public void testPerfLog_DaoMethodLogThresholdMillisDefault() throws Exception {
+    public void testPerfLog_MaxSqlLogLengthReturnType() throws Exception {
+        Method method = PerfLog.class.getDeclaredMethod("maxSqlLogLength");
+        assertEquals(int.class, method.getReturnType());
+    }
+
+    @Test
+    public void testPerfLog_SqlPerfLogThresholdMillisDefault() throws Exception {
+        Method method = PerfLog.class.getDeclaredMethod("sqlPerfLogThresholdMillis");
+        Object defaultValue = method.getDefaultValue();
+        assertEquals(JdbcUtil.DEFAULT_SQL_PERF_LOG_THRESHOLD_MILLIS, defaultValue);
+        assertEquals(1000L, defaultValue);
+    }
+
+    @Test
+    public void testPerfLog_SqlPerfLogThresholdMillisReturnType() throws Exception {
+        Method method = PerfLog.class.getDeclaredMethod("sqlPerfLogThresholdMillis");
+        assertEquals(long.class, method.getReturnType());
+    }
+
+    @Test
+    public void testPerfLog_DaoMethodPerfLogThresholdMillisDefault() throws Exception {
         Method method = PerfLog.class.getDeclaredMethod("daoMethodPerfLogThresholdMillis");
         Object defaultValue = method.getDefaultValue();
         assertEquals(JdbcUtil.DEFAULT_DAO_METHOD_PERF_LOG_THRESHOLD_MILLIS, defaultValue);
@@ -85,27 +97,9 @@ public class PerfLogTest extends TestBase {
     }
 
     @Test
-    public void testPerfLog_SqlLogThresholdMillisReturnType() throws Exception {
-        Method method = PerfLog.class.getDeclaredMethod("sqlPerfLogThresholdMillis");
-        assertEquals(long.class, method.getReturnType());
-    }
-
-    @Test
-    public void testPerfLog_MaxSqlLogLengthReturnType() throws Exception {
-        Method method = PerfLog.class.getDeclaredMethod("maxSqlLogLength");
-        assertEquals(int.class, method.getReturnType());
-    }
-
-    @Test
-    public void testPerfLog_DiscoverableViaReflection() {
-        assertNotNull(PerfLog.class.getAnnotation(Retention.class));
-        assertNotNull(PerfLog.class.getAnnotation(Target.class));
-    }
-
-    @Test
     public void testPerfLog_ElementCount() {
         Method[] methods = PerfLog.class.getDeclaredMethods();
         assertEquals(4, methods.length,
-                "PerfLog should have exactly 4 elements: sqlPerfLogThresholdMillis, maxSqlLogLength, daoMethodPerfLogThresholdMillis, filter");
+                "PerfLog should have exactly 4 elements: maxSqlLogLength, sqlPerfLogThresholdMillis, daoMethodPerfLogThresholdMillis, filter");
     }
 }

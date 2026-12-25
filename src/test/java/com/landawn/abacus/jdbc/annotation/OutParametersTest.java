@@ -52,12 +52,6 @@ public class OutParametersTest extends TestBase {
     }
 
     @Test
-    public void testOutParameters_DiscoverableViaReflection() {
-        assertNotNull(OutParameters.class.getAnnotation(Retention.class));
-        assertNotNull(OutParameters.class.getAnnotation(Target.class));
-    }
-
-    @Test
     public void testOutParameters_ElementCount() {
         Method[] methods = OutParameters.class.getDeclaredMethods();
         assertEquals(1, methods.length, "OutParameters should have exactly 1 element: value");

@@ -12,6 +12,12 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.sql.Timestamp;
 import java.util.ArrayList;
@@ -30,8 +36,10 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
+import com.landawn.abacus.parser.ParserUtil.PropInfo;
 
 class RollbackActionLogTest extends TestBase {
 
@@ -888,8 +896,8 @@ class RollbackActionLogTest extends TestBase {
         assertEquals(0, log.size());
     }
 
-    // Transaction review, low-severity finding: only an added action purged the log, so a transaction that looped over nested
-    // scopes without inserting anything kept the mark of every savepoint: the marks grew without limit. A mark purges too now.
+    // Only an added action used to purge the log, so a transaction that looped over nested scopes without inserting anything
+    // kept the mark of every savepoint and grew without limit. Adding a mark purges obsolete entries too.
     @Test
     void marksAlonePurgeTheLogToo() throws InterruptedException {
         final RollbackActionLog log = new RollbackActionLog();
@@ -1592,5 +1600,509 @@ class RollbackActionLogTest extends TestBase {
         ran.clear();
         log.runNewestFirst(e -> fail(e));
         assertEquals(List.of("before-enclosing"), ran);
+    }
+
+    @Test
+    void completedNestedSavepointCannotConsumeWorkRegisteredByItsOwnRollbackCallback() {
+        final var log = new RollbackActionLog();
+        final Object nested = new Object();
+        final List<String> calls = new ArrayList<>();
+        log.mark(nested);
+        log.add(() -> {
+            calls.add("nested");
+            log.add(() -> calls.add("later"));
+            log.completeNestedRollback(nested, failure -> fail(failure));
+        });
+
+        log.completeNestedRollback(nested, failure -> fail(failure));
+        assertEquals(List.of("nested"), calls);
+        log.runNewestFirst(failure -> fail(failure));
+        assertEquals(List.of("nested", "later"), calls);
+    }
+
+    @Test
+    void trackedNestedRollbackCanStillFindItsBoundaryAfterSpringReleasesTheJdbcSavepoint() throws ReflectiveOperationException {
+        final var log = new RollbackActionLog();
+        final Object nested = new Object();
+        final AtomicInteger calls = new AtomicInteger();
+        log.add(() -> fail("The enclosing scope is still active"));
+        final var mark = log.mark(new Object());
+        mark.bindToScope(new WeakReference<>(nested));
+
+        // Spring can release its JDBC object before afterRollback reports the nested status.
+        final var field = mark.getClass().getDeclaredField("savepointRef");
+        field.setAccessible(true);
+        ((WeakReference<?>) field.get(mark)).clear();
+        for (int i = 0; i < RollbackActionLog.MIN_PURGE_THRESHOLD; i++) {
+            log.add(calls::incrementAndGet);
+        }
+
+        log.completeNestedRollback(nested, failure -> fail(failure));
+        assertEquals(RollbackActionLog.MIN_PURGE_THRESHOLD, calls.get());
+        assertEquals(1, log.size());
+    }
+
+    @Test
+    void sharedSavepointReservationAllowsIndependentPerLogCompletionAndRelease() {
+        final Object scope = new Object();
+        final RollbackActionLog.SavepointReservation reservation = new RollbackActionLog.SavepointReservation(scope);
+        final RollbackActionLog log1 = new RollbackActionLog();
+        final RollbackActionLog log2 = new RollbackActionLog();
+        final List<String> ran = new ArrayList<>();
+
+        log1.add(() -> ran.add("outer-1"));
+        log2.add(() -> ran.add("outer-2"));
+        final RollbackActionLog.SavepointMark mark1 = log1.mark(reservation);
+        final RollbackActionLog.SavepointMark mark2 = log2.mark(reservation);
+        log1.add(() -> ran.add("nested-1"));
+        log2.add(() -> ran.add("nested-2"));
+
+        reservation.confirm();
+
+        log1.completeNestedRollback(scope, e -> {
+            throw new AssertionError(e);
+        });
+        assertEquals(List.of("nested-1"), ran);
+        assertTrue(mark1.isObsolete());
+        assertFalse(mark2.isObsolete(), "completing log1's mark must not invalidate log2's mark");
+
+        log2.completeNestedRollback(scope, e -> {
+            throw new AssertionError(e);
+        });
+        assertEquals(List.of("nested-1", "nested-2"), ran);
+        assertTrue(mark2.isObsolete());
+        assertEquals(1, log1.size(), "outer action on log1 must remain intact");
+        assertEquals(1, log2.size(), "outer action on log2 must remain intact");
+    }
+
+    @Test
+    void rollbackActionLogDefersTrackedNestedSavepointAndRunsManualSavepointImmediately() {
+        final RollbackActionLog log = new RollbackActionLog();
+        final List<String> ran = new ArrayList<>();
+        final Object savepoint = new Object();
+        final Object scope = new Object();
+
+        log.add(() -> ran.add("outer"));
+        final RollbackActionLog.SavepointMark mark = log.mark(savepoint);
+        mark.bindToScope(new WeakReference<>(scope));
+        log.add(() -> ran.add("nested"));
+
+        // Spring's savepointRollback runs before Connection.rollback(savepoint): for a tracked PROPAGATION_NESTED
+        // mark, runNewestFirstSinceKnownMark claims the savepoint (returns true) without prematurely running actions.
+        assertTrue(log.runNewestFirstSinceKnownMark(savepoint, e -> {
+            throw new AssertionError(e);
+        }));
+        assertEquals(List.of(), ran);
+
+        // Lower-precedence savepointRollback synchronization inserts inside the savepoint before JDBC rolls back.
+        log.add(() -> ran.add("callback-insert"));
+
+        // afterRollback calls completeNestedRollback once JDBC rollback succeeds: undoes both in reverse order and discards mark.
+        log.completeNestedRollback(scope, e -> {
+            throw new AssertionError(e);
+        });
+        assertEquals(List.of("callback-insert", "nested"), ran);
+        assertTrue(mark.isObsolete());
+
+        // Manual (unscoped) savepoint has no afterRollback callback: runNewestFirstSinceKnownMark runs immediately and retains mark.
+        final RollbackActionLog manualLog = new RollbackActionLog();
+        final List<String> manualRan = new ArrayList<>();
+        final Object manualSp = new Object();
+        manualLog.add(() -> manualRan.add("before-manual"));
+        manualLog.mark(manualSp);
+        manualLog.add(() -> manualRan.add("after-manual-1"));
+        assertTrue(manualLog.runNewestFirstSinceKnownMark(manualSp, e -> {
+            throw new AssertionError(e);
+        }));
+        assertEquals(List.of("after-manual-1"), manualRan);
+        manualLog.add(() -> manualRan.add("after-manual-2"));
+        assertTrue(manualLog.runNewestFirstSinceKnownMark(manualSp, e -> {
+            throw new AssertionError(e);
+        }));
+        assertEquals(List.of("after-manual-1", "after-manual-2"), manualRan);
+
+        // Case 2: completeNestedRollback when savepointRollback never ran (e.g. foreign/disabled sync).
+        final RollbackActionLog log2 = new RollbackActionLog();
+        final List<String> ran2 = new ArrayList<>();
+        final Object scope2 = new Object();
+        final Object innerSp = new Object();
+
+        log2.add(() -> ran2.add("outer"));
+        final RollbackActionLog.SavepointMark mark2 = log2.mark(scope2);
+        log2.add(() -> ran2.add("nested-1"));
+        log2.mark(innerSp);
+        log2.add(() -> ran2.add("nested-2"));
+        assertEquals(2, log2.markCount());
+
+        log2.completeNestedRollback(scope2, e -> {
+            throw new AssertionError(e);
+        });
+        assertEquals(List.of("nested-2", "nested-1"), ran2);
+        assertTrue(mark2.isObsolete());
+        assertEquals(0, log2.markCount(), "completed nested mark and inner marks must be removed when suffix detaches");
+    }
+
+    // ---- IdSnapshot: array component types, restored mutable ID copy isolation, and accessor failure resilience ----
+
+    public static final class CompositeArrayKey {
+        public Object[] id;
+        public int version;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void changingTheArrayTypeIsAnApplicationEditEvenWithEqualElements(final boolean nested) {
+        final CompositeArrayKey key = new CompositeArrayKey();
+        final var snapshot = RollbackActionLog.captureIdValues(List.of(key), List.of("id", "version"), ParserUtil.getBeanInfo(CompositeArrayKey.class));
+        key.id = nested ? new Object[] { new String[] { "x" } } : new String[] { "x" };
+        key.version = 1;
+        snapshot.recordWrittenValues();
+
+        final Object[] edited = nested ? new Object[] { new Object[] { "x" } } : new Object[] { "x" };
+        key.id = edited;
+        snapshot.run();
+
+        assertSame(edited, key.id);
+        assertEquals(1, key.version);
+    }
+
+    public static class DateIdEntity {
+        @Id
+        private Date id;
+
+        public Date getId() {
+            return id;
+        }
+
+        public void setId(final Date id) {
+            this.id = id;
+        }
+    }
+
+    @Test
+    void idSnapshotTreatsDateAndTimestampAsDistinctSymmetrically() {
+        final long millis = 1_700_000_000_000L;
+        final var entityInfo = ParserUtil.getBeanInfo(DateIdEntity.class);
+
+        // Direction 1: written as java.util.Date, then mutated to java.sql.Timestamp with same millis -> must NOT overwrite.
+        final DateIdEntity e1 = new DateIdEntity();
+        e1.setId(null);
+        final RollbackActionLog.IdSnapshot snap1 = RollbackActionLog.captureIdValues(List.of(e1), List.of("id"), entityInfo);
+        e1.setId(new Date(millis));
+        snap1.recordWrittenValues();
+        final Timestamp userTs = new Timestamp(millis);
+        e1.setId(userTs);
+        snap1.run();
+        assertSame(userTs, e1.getId(), "Date -> Timestamp subtype change must be recognized as application modification");
+
+        // Direction 2: written as java.sql.Timestamp, then mutated to java.util.Date with same millis -> must NOT overwrite.
+        final DateIdEntity e2 = new DateIdEntity();
+        e2.setId(null);
+        final RollbackActionLog.IdSnapshot snap2 = RollbackActionLog.captureIdValues(List.of(e2), List.of("id"), entityInfo);
+        e2.setId(new Timestamp(millis));
+        snap2.recordWrittenValues();
+        final Date userDate = new Date(millis);
+        e2.setId(userDate);
+        snap2.run();
+        assertSame(userDate, e2.getId(), "Timestamp -> Date subtype change must be recognized as application modification");
+    }
+
+    public static final class AtomicIdEntity {
+        private AtomicLong id;
+
+        public AtomicLong getId() {
+            return id;
+        }
+
+        public void setId(final AtomicLong id) {
+            this.id = id;
+        }
+    }
+
+    public static final class DirectBinaryIdEntity {
+        private byte[] id;
+
+        public byte[] getId() {
+            return id;
+        }
+
+        public void setId(final byte[] id) {
+            this.id = id;
+        }
+    }
+
+    @Test
+    void inPlaceEditOfRestoredAtomicIdDoesNotChangeCopiedInitialValues() {
+        final AtomicIdEntity entity = new AtomicIdEntity();
+        entity.id = new AtomicLong(1);
+        final var snapshot = RollbackActionLog.captureIdValues(List.of(entity), List.of("id"), ParserUtil.getBeanInfo(AtomicIdEntity.class));
+
+        entity.id = new AtomicLong(5); // the insert writes a generated ID
+        snapshot.run(); // a nested rollback puts the captured ID back
+        assertEquals(1L, entity.id.get());
+
+        entity.id.set(7); // a generator finishes by assigning the restored ID object in place
+        final var copy = snapshot.copyInitialValues();
+        copy.run(); // the outer rollback
+
+        assertEquals(1L, entity.id.get());
+    }
+
+    @Test
+    void inPlaceEditOfRestoredBinaryIdDoesNotChangeCopiedInitialValues() {
+        final DirectBinaryIdEntity entity = new DirectBinaryIdEntity();
+        entity.id = new byte[] { 1 };
+        final var snapshot = RollbackActionLog.captureIdValues(List.of(entity), List.of("id"), ParserUtil.getBeanInfo(DirectBinaryIdEntity.class));
+
+        entity.id = new byte[] { 5 };
+        snapshot.run();
+        assertArrayEquals(new byte[] { 1 }, entity.id);
+
+        entity.id[0] = 7;
+        snapshot.copyInitialValues().run();
+
+        assertArrayEquals(new byte[] { 1 }, entity.id);
+    }
+
+    @Test
+    void idSnapshotRun_failingSetter_stillRestoresOtherIdPartsAndEntities() {
+        final RestoreEntity first = new RestoreEntity();
+        final RestoreEntity second = new RestoreEntity();
+        final RollbackActionLog.IdSnapshot snapshot = restoreSnapshot(first, second);
+        first.storedId = 1L;
+        first.storedPart = 2;
+        second.storedId = 3L;
+        second.storedPart = 4;
+        snapshot.recordWrittenValues();
+        first.setterFailure = new IllegalStateException("setter failed");
+
+        final RuntimeException failure = assertThrows(RuntimeException.class, snapshot::run);
+
+        assertSame(first.setterFailure, rootCause(failure));
+        assertEquals(1L, first.storedId);
+        assertEquals(0, first.storedPart);
+        assertNull(second.storedId);
+        assertEquals(0, second.storedPart);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void idSnapshotRun_restoresAnUnchangedPartResetByAnEarlierSetter(final boolean failAfterReset) {
+        final RestoreEntity entity = new RestoreEntity();
+        final long originalId = 9_007_199_254_740_993L;
+        entity.storedId = originalId;
+        entity.storedPart = 42;
+        final RollbackActionLog.IdSnapshot snapshot = restoreSnapshot(entity);
+        entity.storedId = originalId + 1;
+        snapshot.recordWrittenValues();
+
+        // The snapshot restores id before part. Changing the owning ID invalidates the dependent part.
+        final IllegalStateException failure = new IllegalStateException("failed after resetting part");
+        entity.afterIdAssignment = () -> {
+            entity.storedPart = 0;
+            if (failAfterReset) {
+                throw failure;
+            }
+        };
+
+        if (failAfterReset) {
+            assertSame(failure, rootCause(assertThrows(RuntimeException.class, snapshot::run)));
+        } else {
+            snapshot.run();
+        }
+
+        assertEquals(originalId, entity.storedId);
+        assertEquals(42, entity.storedPart);
+    }
+
+    @Test
+    void idSnapshotRun_failingWrittenValueCheck_stillRestoresLaterEntities() {
+        final RestoreEntity first = new RestoreEntity();
+        final RestoreEntity second = new RestoreEntity();
+        final RollbackActionLog.IdSnapshot snapshot = restoreSnapshot(first, second);
+        first.storedId = 1L;
+        second.storedId = 2L;
+        snapshot.recordWrittenValues();
+        first.getterFailure = new IllegalStateException("getter failed");
+
+        final RuntimeException failure = assertThrows(RuntimeException.class, snapshot::run);
+
+        assertSame(first.getterFailure, rootCause(failure));
+        assertEquals(1L, first.storedId);
+        assertNull(second.storedId);
+    }
+
+    @Test
+    void idSnapshotRun_multipleFailures_reportsSuppressedFailuresAfterRestoringRemainingEntities() {
+        final RestoreEntity first = new RestoreEntity();
+        final RestoreEntity second = new RestoreEntity();
+        final RestoreEntity third = new RestoreEntity();
+        final RollbackActionLog.IdSnapshot snapshot = restoreSnapshot(first, second, third);
+        first.storedId = 1L;
+        second.storedId = 2L;
+        third.storedId = 3L;
+        first.setterFailure = new IllegalStateException("first setter failed");
+        second.setterFailure = new IllegalStateException("second setter failed");
+
+        final RuntimeException failure = assertThrows(RuntimeException.class, snapshot::run);
+
+        assertSame(first.setterFailure, rootCause(failure));
+        assertEquals(1, failure.getSuppressed().length);
+        assertSame(second.setterFailure, rootCause(failure.getSuppressed()[0]));
+        assertNull(third.storedId);
+    }
+
+    // An accessor can pass an undeclared checked exception through unwrapped (e.g. Kotlin or sneaky throw);
+    // restoring must continue for the remaining entities and rethrow the failure as is.
+    @Test
+    void idSnapshotRun_undeclaredCheckedSetterFailure_stillRestoresLaterEntitiesAndIsRethrownAsIs() {
+        final RestoreHolder first = new RestoreHolder();
+        final RestoreHolder second = new RestoreHolder();
+        final RollbackActionLog.IdSnapshot snapshot = passThroughSnapshot(first, second);
+        first.id = 1L;
+        second.id = 2L;
+        snapshot.recordWrittenValues();
+        first.setterFailure = new IOException("setter failed");
+
+        assertSame(first.setterFailure, assertThrows(IOException.class, snapshot::run));
+
+        assertEquals(1L, first.id);
+        assertNull(second.id);
+    }
+
+    // A getter's undeclared checked exception during recordWrittenValues must still record the remaining entities
+    // so subsequent application edits are preserved on rollback.
+    @Test
+    void idSnapshotRecordWrittenValues_undeclaredCheckedGetterFailure_stillRecordsTheOtherEntities() {
+        final RestoreHolder first = new RestoreHolder();
+        final RestoreHolder second = new RestoreHolder();
+        final RollbackActionLog.IdSnapshot snapshot = passThroughSnapshot(first, second);
+        first.id = 1L;
+        second.id = 2L;
+        first.getterFailure = new IOException("getter failed");
+
+        assertSame(first.getterFailure, assertThrows(IOException.class, snapshot::recordWrittenValues));
+
+        first.getterFailure = null;
+        second.id = 99L; // set by the application after the insert
+
+        snapshot.run();
+
+        assertEquals(1L, first.id); // its written values are unknown: left alone
+        assertEquals(99L, second.id);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "record", "check", "restore" })
+    void idSnapshot_fatalAccessorFailureIsPreservedAndLaterEntitiesAreStillProcessed(final String phase) {
+        final RestoreHolder first = new RestoreHolder();
+        final RestoreHolder second = new RestoreHolder();
+        final RestoreHolder third = new RestoreHolder();
+        final var snapshot = passThroughSnapshot(first, second, third);
+        first.id = 1L;
+        second.id = 2L;
+        third.id = 3L;
+        final IllegalStateException ordinary = new IllegalStateException("first accessor");
+        final InternalError fatal = new InternalError("second accessor");
+        if (!phase.equals("record")) {
+            snapshot.recordWrittenValues();
+        }
+        if (phase.equals("restore")) {
+            first.setterFailure = ordinary;
+            second.setterFailure = fatal;
+        } else {
+            first.getterFailure = ordinary;
+            second.getterFailure = fatal;
+        }
+
+        assertSame(fatal, assertThrows(InternalError.class, phase.equals("record") ? snapshot::recordWrittenValues : snapshot::run));
+        assertEquals(List.of(ordinary), List.of(fatal.getSuppressed()));
+        if (phase.equals("record")) {
+            first.getterFailure = null;
+            second.getterFailure = null;
+            snapshot.run();
+        }
+        assertEquals(1L, first.id);
+        assertEquals(2L, second.id);
+        assertNull(third.id);
+    }
+
+    private static RollbackActionLog.IdSnapshot passThroughSnapshot(final RestoreHolder... holders) {
+        final PropInfo idInfo = mock(PropInfo.class);
+        when(idInfo.getPropValue(any())).thenAnswer(invocation -> {
+            final RestoreHolder holder = invocation.getArgument(0);
+
+            if (holder.getterFailure != null) {
+                throw holder.getterFailure;
+            }
+
+            return holder.id;
+        });
+        doAnswer(invocation -> {
+            final RestoreHolder holder = invocation.getArgument(0);
+
+            if (holder.setterFailure != null) {
+                throw holder.setterFailure;
+            }
+
+            holder.id = invocation.getArgument(1);
+            return null;
+        }).when(idInfo).setPropValue(any(), any());
+
+        final BeanInfo beanInfo = mock(BeanInfo.class);
+        when(beanInfo.getPropInfo("id")).thenReturn(idInfo);
+
+        return RollbackActionLog.captureIdValues(List.of(holders), List.of("id"), beanInfo);
+    }
+
+    private static final class RestoreHolder {
+        private Object id;
+        private Throwable getterFailure;
+        private Throwable setterFailure;
+    }
+
+    private static RollbackActionLog.IdSnapshot restoreSnapshot(final RestoreEntity... entities) {
+        return RollbackActionLog.captureIdValues(List.of(entities), List.of("id", "part"), ParserUtil.getBeanInfo(RestoreEntity.class));
+    }
+
+    private static Throwable rootCause(final Throwable failure) {
+        Throwable result = failure;
+        while (result.getCause() != null) {
+            result = result.getCause();
+        }
+        return result;
+    }
+
+    public static final class RestoreEntity {
+        private Long storedId;
+        private int storedPart;
+        private RuntimeException getterFailure;
+        private RuntimeException setterFailure;
+        private Runnable afterIdAssignment;
+
+        public Long getId() {
+            if (getterFailure != null) {
+                throw getterFailure;
+            }
+            return storedId;
+        }
+
+        public void setId(final Long id) {
+            if (setterFailure != null) {
+                throw setterFailure;
+            }
+            this.storedId = id;
+            if (afterIdAssignment != null) {
+                afterIdAssignment.run();
+            }
+        }
+
+        public int getPart() {
+            return storedPart;
+        }
+
+        public void setPart(final int part) {
+            this.storedPart = part;
+        }
     }
 }

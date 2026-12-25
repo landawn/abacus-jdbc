@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
@@ -43,6 +44,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InOrder;
 
 import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.jdbc.JdbcCodeGenerationUtil.EntityCodeConfig;
 
 public class JdbcCodeGenerationMetadataTest extends JdbcCodeGenerationUtilTestSupport {
     private static final String QUERY = "SELECT * FROM order_history WHERE 1 > 2";
@@ -908,5 +910,225 @@ public class JdbcCodeGenerationMetadataTest extends JdbcCodeGenerationUtilTestSu
                 assertFalse(realConnection.isClosed());
             }
         }
+    }
+
+    // ---- Column label single-read, SQL type mapping & primary-key lookup edge cases ----
+
+    @Test
+    public void testGenerateEntityClassReadsColumnLabelOncePerColumn() throws Exception {
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, null);
+
+        verify(resultSetMetaData, times(1)).getColumnLabel(1);
+        verify(resultSetMetaData, times(1)).getColumnLabel(2);
+        verify(resultSetMetaData, times(1)).getColumnLabel(3);
+
+        assertTrue(code.contains("public class OrderHistory {"));
+        assertTrue(code.contains("@Column(name = \"id\")"));
+        assertTrue(code.contains("@Column(name = \"created_at\")"));
+        assertTrue(code.contains("@Column(name = \"status\")"));
+        assertTrue(code.contains("private Object id;"));
+        assertTrue(code.contains("private Object createdAt;"));
+        assertTrue(code.contains("private Object status;"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { Types.REAL, Types.FLOAT, Types.DATE, Types.TIME, Types.TIME_WITH_TIMEZONE, Types.TIMESTAMP_WITH_TIMEZONE })
+    void sqlTypeMappingsIncludeNumericAndTemporalTypes(final int sqlType) throws Exception {
+        final java.lang.reflect.Method method = JdbcCodeGenerationUtil.class.getDeclaredMethod("getClassNameBySqlType", int.class);
+        method.setAccessible(true);
+        final String expected = switch (sqlType) {
+            case Types.REAL -> "java.lang.Float";
+            case Types.FLOAT -> "java.lang.Double";
+            case Types.DATE -> "java.sql.Date";
+            case Types.TIME -> "java.sql.Time";
+            case Types.TIME_WITH_TIMEZONE -> "java.time.OffsetTime";
+            case Types.TIMESTAMP_WITH_TIMEZONE -> "java.time.OffsetDateTime";
+            default -> throw new IllegalArgumentException("Unexpected test type: " + sqlType);
+        };
+
+        assertEquals(expected, method.invoke(null, sqlType));
+    }
+
+    @Test
+    void nullMetadataAndUnsupportedGetStatementSkipAutoPkDetectionGracefully() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        when(connection.getMetaData()).thenReturn(null);
+        final String withoutMeta = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", QUERY, null);
+        assertTrue(withoutMeta.contains("public class OrderHistory"), withoutMeta);
+        assertFalse(withoutMeta.contains("@Id"), withoutMeta);
+
+        final ResultSet detachedRs = mock(ResultSet.class);
+        final ResultSetMetaData rsmd = mock(ResultSetMetaData.class);
+        when(detachedRs.getMetaData()).thenReturn(rsmd);
+        when(rsmd.getColumnCount()).thenReturn(1);
+        when(rsmd.getColumnLabel(1)).thenReturn("id");
+        when(rsmd.getColumnName(1)).thenReturn("id");
+        when(rsmd.getColumnClassName(1)).thenReturn("java.lang.Long");
+        when(rsmd.getColumnType(1)).thenReturn(Types.BIGINT);
+        doThrow(new SQLFeatureNotSupportedException("unsupported")).when(detachedRs).getStatement();
+        assertFalse(JdbcCodeGenerationUtil.generateEntityClass("order_history", detachedRs, null).contains("@Id"));
+
+        doThrow(new UnsupportedOperationException("unsupported")).when(detachedRs).getStatement();
+        assertFalse(JdbcCodeGenerationUtil.generateEntityClass("order_history", detachedRs, null).contains("@Id"));
+    }
+
+    @Test
+    void nullPrimaryKeyResultSetDetectsNoId() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        when(databaseMetaData.getPrimaryKeys(null, null, "order_history")).thenReturn(null);
+
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, null);
+
+        assertFalse(code.contains("@Id"), code);
+        assertTrue(code.contains("private long id;"), code);
+    }
+
+    @Test
+    void primaryKeyRowsWithoutColumnNameAreSkipped() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        final ResultSet pkRs = mock(ResultSet.class);
+        when(databaseMetaData.getPrimaryKeys(null, null, "order_history")).thenReturn(pkRs);
+        when(pkRs.next()).thenReturn(true, true, true, false);
+        when(pkRs.getString("COLUMN_NAME")).thenReturn(null, "", "id");
+
+        final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, null);
+
+        assertEquals(1, code.split("@Id\n", -1).length - 1, code);
+        final int idAnnotation = code.indexOf("@Id\n");
+        assertEquals(code.indexOf("private long id;"), code.indexOf("private", idAnnotation), code);
+
+        final ResultSet blankOnly = mock(ResultSet.class);
+        when(databaseMetaData.getPrimaryKeys(null, null, "order_history")).thenReturn(blankOnly);
+        when(blankOnly.next()).thenReturn(true, true, false);
+        when(blankOnly.getString("COLUMN_NAME")).thenReturn(null, "");
+
+        final String noId = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, null);
+        assertFalse(noId.contains("@Id"), noId);
+    }
+
+    @Test
+    void nonUnicodeUnquotedTableNameDoesNotFoldCaseForPkLookup() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        when(databaseMetaData.storesMixedCaseIdentifiers()).thenReturn(true);
+        when(databaseMetaData.supportsMixedCaseQuotedIdentifiers()).thenReturn(true);
+        when(resultSetMetaData.getTableName(1)).thenReturn("ORDER-HISTORY");
+        when(resultSetMetaData.getTableName(2)).thenReturn("ORDER-HISTORY");
+        final ResultSet tablesRs = mock(ResultSet.class);
+        when(databaseMetaData.getTables(null, null, "ORDER-HISTORY", new String[] { "TABLE", "VIEW" })).thenReturn(tablesRs);
+        when(tablesRs.next()).thenReturn(true, false);
+        when(tablesRs.getString("TABLE_NAME")).thenReturn("ORDER-HISTORY");
+        final ResultSet pkRs = mock(ResultSet.class);
+        when(databaseMetaData.getPrimaryKeys(null, null, "ORDER-HISTORY")).thenReturn(pkRs);
+        when(pkRs.next()).thenReturn(true, false);
+        when(pkRs.getString("COLUMN_NAME")).thenReturn("id");
+
+        final String code = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order-history", QUERY,
+                EntityCodeConfig.builder().className("OrderHistory").build());
+        assertFalse(code.contains("@Id"), code);
+    }
+
+    private static ResultSet mockPrimaryKeyResultSet(final String columnName) throws SQLException {
+        final ResultSet rs = mock(ResultSet.class);
+        when(rs.next()).thenReturn(true, false);
+        when(rs.getString("COLUMN_NAME")).thenReturn(columnName);
+        return rs;
+    }
+
+    @Test
+    void primaryKeyLookup_foldsTableCaseOnlyWhenDatabaseComparesMixedCaseInsensitively() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        when(resultSetMetaData.getTableName(1)).thenReturn("Order_History");
+
+        final ResultSet lowerKeys = mock(ResultSet.class);
+        when(lowerKeys.next()).thenReturn(false);
+        when(databaseMetaData.getPrimaryKeys(null, null, "order_history")).thenReturn(lowerKeys);
+
+        // 1. PostgreSQL/default H2-like metadata: supportsMixedCaseQuotedIdentifiers() == true and storesMixedCaseIdentifiers() == false.
+        when(databaseMetaData.storesUpperCaseIdentifiers()).thenReturn(false);
+        when(databaseMetaData.storesMixedCaseIdentifiers()).thenReturn(false);
+        when(databaseMetaData.storesMixedCaseQuotedIdentifiers()).thenReturn(true);
+        when(databaseMetaData.supportsMixedCaseQuotedIdentifiers()).thenReturn(true);
+        when(databaseMetaData.storesLowerCaseIdentifiers()).thenReturn(true);
+        final ResultSet mixedKeys1 = mockPrimaryKeyResultSet("id");
+        when(databaseMetaData.getPrimaryKeys(null, null, "Order_History")).thenReturn(mixedKeys1);
+
+        final String unquotedCaseSensitive = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", QUERY);
+        assertFalse(unquotedCaseSensitive.contains("    @Id\n"), unquotedCaseSensitive);
+        verify(databaseMetaData).getPrimaryKeys(null, null, "order_history");
+        verify(databaseMetaData, never()).getPrimaryKeys(null, null, "Order_History");
+
+        clearInvocations(databaseMetaData);
+        final String quotedCaseSensitive = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "\"order_history\"", QUERY,
+                EntityCodeConfig.builder().className("OrderHistory").build());
+        assertFalse(quotedCaseSensitive.contains("    @Id\n"), quotedCaseSensitive);
+        verify(databaseMetaData).getPrimaryKeys(null, null, "order_history");
+        verify(databaseMetaData, never()).getPrimaryKeys(null, null, "Order_History");
+
+        // 2. Case-insensitive mixed-case quoted identifiers without uppercase unquoted folding.
+        when(databaseMetaData.storesUpperCaseIdentifiers()).thenReturn(false);
+        when(databaseMetaData.storesMixedCaseIdentifiers()).thenReturn(false);
+        when(databaseMetaData.storesMixedCaseQuotedIdentifiers()).thenReturn(true);
+        when(databaseMetaData.supportsMixedCaseQuotedIdentifiers()).thenReturn(false);
+        when(databaseMetaData.storesLowerCaseIdentifiers()).thenReturn(false);
+
+        clearInvocations(databaseMetaData);
+        final ResultSet mixedKeys2 = mockPrimaryKeyResultSet("id");
+        when(databaseMetaData.getPrimaryKeys(null, null, "Order_History")).thenReturn(mixedKeys2);
+        final String unquotedCaseInsensitiveQuoted = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", QUERY);
+        assertTrue(unquotedCaseInsensitiveQuoted.contains("    @Id\n"), unquotedCaseInsensitiveQuoted);
+        verify(databaseMetaData).getPrimaryKeys(null, null, "Order_History");
+
+        clearInvocations(databaseMetaData);
+        final ResultSet mixedKeys3 = mockPrimaryKeyResultSet("id");
+        when(databaseMetaData.getPrimaryKeys(null, null, "Order_History")).thenReturn(mixedKeys3);
+        final String quotedCaseInsensitiveQuoted = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "\"order_history\"", QUERY,
+                EntityCodeConfig.builder().className("OrderHistory").build());
+        assertTrue(quotedCaseInsensitiveQuoted.contains("    @Id\n"), quotedCaseInsensitiveQuoted);
+        verify(databaseMetaData).getPrimaryKeys(null, null, "Order_History");
+
+        // 3. storesMixedCaseIdentifiers() == true && supportsMixedCaseQuotedIdentifiers() == true.
+        when(databaseMetaData.storesUpperCaseIdentifiers()).thenReturn(false);
+        when(databaseMetaData.storesMixedCaseIdentifiers()).thenReturn(true);
+        when(databaseMetaData.storesMixedCaseQuotedIdentifiers()).thenReturn(true);
+        when(databaseMetaData.supportsMixedCaseQuotedIdentifiers()).thenReturn(true);
+        when(databaseMetaData.storesLowerCaseIdentifiers()).thenReturn(false);
+
+        clearInvocations(databaseMetaData);
+        final ResultSet mixedKeys4 = mockPrimaryKeyResultSet("id");
+        when(databaseMetaData.getPrimaryKeys(null, null, "Order_History")).thenReturn(mixedKeys4);
+        final String unquotedMixedIdentifiers = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", QUERY);
+        assertTrue(unquotedMixedIdentifiers.contains("    @Id\n"), unquotedMixedIdentifiers);
+        verify(databaseMetaData).getPrimaryKeys(null, null, "Order_History");
+
+        clearInvocations(databaseMetaData);
+        final ResultSet mixedKeys5 = mockPrimaryKeyResultSet("id");
+        when(databaseMetaData.getPrimaryKeys(null, null, "Order_History")).thenReturn(mixedKeys5);
+        final String quotedMixedIdentifiers = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "\"order_history\"", QUERY,
+                EntityCodeConfig.builder().className("OrderHistory").build());
+        assertFalse(quotedMixedIdentifiers.contains("    @Id\n"), quotedMixedIdentifiers);
+        verify(databaseMetaData).getPrimaryKeys(null, null, "order_history");
+        verify(databaseMetaData, never()).getPrimaryKeys(null, null, "Order_History");
+
+        // 4. H2 CASE_INSENSITIVE_IDENTIFIERS=TRUE with storesUpperCaseIdentifiers() == true.
+        when(databaseMetaData.storesUpperCaseIdentifiers()).thenReturn(true);
+        when(databaseMetaData.storesLowerCaseIdentifiers()).thenReturn(false);
+        when(databaseMetaData.storesMixedCaseIdentifiers()).thenReturn(false);
+        when(databaseMetaData.storesMixedCaseQuotedIdentifiers()).thenReturn(true);
+        when(databaseMetaData.supportsMixedCaseQuotedIdentifiers()).thenReturn(false);
+
+        clearInvocations(databaseMetaData);
+        final ResultSet mixedKeys6 = mockPrimaryKeyResultSet("id");
+        when(databaseMetaData.getPrimaryKeys(null, null, "Order_History")).thenReturn(mixedKeys6);
+        final String unquotedUpperWithCaseInsensitiveQuoted = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", QUERY);
+        assertTrue(unquotedUpperWithCaseInsensitiveQuoted.contains("    @Id\n"), unquotedUpperWithCaseInsensitiveQuoted);
+        verify(databaseMetaData).getPrimaryKeys(null, null, "Order_History");
+
+        clearInvocations(databaseMetaData);
+        final ResultSet mixedKeys7 = mockPrimaryKeyResultSet("id");
+        when(databaseMetaData.getPrimaryKeys(null, null, "Order_History")).thenReturn(mixedKeys7);
+        final String quotedUpperWithCaseInsensitiveQuoted = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "\"order_history\"", QUERY,
+                EntityCodeConfig.builder().className("OrderHistory").build());
+        assertTrue(quotedUpperWithCaseInsensitiveQuoted.contains("    @Id\n"), quotedUpperWithCaseInsensitiveQuoted);
+        verify(databaseMetaData).getPrimaryKeys(null, null, "Order_History");
     }
 }

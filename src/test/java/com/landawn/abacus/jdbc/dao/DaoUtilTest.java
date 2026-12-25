@@ -9,8 +9,18 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
+import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.lang.reflect.UndeclaredThrowableException;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -18,21 +28,34 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 
+import javax.sql.DataSource;
+
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.mockito.Mockito;
 import org.springframework.jdbc.CannotGetJdbcConnectionException;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.annotation.JoinedBy;
+import com.landawn.abacus.annotation.Table;
+import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.jdbc.Jdbc;
+import com.landawn.abacus.jdbc.Jdbc.Columns.ColumnOne;
 import com.landawn.abacus.jdbc.JdbcUtil;
+import com.landawn.abacus.jdbc.annotation.Query;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.query.SqlParser;
@@ -52,165 +75,6 @@ import com.landawn.abacus.util.function.Function;
 public class DaoUtilTest extends TestBase {
 
     @Test
-    void missingKeyChecksDiscardEmptyRangesAndCheckBothSidesOfAHiddenMatch() throws SQLException {
-        final List<Integer> keys = java.util.stream.IntStream.range(0, 64).boxed().toList();
-        final List<Integer> probes = new ArrayList<>();
-        final List<Integer> hits = new ArrayList<>();
-
-        DaoUtil.verifyMissingKeys(keys, group -> {
-            probes.add(group.size());
-            return false;
-        }, hits::add);
-        assertEquals(List.of(64), probes);
-        assertTrue(hits.isEmpty());
-
-        // Two predicates in different halves can find the same stored row. A positive
-        // lookup on one side cannot be used to infer that the other side is empty.
-        probes.clear();
-        DaoUtil.verifyMissingKeys(keys, group -> {
-            probes.add(group.size());
-            return group.contains(7) || group.contains(47);
-        }, key -> {
-            if (key == 7 || key == 47) {
-                hits.add(key);
-            }
-        });
-        assertEquals(List.of(7, 47), hits);
-        assertTrue(probes.size() < keys.size() / 2);
-
-        DaoUtil.verifyMissingKeys(List.<Integer> of(), group -> {
-            throw new AssertionError("Unexpected lookup for empty input");
-        }, hits::add);
-        assertEquals(List.of(7, 47), hits);
-    }
-
-    @Test
-    void missingKeyChecksStopAtTheFirstSqlFailure() {
-        final SQLException cause = new SQLException("individual lookup");
-        final List<String> lookedUp = new ArrayList<>();
-        assertSame(cause, assertThrows(SQLException.class, () -> DaoUtil.verifyMissingKeys(List.of("first", "second"), group -> true, key -> {
-            lookedUp.add(key);
-            throw cause;
-        })));
-        assertEquals(List.of("first"), lookedUp);
-
-        assertSame(cause, assertThrows(SQLException.class, () -> DaoUtil.verifyMissingKeys(List.of("third", "fourth"), group -> {
-            throw cause;
-        }, lookedUp::add)));
-        assertEquals(List.of("first"), lookedUp);
-    }
-
-    @Test
-    void timestampPrecisionAndCollationNeedSqlConfirmationEvenForDifferentHints() {
-        for (final Class<?> type : List.of(java.sql.Timestamp.class, java.util.Date.class, java.util.GregorianCalendar.class, java.time.Instant.class,
-                java.time.OffsetDateTime.class, java.time.ZonedDateTime.class, java.time.LocalDateTime.class, java.time.LocalTime.class,
-                java.time.OffsetTime.class, String.class, StringBuilder.class, char.class, CharSequence.class, byte[].class, java.net.URI.class)) {
-            assertTrue(DaoUtil.mayMatchOutsideHint(type), type.getName());
-            assertTrue(DaoUtil.mayHaveKeyAliases(type), type.getName());
-        }
-
-        // Exact BigDecimal (stripTrailingZeros) and floating-point signed zero are fully covered by local hints.
-        for (final Class<?> type : List.of(java.math.BigDecimal.class, Double.class, float.class)) {
-            assertFalse(DaoUtil.mayMatchOutsideHint(type), type.getName());
-            assertTrue(DaoUtil.mayHaveKeyAliases(type), type.getName());
-        }
-
-        for (final Class<?> type : List.of(int.class, Long.class, java.util.UUID.class, java.math.BigInteger.class, java.time.LocalDate.class)) {
-            assertFalse(DaoUtil.mayMatchOutsideHint(type), type.getName());
-            assertFalse(DaoUtil.mayHaveKeyAliases(type), type.getName());
-        }
-    }
-
-    @Test
-    void extraTextHintsApplyOnlyToBatchesWithPotentiallyEquivalentSpellings() {
-        final var ascii = DaoUtil.matchHintForBatch(List.of("Y", "U"), false);
-        assertNotEquals(ascii.apply("Y"), ascii.apply("U"));
-
-        // Refresh, upsert and joins represent composite keys differently. The same
-        // hint must be used for all predicates and all rows in a single lookup.
-        for (final Object key : List.of(Seid.of("a", 1, "b", "\u00dc"), Tuple.of(1, "\u00fc"), Wrapper.of(new Object[] { 1, "U\u0308" }),
-                List.of(1, 2, 3, '\u00dc'))) {
-            final var hint = DaoUtil.matchHintForBatch(List.of(key, key), true);
-            assertEquals(hint.apply("Y"), hint.apply("\u00fc"));
-            assertEquals(hint.apply('y'), hint.apply("U\u0308"));
-            assertEquals(hint.apply(new StringBuilder("Y")), hint.apply(new StringBuffer("\u00dc")));
-            assertEquals(1L, hint.apply(1L));
-            assertNull(hint.apply(null));
-        }
-    }
-
-    @Test
-    void textHintsAgreeAcrossLatinAndUnicodeKeysAndCheckHashCollisions() {
-        final Object latin = DaoUtil.normalizedMatchCandidate("CA-F\u00c9 \u00e6\u00df");
-        final Object unicode = DaoUtil.normalizedMatchCandidate("cafe\u0301AeSS");
-        assertEquals(latin, unicode);
-        assertEquals(unicode, latin);
-        assertEquals(latin.hashCode(), unicode.hashCode());
-        assertEquals(latin, DaoUtil.normalizedMatchCandidate("cafeaess"));
-        assertEquals(DaoUtil.normalizedMatchCandidate("i"), DaoUtil.normalizedMatchCandidate('I'));
-
-        // Equal string hashes alone cannot make these spellings aliases.
-        final Object first = DaoUtil.normalizedMatchCandidate("an");
-        final Object second = DaoUtil.normalizedMatchCandidate("c0");
-        assertEquals(first.hashCode(), second.hashCode());
-        assertNotEquals(first, second);
-        final Map<Object, Integer> hints = Map.of(first, 1, second, 2);
-        assertEquals(1, hints.get(DaoUtil.normalizedMatchCandidate("A-N")));
-        assertEquals(2, hints.get(DaoUtil.normalizedMatchCandidate("C0")));
-    }
-
-    @Test
-    void textHintsIncludeCompatibilityFormsAndLatinLettersThatDoNotDecompose() {
-        for (final String alias : List.of("\u00d8", "\u00f8", "\u01ff", "\uff2f", "\u00ba")) {
-            final Object exact = DaoUtil.normalizedMatchCandidate("code-o");
-            final Object alternate = DaoUtil.normalizedMatchCandidate("code-" + alias);
-            assertEquals(exact, alternate, alias);
-            assertEquals(exact.hashCode(), alternate.hashCode(), alias);
-        }
-
-        final Object text = DaoUtil.normalizedMatchCandidate("DDHLL IJ 123");
-        final Object alternate = DaoUtil.normalizedMatchCandidate("\u00d0\u0111\u0127\u0142\u013f \u0133 \u2460\u00b2\u0663");
-        assertEquals(text, alternate);
-        assertEquals(text.hashCode(), alternate.hashCode());
-    }
-
-    @Test
-    void kanaHintsIncludeDifferencesInScriptWidthSizeAndVoicing() {
-        final Object full = DaoUtil.normalizedMatchCandidate("あいうえおつやゆよわかけ");
-        assertEquals(full, DaoUtil.normalizedMatchCandidate("ァィゥェォッャュョヮヵヶ"));
-        assertEquals(full, DaoUtil.normalizedMatchCandidate("ｱｲｳｴｵﾂﾔﾕﾖﾜｶﾞｹﾞ"));
-        assertNotEquals(full, DaoUtil.normalizedMatchCandidate("あいうえおつやゆよわかこ"));
-    }
-
-    @Test
-    void collidingTextHintsHaveAnOrderingConsistentWithFoldedEquality() {
-        // A HashMap can order a tree of equal-hash hints only when the key implements Comparable.
-        final Map<Object, Integer> ordered = new TreeMap<>();
-        final Map<Object, Integer> hashed = HashMap.newHashMap(256);
-        final int hash = "an".repeat(8).hashCode();
-        for (int i = 0; i < 256; i++) {
-            final StringBuilder text = new StringBuilder();
-            for (int bit = 0; bit < 8; bit++) {
-                text.append((i & (1 << bit)) == 0 ? "AN" : "C0");
-            }
-            final Object hint = DaoUtil.normalizedMatchCandidate(text.toString());
-            assertEquals(hash, hint.hashCode());
-            assertNull(ordered.put(hint, i));
-            assertNull(hashed.put(hint, i));
-        }
-
-        for (int i = 0; i < 256; i++) {
-            final StringBuilder alias = new StringBuilder();
-            for (int bit = 0; bit < 8; bit++) {
-                alias.append((i & (1 << bit)) == 0 ? "a\u0301n" : "c-0");
-            }
-            final Object hint = DaoUtil.normalizedMatchCandidate(alias.toString());
-            assertEquals(i, ordered.get(hint));
-            assertEquals(i, hashed.get(hint));
-        }
-    }
-
-    @Test
     public void testPublicDaoInspectionRejectsNullArguments() {
         assertThrows(IllegalArgumentException.class, () -> DaoUtil.isCacheable(null));
         assertThrows(IllegalArgumentException.class, () -> DaoUtil.isCrudReadOps(null));
@@ -222,6 +86,188 @@ public class DaoUtilTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> DaoUtil.isJoinEntityHelperDeclaringClass(null));
         assertThrows(IllegalArgumentException.class, () -> DaoUtil.generateId(null));
         assertEquals(null, DaoUtil.getDeclaredIdExtractor(null));
+    }
+
+    @Test
+    void testIsJoinEntityDeleteOps() {
+        assertTrue(DaoUtil.isJoinEntityDeleteOps(JoinEntityDeleteOps.class));
+        assertTrue(DaoUtil.isJoinEntityDeleteOps(JoinEntityHelper.class));
+        assertTrue(DaoUtil.isJoinEntityDeleteOps(CrudJoinEntityHelper.class));
+        assertTrue(DaoUtil.isJoinEntityDeleteOps(UncheckedJoinEntityHelper.class));
+        assertTrue(DaoUtil.isJoinEntityDeleteOps(UncheckedCrudJoinEntityHelper.class));
+        assertFalse(DaoUtil.isJoinEntityDeleteOps(JoinEntityReadOps.class));
+        assertFalse(DaoUtil.isJoinEntityDeleteOps(ReadOnlyJoinEntityHelper.class));
+        assertFalse(DaoUtil.isJoinEntityDeleteOps(ReadOnlyCrudJoinEntityHelper.class));
+        assertFalse(DaoUtil.isJoinEntityDeleteOps(UncheckedReadOnlyJoinEntityHelper.class));
+        assertFalse(DaoUtil.isJoinEntityDeleteOps(CrudDao.class));
+        assertFalse(DaoUtil.isJoinEntityDeleteOps(Object.class));
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.isJoinEntityDeleteOps(null));
+    }
+
+    @Test
+    public void testIsJoinEntityHelperDeclaringClassAndSelectedProperty() {
+        for (final Class<?> joinClass : List.of(JoinEntityBase.class, JoinEntityReadOps.class, JoinEntityDeleteOps.class, CrudJoinEntityReadOps.class,
+                UncheckedJoinEntityReadOps.class, UncheckedJoinEntityDeleteOps.class, UncheckedCrudJoinEntityReadOps.class, JoinEntityHelper.class,
+                UncheckedJoinEntityHelper.class, CrudJoinEntityHelper.class, UncheckedCrudJoinEntityHelper.class, ReadOnlyJoinEntityHelper.class,
+                UncheckedReadOnlyJoinEntityHelper.class, ReadOnlyCrudJoinEntityHelper.class, UncheckedReadOnlyCrudJoinEntityHelper.class)) {
+            assertTrue(DaoUtil.isJoinEntityHelperDeclaringClass(joinClass), "Expected true for " + joinClass.getSimpleName());
+        }
+        assertFalse(DaoUtil.isJoinEntityHelperDeclaringClass(Dao.class));
+        assertFalse(DaoUtil.isJoinEntityHelperDeclaringClass(CrudDao.class));
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.isJoinEntityHelperDeclaringClass(null));
+
+        // selectedProperty zero-allocation code-point validation
+        final BeanInfo bean = ParserUtil.getBeanInfo(SimpleEntity.class);
+        assertNotNull(DaoUtil.selectedProperty(bean, "name"));
+        assertNotNull(DaoUtil.selectedProperty(bean, "NAME"));
+        assertNull(DaoUtil.selectedProperty(bean, null));
+        assertNull(DaoUtil.selectedProperty(bean, ""));
+        assertNull(DaoUtil.selectedProperty(bean, "  "));
+        assertNull(DaoUtil.selectedProperty(bean, "count(*)"));
+        assertNull(DaoUtil.selectedProperty(bean, "name + 1"));
+        // Supplementary Unicode code point (not an entity property, must not throw or corrupt surrogate pairs)
+        assertNull(DaoUtil.selectedProperty(bean, "name\uD83D\uDE00"));
+    }
+
+    @Test
+    public void testColumnMapperFallsBackToObjectForNullAndNonBeanEntityClass() {
+        final PinnedSimpleDao nullEntityDao = mock(PinnedSimpleDao.class, CALLS_REAL_METHODS);
+        doReturn(null).when(nullEntityDao).targetEntityClass();
+
+        final StringTargetDao nonBeanDao = mock(StringTargetDao.class, CALLS_REAL_METHODS);
+        doReturn(String.class).when(nonBeanDao).targetEntityClass();
+
+        assertSame(ColumnOne.getObject(), DaoUtil.columnMapper(nullEntityDao, "name"));
+        assertSame(ColumnOne.getObject(), DaoUtil.columnMapper(nonBeanDao, "value"));
+    }
+
+    @Test
+    public void testGetReadOpsRequiresUncheckedReadOpsForUncheckedJoinDeleteOps() {
+        final UncheckedJoinOnlyHelper deleteOnlyHelper = mock(UncheckedJoinOnlyHelper.class);
+        final UnsupportedOperationException uoe1 = assertThrows(UnsupportedOperationException.class, () -> DaoUtil.getReadOps(deleteOnlyHelper));
+        assertTrue(uoe1.getMessage().contains("UncheckedReadOps"), uoe1.getMessage());
+
+        final UncheckedJoinOnlyHelper deleteWithCheckedRead = mock(UncheckedJoinOnlyHelper.class,
+                withSettings().extraInterfaces(CheckedReadOnlyParentDao.class));
+        final UnsupportedOperationException uoe2 = assertThrows(UnsupportedOperationException.class, () -> DaoUtil.getReadOps(deleteWithCheckedRead));
+        assertTrue(uoe2.getMessage().contains("UncheckedReadOps"), uoe2.getMessage());
+
+        final JoinObserverParentUncheckedDao fullUnchecked = mock(JoinObserverParentUncheckedDao.class);
+        assertSame(fullUnchecked, DaoUtil.getReadOps(fullUnchecked));
+    }
+
+    @Test
+    public void testMissingJoinKeyValidationChecksEveryAbsentOwnerAndAllowsDelegationWithoutMetadata() {
+        final JoinObserverParentDao dao = mock(JoinObserverParentDao.class);
+        final JoinObserverParent valid = new JoinObserverParent(1L);
+        final JoinObserverParent invalid = new JoinObserverParent(null);
+        final List<String> absent = new ArrayList<>();
+        assertFalse(DaoUtil.checkMissingJoinKeysAndCollectAbsent(dao, List.of("ones"), List.of(valid), absent));
+        assertFalse(DaoUtil.checkMissingJoinKeysAndCollectAbsent(dao, List.of("ones"), valid, absent));
+        doReturn(JoinObserverParentDao.class).when(dao).targetDaoInterface();
+        doReturn(JoinObserverParent.class).when(dao).targetEntityClass();
+        doReturn("join_observer_parent").when(dao).targetTableName();
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.checkMissingJoinKeysAndCollectAbsent(dao, List.of("ones"), List.of(valid, invalid), absent));
+        absent.clear();
+        assertTrue(DaoUtil.checkMissingJoinKeysAndCollectAbsent(dao, List.of("id"), List.of(valid, invalid), absent));
+        assertEquals(List.of("id"), absent);
+    }
+
+    // ==================== DataSource Pinning & Join Delete Observer ====================
+
+    @Test
+    public void testIsReadingJoinParent_NullReturnsFalse() {
+        assertFalse(DaoUtil.isReadingJoinParent(null));
+    }
+
+    @Test
+    public void testPinnedDataSourceNestedAndExceptionHygiene() throws Exception {
+        final PinnedSimpleDao dao1 = mock(PinnedSimpleDao.class);
+        final PinnedSimpleDao dao2 = mock(PinnedSimpleDao.class);
+        final DataSource ds1 = mock(DataSource.class);
+        final DataSource ds2 = mock(DataSource.class);
+        final DataSource ds3 = mock(DataSource.class);
+
+        assertNull(DaoUtil.pinnedDataSource(null));
+        assertNull(DaoUtil.pinnedDataSource(dao1));
+
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.withPinnedDataSource(null, ds1, () -> "x"));
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.withPinnedDataSource(dao1, null, () -> "x"));
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.withPinnedDataSource(dao1, ds1, null));
+
+        final String result = DaoUtil.withPinnedDataSource(dao1, ds1, () -> {
+            assertSame(ds1, DaoUtil.pinnedDataSource(dao1));
+            assertNull(DaoUtil.pinnedDataSource(dao2));
+
+            return DaoUtil.withPinnedDataSource(dao2, ds2, () -> {
+                assertSame(ds1, DaoUtil.pinnedDataSource(dao1));
+                assertSame(ds2, DaoUtil.pinnedDataSource(dao2));
+
+                return DaoUtil.withPinnedDataSource(dao1, ds3, () -> {
+                    assertSame(ds3, DaoUtil.pinnedDataSource(dao1));
+                    assertSame(ds2, DaoUtil.pinnedDataSource(dao2));
+                    return "ok";
+                });
+            });
+        });
+
+        assertEquals("ok", result);
+        assertNull(DaoUtil.pinnedDataSource(dao1));
+        assertNull(DaoUtil.pinnedDataSource(dao2));
+
+        // Exception unwinds and clears the ThreadLocal cleanly.
+        assertThrows(SQLException.class, () -> DaoUtil.withPinnedDataSource(dao1, ds1, () -> {
+            assertSame(ds1, DaoUtil.pinnedDataSource(dao1));
+            throw new SQLException("boom");
+        }));
+        assertNull(DaoUtil.pinnedDataSource(dao1));
+
+        final Field tlField = DaoUtil.class.getDeclaredField("PINNED_DATA_SOURCE");
+        tlField.setAccessible(true);
+        assertNull(((ThreadLocal<?>) tlField.get(null)).get());
+    }
+
+    @Test
+    public void testWithJoinDeleteObserver_RejectsNullArguments() {
+        final PinnedSimpleDao dao = mock(PinnedSimpleDao.class);
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.withJoinDeleteObserver(null, (n, c, ds) -> {
+        }, () -> 1));
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.withJoinDeleteObserver(dao, null, () -> 1));
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.withJoinDeleteObserver(dao, (n, c, ds) -> {
+        }, null));
+    }
+
+    @Test
+    public void testNestedJoinDeletesRestoreTheCallingObserverAfterFailure() throws SQLException {
+        final JoinObserverParentDao first = mock(JoinObserverParentDao.class);
+        final JoinObserverParentDao other = mock(JoinObserverParentDao.class);
+        final List<String> outer = new ArrayList<>();
+        final List<String> inner = new ArrayList<>();
+        final SQLException failure = new SQLException("worker failed");
+
+        final DataSource route = mock(DataSource.class);
+        final int result = DaoUtil.withJoinDeleteObserver(first, (names, count, source) -> {
+            assertSame(route, source);
+            assertEquals(1, count);
+            outer.addAll(names);
+        }, () -> {
+            DaoUtil.completedJoinDeletes(first, () -> List.of("before"), 1, route, null);
+            DaoUtil.completedJoinDeletes(other, () -> List.of("ignored"), 1, route, null);
+            assertSame(failure, assertThrows(SQLException.class, () -> DaoUtil.withJoinDeleteObserver(first, (names, count, source) -> {
+                assertNull(count);
+                inner.addAll(names);
+            }, () -> {
+                DaoUtil.completedJoinDeletes(first, () -> List.of("inside"), 0, route, failure);
+                throw failure;
+            })));
+            DaoUtil.completedJoinDeletes(first, () -> List.of("after"), 1, route, null);
+            return 2;
+        });
+        DaoUtil.completedJoinDeletes(first, () -> List.of("outside"), 1, route, null);
+
+        assertEquals(2, result);
+        assertEquals(List.of("before", "after"), outer);
+        assertEquals(List.of("inside"), inner);
     }
 
     @Test
@@ -2515,44 +2561,557 @@ public class DaoUtilTest extends TestBase {
         }
     }
 
-    @com.landawn.abacus.annotation.Entity
-    public static final class ReadOnlyPropEntity {
-        @com.landawn.abacus.annotation.Id
-        private Long userId;
-        private String name;
+    // ==================== Distinct Snapshot ====================
 
-        public Long getUserId() {
-            return userId;
+    @Nested
+    class DistinctSnapshotTests {
+
+        @Test
+        void keepsEncounterOrderAndNullElementsOfALargeSelection() {
+            final List<String> names = new ArrayList<>(Arrays.asList("j", "i", "h", null, "g", "f", "e", "d", "c", "b", "a", "j", null));
+            final Collection<String> snapshot = DaoUtil.distinctSnapshot(names);
+            names.clear();
+
+            assertEquals(Arrays.asList("j", "i", "h", null, "g", "f", "e", "d", "c", "b", "a"), new ArrayList<>(snapshot));
+            assertTrue(snapshot.contains(null));
+            assertTrue(snapshot.contains("a"));
+            assertFalse(snapshot.contains("z"));
+            assertSame(snapshot, DaoUtil.distinctSnapshot(snapshot));
         }
 
-        public void setUserId(final Long userId) {
-            this.userId = userId;
-        }
+        @Test
+        void snapshotCannotBeModified() {
+            for (final Collection<String> source : List.<Collection<String>> of(List.of("a", "b"), List.of("a"), Set.of("a", "b", "c"))) {
+                final Collection<String> snapshot = DaoUtil.distinctSnapshot(source);
+                final Iterator<String> it = snapshot.iterator();
+                it.next();
 
-        public String getName() {
-            return name;
-        }
-
-        public void setName(final String name) {
-            this.name = name;
-        }
-
-        public String getComputedSummary() {
-            return userId + ":" + name;
-        }
-
-        public boolean isNamed() {
-            return name != null && !name.isEmpty();
+                assertThrows(UnsupportedOperationException.class, it::remove);
+                assertThrows(UnsupportedOperationException.class, () -> snapshot.add("x"));
+                assertThrows(UnsupportedOperationException.class, snapshot::clear);
+                assertEquals(source.size(), snapshot.size());
+            }
         }
     }
 
-    @Test
-    public void testMergeIgnoredPropNames_IncludesReadOnlyProperties() {
-        final java.util.Set<String> ignored = DaoUtil.mergeIgnoredPropNames(ReadOnlyPropEntity.class, List.of("userId"), List.of("name"));
+    // ==================== Application List Override Detection ====================
 
-        assertTrue(ignored.contains("userId"));
-        assertTrue(ignored.contains("name"));
-        assertTrue(ignored.contains("computedSummary"));
-        assertTrue(ignored.contains("named"));
+    @Nested
+    class ListOverrideDetectionTests {
+
+        private boolean overrides(final Class<?>... interfaces) {
+            final Object proxy = Proxy.newProxyInstance(DaoUtilTest.class.getClassLoader(), interfaces, (target, method, args) -> null);
+            return DaoUtil.hasApplicationListOverride(proxy);
+        }
+
+        @Test
+        void onlyAnEffectiveDefaultOrQueryDeclarationIsAnOverride() {
+            assertEquals(false, overrides(PlainListOverrideDao.class));
+            assertEquals(false, overrides(PlainUncheckedListOverrideDao.class));
+            assertEquals(false, overrides(PlainReadOnlyListOverrideDao.class));
+            assertEquals(false, overrides(RedeclaringListOverrideDao.class));
+            assertEquals(false, overrides(OtherOverloadListOverrideDao.class));
+            assertEquals(false, overrides(RestoringListOverrideDao.class));
+
+            assertEquals(true, overrides(QueryListOverrideDao.class));
+            assertEquals(true, overrides(InheritingListOverrideDao.class));
+            assertEquals(true, overrides(Runnable.class, InheritingListOverrideDao.class));
+            assertEquals(true, overrides(MixedOverrideDao.class));
+        }
+
+        @Test
+        void detectsMixinQueryOverrideOnMock() {
+            final MixedOverrideDao dao = mock(MixedOverrideDao.class);
+            assertTrue(DaoUtil.hasApplicationListOverride(dao));
+        }
+    }
+
+    interface CustomListMixin<T> {
+        @Query("SELECT id FROM row_table")
+        List<T> list(Collection<String> selectPropNames, Condition cond) throws SQLException;
+    }
+
+    interface MixedOverrideDao extends CrudDao<ListOverrideRow, Long, MixedOverrideDao>, CustomListMixin<ListOverrideRow> {
+    }
+
+    public static class ListOverrideRow {
+        private long id;
+
+        public long getId() {
+            return id;
+        }
+
+        public void setId(final long id) {
+            this.id = id;
+        }
+    }
+
+    interface PlainListOverrideDao extends CrudDao<ListOverrideRow, Long, PlainListOverrideDao> {
+    }
+
+    interface PlainUncheckedListOverrideDao extends UncheckedCrudDao<ListOverrideRow, Long, PlainUncheckedListOverrideDao> {
+    }
+
+    interface PlainReadOnlyListOverrideDao extends ReadOnlyCrudDao<ListOverrideRow, Long, PlainReadOnlyListOverrideDao> {
+    }
+
+    interface RedeclaringListOverrideDao extends CrudDao<ListOverrideRow, Long, RedeclaringListOverrideDao> {
+        @Override
+        List<ListOverrideRow> list(Collection<String> selectPropNames, Condition cond) throws SQLException;
+    }
+
+    interface QueryListOverrideDao extends CrudDao<ListOverrideRow, Long, QueryListOverrideDao> {
+        @Override
+        @Query("SELECT id FROM row_table")
+        List<ListOverrideRow> list(Collection<String> selectPropNames, Condition cond) throws SQLException;
+    }
+
+    interface DefaultListOverrideBase<TD extends DefaultListOverrideBase<TD>> extends CrudDao<ListOverrideRow, Long, TD> {
+        @Override
+        default List<ListOverrideRow> list(final Collection<String> selectPropNames, final Condition cond) throws SQLException {
+            return List.of();
+        }
+    }
+
+    interface InheritingListOverrideDao extends DefaultListOverrideBase<InheritingListOverrideDao> {
+    }
+
+    interface RestoringListOverrideDao extends DefaultListOverrideBase<RestoringListOverrideDao> {
+        @Override
+        List<ListOverrideRow> list(Collection<String> selectPropNames, Condition cond) throws SQLException;
+    }
+
+    interface OtherOverloadListOverrideDao extends CrudDao<ListOverrideRow, Long, OtherOverloadListOverrideDao> {
+        @Override
+        default <R> List<R> list(final Condition cond, final Jdbc.RowMapper<? extends R> rowMapper) throws SQLException {
+            return List.of();
+        }
+    }
+
+    // ==================== Carrier Unwrapping & Suppressed Transfer ====================
+
+    @Nested
+    class WrapperSuppressedTransferTests {
+        private static final int COMPLETE = 0;
+        private static final int UNCHECKED_COMPLETE = 1;
+        private static final int COMPLETE_SUM = 2;
+        private static final int UNCHECKED_COMPLETE_SUM = 3;
+
+        private InvocationTargetException wrapped(final Throwable failure, final Throwable intermediate) {
+            final UndeclaredThrowableException ute = new UndeclaredThrowableException(failure);
+            ute.addSuppressed(intermediate);
+            return new InvocationTargetException(ute);
+        }
+
+        private Executable completion(final int variant, final Exception taskFailure, final Exception laterFailure) {
+            final List<ContinuableFuture<Void>> runs = List.of(ContinuableFuture.run(() -> {
+                throw taskFailure;
+            }, Runnable::run), ContinuableFuture.run(() -> {
+                throw laterFailure;
+            }, Runnable::run));
+            final List<ContinuableFuture<Integer>> calls = List.of(ContinuableFuture.call(() -> {
+                throw taskFailure;
+            }, Runnable::run), ContinuableFuture.call(() -> {
+                throw laterFailure;
+            }, Runnable::run));
+
+            return () -> {
+                switch (variant) {
+                    case COMPLETE -> DaoUtil.complete(runs);
+                    case UNCHECKED_COMPLETE -> DaoUtil.uncheckedComplete(runs);
+                    case COMPLETE_SUM -> DaoUtil.completeSum(calls);
+                    default -> DaoUtil.uncheckedCompleteSum(calls);
+                }
+            };
+        }
+
+        private void assertSuppressed(final Throwable thrown, final Throwable... expected) {
+            final List<Throwable> suppressed = Arrays.asList(thrown.getSuppressed());
+
+            for (final Throwable e : expected) {
+                assertTrue(suppressed.stream().filter(s -> s == e).count() == 1, () -> "expected once: " + e + " in " + suppressed);
+            }
+
+            assertFalse(suppressed.contains(thrown), "no self-suppression");
+        }
+
+        @Test
+        void workerFailureTranslationRetainsTheOriginalSqlFailureAndWrapperDiagnostics() {
+            final SQLException sql = new SQLException("worker query");
+            final IOException cleanup = new IOException("cleanup");
+            final InvocationTargetException carrier = wrapped(sql, cleanup);
+
+            final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, () -> DaoUtil.throwUncheckedSQLException.accept(carrier));
+            assertSame(sql, thrown.getCause());
+            assertSuppressed(thrown, cleanup);
+        }
+
+        @Test
+        void carrierWithoutACauseRemainsTheReportedFailure() {
+            final InvocationTargetException carrier = new InvocationTargetException(null);
+            assertSame(carrier, DaoUtil.unwrapCarrier(carrier));
+        }
+
+        @Test
+        void unwrappingStopsAtSelfReferencesAndCycles() {
+            final InvocationTargetException first = mock(InvocationTargetException.class);
+            final InvocationTargetException second = mock(InvocationTargetException.class);
+            when(first.getCause()).thenReturn(first);
+            assertSame(first, DaoUtil.unwrapCarrier(first));
+
+            when(first.getCause()).thenReturn(second);
+            when(second.getCause()).thenReturn(first);
+            final Throwable result = DaoUtil.unwrapCarrier(first);
+            assertTrue(result == first || result == second);
+        }
+
+        @Test
+        void submittedTaskErrorCannotDisplaceAWrappedVmError() {
+            final var vm = new OutOfMemoryError("simulated");
+            final var carrier = new CompletionException(vm);
+            final var later = new AssertionError("later");
+            assertSame(carrier, DaoUtil.collectSubmittedTaskFailure(carrier, later));
+            assertSuppressed(carrier, later);
+        }
+
+        @Test
+        void promotionIndexesFailuresAlreadySuppressedByTheNewCarrier() {
+            final var error = new AssertionError("task error");
+            final var extra = new SQLException("cleanup");
+            final var promoted = new CompletionException(error);
+            promoted.addSuppressed(extra);
+            final List<ContinuableFuture<Void>> tasks = new ArrayList<>();
+            for (final Exception failure : List.of(new SQLException("one"), new SQLException("two"), promoted, new CompletionException(extra))) {
+                tasks.add(ContinuableFuture.run(() -> {
+                    throw failure;
+                }, Runnable::run));
+            }
+            assertSame(error, assertThrows(AssertionError.class, () -> DaoUtil.complete(tasks)));
+            assertSuppressed(error, extra);
+            assertTrue(Arrays.stream(error.getSuppressed()).noneMatch(e -> e.getCause() == extra));
+        }
+
+        @Test
+        void twoPromotionsDoNotReportTheFirstTaskTwice() {
+            final var first = new SQLException("first");
+            final var second = new AssertionError("second");
+            final var third = new StackOverflowError("third");
+            final List<ContinuableFuture<Void>> tasks = new ArrayList<>();
+            for (final Throwable error : List.of(first, second, third, first)) {
+                tasks.add(ContinuableFuture.run(() -> {
+                    throw new CompletionException(error);
+                }, Runnable::run));
+            }
+            assertSame(third, assertThrows(StackOverflowError.class, () -> DaoUtil.complete(tasks)));
+            assertSuppressed(third, second);
+            assertEquals(1, second.getSuppressed().length);
+            assertSame(first, second.getSuppressed()[0].getCause());
+            assertTrue(Arrays.stream(third.getSuppressed()).noneMatch(e -> e == first || e.getCause() == first));
+        }
+
+        @Test
+        void sqlFailureInsideNestedWrappers_checkedCompletion_keepsTheIntermediateSuppressedFailure() {
+            for (final int variant : new int[] { COMPLETE, COMPLETE_SUM }) {
+                final SQLException sqlEx = new SQLException("task");
+                final IOException intermediate = new IOException("cleanup of the task");
+                final SQLException later = new SQLException("later task");
+
+                final SQLException thrown = assertThrows(SQLException.class, completion(variant, wrapped(sqlEx, intermediate), later));
+
+                assertSame(sqlEx, thrown, "variant " + variant);
+                assertSuppressed(thrown, intermediate, later);
+            }
+        }
+
+        @Test
+        void sqlFailureInsideNestedWrappers_uncheckedCompletion_keepsTheIntermediateSuppressedFailure() {
+            for (final int variant : new int[] { UNCHECKED_COMPLETE, UNCHECKED_COMPLETE_SUM }) {
+                final SQLException sqlEx = new SQLException("task");
+                final IOException intermediate = new IOException("cleanup of the task");
+                final SQLException later = new SQLException("later task");
+
+                final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, completion(variant, wrapped(sqlEx, intermediate), later));
+
+                assertSame(sqlEx, thrown.getCause(), "variant " + variant);
+                assertSuppressed(sqlEx, intermediate, later);
+            }
+        }
+
+        @Test
+        void sqlCauseOfInnermostException_keepsSuppressedFailuresOfEveryDroppedException() {
+            for (int variant = 0; variant < 4; variant++) {
+                final SQLException sqlEx = new SQLException("task");
+                final IllegalStateException carrier = new IllegalStateException("carrier", sqlEx);
+                final IOException onCarrier = new IOException("on carrier");
+                carrier.addSuppressed(onCarrier);
+                final IOException intermediate = new IOException("cleanup of the task");
+                final SQLException later = new SQLException("later task");
+
+                final Throwable thrown = assertThrows(Exception.class, completion(variant, wrapped(carrier, intermediate), later));
+                final Throwable sql = thrown instanceof UncheckedSQLException ? thrown.getCause() : thrown;
+
+                assertSame(sqlEx, sql, "variant " + variant);
+                assertSuppressed(sqlEx, intermediate, onCarrier, later);
+            }
+        }
+
+        @Test
+        void errorInsideNestedWrappers_keepsTheIntermediateSuppressedFailure() {
+            for (int variant = 0; variant < 4; variant++) {
+                final LinkageError error = new LinkageError("task");
+                final IOException intermediate = new IOException("cleanup of the task");
+                final SQLException later = new SQLException("later task");
+
+                final LinkageError thrown = assertThrows(LinkageError.class, completion(variant, wrapped(error, intermediate), later));
+
+                assertSame(error, thrown, "variant " + variant);
+                assertSuppressed(thrown, intermediate, later);
+            }
+        }
+
+        @Test
+        void runtimeFailureInsideNestedWrappers_keepsTheIntermediateSuppressedFailure() {
+            for (int variant = 0; variant < 4; variant++) {
+                final IllegalStateException failure = new IllegalStateException("task");
+                final IOException intermediate = new IOException("cleanup of the task");
+                final SQLException later = new SQLException("later task");
+
+                final IllegalStateException thrown = assertThrows(IllegalStateException.class, completion(variant, wrapped(failure, intermediate), later));
+
+                assertSame(failure, thrown, "variant " + variant);
+                assertSuppressed(thrown, intermediate, later);
+            }
+        }
+
+        @Test
+        void checkedNonSqlFailureInsideNestedWrappers_keepsTheIntermediateSuppressedFailure() {
+            for (int variant = 0; variant < 4; variant++) {
+                final IOException failure = new IOException("task");
+                final IOException intermediate = new IOException("cleanup of the task");
+                final SQLException later = new SQLException("later task");
+
+                final UncheckedIOException thrown = assertThrows(UncheckedIOException.class, completion(variant, wrapped(failure, intermediate), later));
+
+                assertSame(failure, thrown.getCause(), "variant " + variant);
+                assertSuppressed(thrown, intermediate, later);
+            }
+        }
+
+        @Test
+        void consumers_addEachFailureOnceAndNeverTheTargetItself() {
+            final SQLException sqlEx = new SQLException("task");
+            final IOException shared = new IOException("shared");
+            final IOException onTarget = new IOException("already on the target");
+            sqlEx.addSuppressed(onTarget);
+            final UndeclaredThrowableException ute = new UndeclaredThrowableException(sqlEx);
+            ute.addSuppressed(shared);
+            ute.addSuppressed(onTarget);
+            ute.addSuppressed(sqlEx);
+            final InvocationTargetException ite = new InvocationTargetException(ute);
+            ite.addSuppressed(shared);
+
+            final SQLException thrown = assertThrows(SQLException.class, () -> DaoUtil.throwSQLExceptionAction.accept(ite));
+
+            assertSame(sqlEx, thrown);
+            assertEquals(List.of(onTarget, shared), Arrays.asList(thrown.getSuppressed()));
+
+            final SQLException sqlEx2 = new SQLException("task 2");
+            final IOException intermediate = new IOException("intermediate");
+            final UncheckedSQLException uncheckedThrown = assertThrows(UncheckedSQLException.class,
+                    () -> DaoUtil.throwUncheckedSQLException.accept(wrapped(sqlEx2, intermediate)));
+
+            assertSame(sqlEx2, uncheckedThrown.getCause());
+            assertEquals(List.of(intermediate), Arrays.asList(sqlEx2.getSuppressed()));
+        }
+
+        @Test
+        void uncheckedSql_keepsTheIntermediateSuppressedFailure() {
+            final SQLException sqlEx = new SQLException("prepare");
+            final IOException intermediate = new IOException("intermediate");
+            final InvocationTargetException ite = new InvocationTargetException(sqlEx);
+            ite.addSuppressed(intermediate);
+            final UndeclaredThrowableException failure = new UndeclaredThrowableException(ite);
+
+            final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, () -> DaoUtil.uncheckedSql(() -> {
+                throw failure;
+            }));
+
+            assertSame(sqlEx, thrown.getCause());
+            assertEquals(List.of(intermediate), Arrays.asList(sqlEx.getSuppressed()));
+        }
+
+        @Test
+        void uncheckedSql_rethrowsAnErrorCarryingAnSqlExceptionAsItself() {
+            final SQLException sqlEx = new SQLException("prepare");
+            final AssertionError error = new AssertionError("x", sqlEx);
+            final IOException onUte = new IOException("on the UndeclaredThrowableException");
+            final IOException onIte = new IOException("on the InvocationTargetException");
+            final UndeclaredThrowableException ute = new UndeclaredThrowableException(error);
+            ute.addSuppressed(onUte);
+            final InvocationTargetException ite = new InvocationTargetException(ute);
+            ite.addSuppressed(onIte);
+
+            final AssertionError thrown = assertThrows(AssertionError.class, () -> DaoUtil.uncheckedSql(() -> {
+                throw new UndeclaredThrowableException(error);
+            }));
+
+            assertSame(error, thrown);
+            assertSame(sqlEx, thrown.getCause());
+
+            final AssertionError thrownThroughWrappers = assertThrows(AssertionError.class, () -> DaoUtil.uncheckedSql(() -> {
+                throw new UndeclaredThrowableException(ite);
+            }));
+
+            assertSame(error, thrownThroughWrappers);
+            assertSuppressed(thrownThroughWrappers, onUte, onIte);
+        }
+
+        @Test
+        void taskFailures_indexesUnwrappedPrimarySuppressedAndPromotionUnwrappedSuppressed() {
+            // Case A: primary wrapper's unwrapped failure already suppresses dup; later task reports wrapped dup with cleanup failure.
+            final SQLException first = new SQLException("first");
+            final SQLException dup = new SQLException("dup");
+            first.addSuppressed(dup);
+            final IOException dupWrapperCleanup = new IOException("dup-wrapper-cleanup");
+            final CompletionException dupCarrier = new CompletionException(dup);
+            dupCarrier.addSuppressed(dupWrapperCleanup);
+
+            final List<ContinuableFuture<Void>> caseA = List.of(ContinuableFuture.run(() -> {
+                throw new CompletionException(first);
+            }, Runnable::run), ContinuableFuture.run(() -> {
+                throw dupCarrier;
+            }, Runnable::run));
+
+            final SQLException thrownA = assertThrows(SQLException.class, () -> DaoUtil.complete(caseA));
+            assertSame(first, thrownA);
+            assertEquals(1, first.getSuppressed().length, "dup must not be added a second time under its wrapper");
+            assertSame(dup, first.getSuppressed()[0]);
+            assertTrue(Arrays.asList(dup.getSuppressed()).contains(dupWrapperCleanup), "cleanup failure on wrapper must transfer to dup");
+
+            // Case B: outranks(next, first) where next (Error inside CompletionException) already suppresses first under another wrapper.
+            final SQLException firstB = new SQLException("first-b");
+            final IOException primaryCleanup = new IOException("primary-wrapper-cleanup");
+            final CompletionException primaryWrapper = new CompletionException(firstB);
+            primaryWrapper.addSuppressed(primaryCleanup);
+
+            final AssertionError err = new AssertionError("promoted-error");
+            final CompletionException existingFirstWrapper = new CompletionException(firstB);
+            err.addSuppressed(existingFirstWrapper);
+
+            final List<ContinuableFuture<Void>> caseB = List.of(ContinuableFuture.run(() -> {
+                throw primaryWrapper;
+            }, Runnable::run), ContinuableFuture.run(() -> {
+                throw new CompletionException(err);
+            }, Runnable::run));
+
+            final AssertionError thrownB = assertThrows(AssertionError.class, () -> DaoUtil.complete(caseB));
+            assertSame(err, thrownB);
+            assertEquals(1, err.getSuppressed().length, "primary wrapper of already-suppressed firstB must not be duplicated");
+            assertSame(existingFirstWrapper, err.getSuppressed()[0]);
+            assertTrue(Arrays.asList(firstB.getSuppressed()).contains(primaryCleanup), "cleanup failure on discarded primary wrapper must transfer to firstB");
+        }
+
+        @Test
+        void collectSubmittedTaskFailure_deduplicatesWrappedSuppressedAndTransfersCleanup() {
+            // Primary wrapper's unwrapped cause already suppresses dupSql;
+            // a later wrapped duplicate carrying a cleanup failure must transfer cleanup onto dupSql without duplicating.
+            final SQLException primarySql = new SQLException("primary-sql");
+            final SQLException dupSql = new SQLException("dup-sql");
+            primarySql.addSuppressed(dupSql);
+            final CompletionException primaryWrapper = new CompletionException(primarySql);
+
+            final UncheckedSQLException dupWrapper = new UncheckedSQLException(dupSql);
+            final IOException cleanupFailure = new IOException("dup-cleanup");
+            dupWrapper.addSuppressed(cleanupFailure);
+
+            final Throwable collected = DaoUtil.collectSubmittedTaskFailure(primaryWrapper, new ExecutionException(dupWrapper));
+            assertSame(primaryWrapper, collected);
+            assertEquals(0, primaryWrapper.getSuppressed().length, "wrapped duplicate already suppressed on unwrapped primary must not be re-added");
+            assertTrue(Arrays.asList(dupSql.getSuppressed()).contains(cleanupFailure), "cleanup failure on wrapper must transfer to underlying dupSql");
+
+            // Same-identity wrappers in collectSubmittedTaskFailure must not self-suppress, and must transfer cleanup failures.
+            final SQLException sharedSql = new SQLException("shared-sql");
+            final CompletionException firstCarrier = new CompletionException(sharedSql);
+            final CompletionException secondCarrier = new CompletionException(sharedSql);
+            final IOException secondCleanup = new IOException("second-cleanup");
+            secondCarrier.addSuppressed(secondCleanup);
+
+            final Throwable sameCollected = DaoUtil.collectSubmittedTaskFailure(firstCarrier, new ExecutionException(secondCarrier));
+            assertSame(firstCarrier, sameCollected);
+            assertEquals(0, firstCarrier.getSuppressed().length);
+            assertTrue(Arrays.asList(sharedSql.getSuppressed()).contains(secondCleanup));
+        }
+    }
+
+    interface PinnedSimpleDao extends Dao<SimpleEntity, PinnedSimpleDao> {
+    }
+
+    interface StringTargetDao extends Dao<String, StringTargetDao> {
+    }
+
+    @Table("join_observer_child")
+    public static class JoinObserverChild {
+        private Long parentId;
+        private String label;
+
+        public Long getParentId() {
+            return parentId;
+        }
+
+        public void setParentId(final Long parentId) {
+            this.parentId = parentId;
+        }
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
+
+    @Table("join_observer_parent")
+    public static class JoinObserverParent {
+        @Id
+        private Long id;
+        @JoinedBy("id = parentId")
+        private List<JoinObserverChild> ones;
+
+        public JoinObserverParent() {
+        }
+
+        public JoinObserverParent(final Long id) {
+            this.id = id;
+        }
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public List<JoinObserverChild> getOnes() {
+            return ones;
+        }
+
+        public void setOnes(final List<JoinObserverChild> ones) {
+            this.ones = ones;
+        }
+    }
+
+    interface JoinObserverParentDao extends Dao<JoinObserverParent, JoinObserverParentDao>, JoinEntityHelper<JoinObserverParent, JoinObserverParentDao> {
+    }
+
+    interface JoinObserverParentUncheckedDao extends UncheckedDao<JoinObserverParent, JoinObserverParentUncheckedDao>,
+            UncheckedJoinEntityHelper<JoinObserverParent, JoinObserverParentUncheckedDao> {
+    }
+
+    interface UncheckedJoinOnlyHelper extends UncheckedJoinEntityHelper<JoinObserverParent, JoinObserverParentUncheckedDao> {
+    }
+
+    interface CheckedReadOnlyParentDao extends ReadOnlyDao<JoinObserverParent, CheckedReadOnlyParentDao> {
     }
 }

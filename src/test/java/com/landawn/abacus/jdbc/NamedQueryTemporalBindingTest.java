@@ -1,11 +1,19 @@
 package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
+import java.sql.Date;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.sql.Time;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -13,10 +21,15 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZonedDateTime;
+import java.util.Calendar;
+import java.util.List;
+import java.util.TimeZone;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+
+import com.landawn.abacus.query.ParsedSql;
 
 class NamedQueryTemporalBindingTest extends NamedQueryBindingTestSupport {
 
@@ -87,6 +100,34 @@ class NamedQueryTemporalBindingTest extends NamedQueryBindingTestSupport {
 
         verify(mockPreparedStatement).setDate(1, null);
         assertSame(namedQuery, result);
+    }
+
+    @Test
+    void setDate_localDateOverflow_closesQueryInBothLookupStrategies() throws SQLException {
+        for (final LocalDate outOfRange : List.of(LocalDate.MAX, LocalDate.MIN)) {
+            for (final String sql : List.of("SELECT :d1, :d2", "SELECT :d1, :d2, :d3, :d4, :d5")) {
+                final PreparedStatement nps = mock(PreparedStatement.class);
+                final NamedQuery nq = new NamedQuery(nps, ParsedSql.parse(sql));
+                final IllegalArgumentException nqEx = assertThrows(IllegalArgumentException.class, () -> nq.setDate("d1", outOfRange));
+                assertTrue(nqEx.getMessage().contains("java.sql.Date"));
+                assertTrue(nq.isClosed);
+                verify(nps).close();
+                verify(nps, never()).setDate(anyInt(), any());
+            }
+        }
+    }
+
+    @Test
+    void setDate_localDate_repeatedAndNullBindNormally() throws SQLException {
+        final LocalDate valid = LocalDate.of(2026, 6, 15);
+        final Date expected = Date.valueOf(valid);
+        final PreparedStatement nps = mock(PreparedStatement.class);
+        try (NamedQuery nq = new NamedQuery(nps, ParsedSql.parse("SELECT :d, :d, :n"))) {
+            nq.setDate("d", valid).setDate("n", (LocalDate) null);
+        }
+        verify(nps).setDate(1, expected);
+        verify(nps).setDate(2, expected);
+        verify(nps).setDate(3, null);
     }
 
     @Test
@@ -250,5 +291,78 @@ class NamedQueryTemporalBindingTest extends NamedQueryBindingTestSupport {
     void testSetTimestampInstant_Null() throws SQLException {
         namedQuery.setTimestamp("param1", (Instant) null);
         verify(mockPreparedStatement).setTimestamp(1, null);
+    }
+
+    @Test
+    void setDateTimeTimestamp_withCalendar_largeParamMapLayout() throws SQLException {
+        final PreparedStatement ps = mock(PreparedStatement.class);
+        final Calendar utc = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
+        final Date sqlDate = Date.valueOf(LocalDate.of(2026, 5, 1));
+        final Time sqlTime = Time.valueOf("12:34:56");
+        final Timestamp sqlTs = Timestamp.valueOf("2026-05-01 12:34:56.123");
+
+        try (NamedQuery nq = new NamedQuery(ps, ParsedSql.parse("SELECT :d, :d, :t, :t, :ts, :ts, :nd"))) {
+            nq.setDate("d", sqlDate, utc).setTime("t", sqlTime, utc).setTimestamp("ts", sqlTs, utc).setDate("nd", (Date) null, utc);
+        }
+
+        verify(ps).setDate(1, sqlDate, utc);
+        verify(ps).setDate(2, sqlDate, utc);
+        verify(ps).setTime(3, sqlTime, utc);
+        verify(ps).setTime(4, sqlTime, utc);
+        verify(ps).setTimestamp(5, sqlTs, utc);
+        verify(ps).setTimestamp(6, sqlTs, utc);
+        verify(ps).setDate(7, null, utc);
+    }
+
+    @Test
+    void setDateTimeTimestamp_withCalendar_smallParamLayoutNullsAndUnknownName() throws SQLException {
+        final Calendar utc = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
+        final Date sqlDate = Date.valueOf(LocalDate.of(2026, 5, 1));
+        final Time sqlTime = Time.valueOf("12:34:56");
+        final Timestamp sqlTs = Timestamp.valueOf("2026-05-01 12:34:56.123");
+
+        // 1) < 5 parameters (linear-scan lookup path) with non-null values
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            try (NamedQuery nq = new NamedQuery(ps, ParsedSql.parse("SELECT :d, :t, :ts"))) {
+                nq.setDate("d", sqlDate, utc).setTime("t", sqlTime, utc).setTimestamp("ts", sqlTs, utc);
+            }
+            verify(ps).setDate(1, sqlDate, utc);
+            verify(ps).setTime(2, sqlTime, utc);
+            verify(ps).setTimestamp(3, sqlTs, utc);
+        }
+
+        // 2) < 5 parameters with null for setTime & setTimestamp (including repeated placeholders)
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            try (NamedQuery nq = new NamedQuery(ps, ParsedSql.parse("SELECT :t, :t, :ts, :ts"))) {
+                nq.setTime("t", (Time) null, utc).setTimestamp("ts", (Timestamp) null, utc);
+            }
+            verify(ps).setTime(1, null, utc);
+            verify(ps).setTime(2, null, utc);
+            verify(ps).setTimestamp(3, null, utc);
+            verify(ps).setTimestamp(4, null, utc);
+        }
+
+        // 3) Unknown parameter name closes query for all three Calendar overloads
+        for (int overload = 0; overload < 3; overload++) {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final NamedQuery nq = new NamedQuery(ps, ParsedSql.parse("SELECT :d"));
+            final int current = overload;
+
+            assertThrows(IllegalArgumentException.class, () -> {
+                switch (current) {
+                    case 0 -> nq.setDate("missing", sqlDate, utc);
+                    case 1 -> nq.setTime("missing", sqlTime, utc);
+                    default -> nq.setTimestamp("missing", sqlTs, utc);
+                }
+            });
+
+            assertTrue(nq.isClosed);
+            verify(ps).close();
+            verify(ps, never()).setDate(anyInt(), any(), any());
+            verify(ps, never()).setTime(anyInt(), any(), any());
+            verify(ps, never()).setTimestamp(anyInt(), any(), any());
+        }
     }
 }

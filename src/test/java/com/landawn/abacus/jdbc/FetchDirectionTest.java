@@ -5,58 +5,49 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.sql.ResultSet;
+import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
 
 public class FetchDirectionTest extends TestBase {
 
-    @Test
-    public void testIntValue() {
-        assertEquals(ResultSet.FETCH_FORWARD, FetchDirection.FORWARD.intValue());
-    }
-
-    @Test
-    public void testIntValue_Reverse() {
-        assertEquals(ResultSet.FETCH_REVERSE, FetchDirection.REVERSE.intValue());
-    }
-
-    @Test
-    public void testIntValue_Unknown() {
-        assertEquals(ResultSet.FETCH_UNKNOWN, FetchDirection.UNKNOWN.intValue());
-    }
-
-    @Test
-    public void testValueOf() {
-        assertEquals(FetchDirection.FORWARD, FetchDirection.valueOf(ResultSet.FETCH_FORWARD));
-    }
-
-    @Test
-    public void testValueOf_Reverse() {
-        assertEquals(FetchDirection.REVERSE, FetchDirection.valueOf(ResultSet.FETCH_REVERSE));
-    }
-
-    @Test
-    public void testValueOf_Unknown() {
-        assertEquals(FetchDirection.UNKNOWN, FetchDirection.valueOf(ResultSet.FETCH_UNKNOWN));
-    }
-
-    @Test
-    public void testValueOf_InvalidValue() {
-        assertThrows(IllegalArgumentException.class, () -> FetchDirection.valueOf(999));
-        assertThrows(IllegalArgumentException.class, () -> FetchDirection.valueOf(-999));
-        assertThrows(IllegalArgumentException.class, () -> FetchDirection.valueOf(123));
+    private static Stream<Arguments> directionMappings() {
+        return Stream.of(Arguments.of(FetchDirection.FORWARD, ResultSet.FETCH_FORWARD), Arguments.of(FetchDirection.REVERSE, ResultSet.FETCH_REVERSE),
+                Arguments.of(FetchDirection.UNKNOWN, ResultSet.FETCH_UNKNOWN));
     }
 
     @Test
     public void testAllEnumValues() {
-        FetchDirection[] values = FetchDirection.values();
+        final FetchDirection[] values = FetchDirection.values();
         assertEquals(3, values.length);
 
         assertTrue(contains(values, FetchDirection.FORWARD));
         assertTrue(contains(values, FetchDirection.REVERSE));
         assertTrue(contains(values, FetchDirection.UNKNOWN));
+    }
+
+    @ParameterizedTest
+    @MethodSource("directionMappings")
+    public void testValueOf_Int(final FetchDirection expected, final int jdbcValue) {
+        assertEquals(expected, FetchDirection.valueOf(jdbcValue));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 999, -999, 123 })
+    public void testValueOf_InvalidValue(final int invalidValue) {
+        assertThrows(IllegalArgumentException.class, () -> FetchDirection.valueOf(invalidValue));
+    }
+
+    @ParameterizedTest
+    @MethodSource("directionMappings")
+    public void testIntValue(final FetchDirection direction, final int expectedJdbcValue) {
+        assertEquals(expectedJdbcValue, direction.intValue());
     }
 
     @Test
@@ -103,20 +94,20 @@ public class FetchDirectionTest extends TestBase {
 
     @Test
     public void testRoundTripIntValue() {
-        for (FetchDirection direction : FetchDirection.values()) {
+        for (final FetchDirection direction : FetchDirection.values()) {
             assertEquals(direction, FetchDirection.valueOf(direction.intValue()));
         }
     }
 
     @Test
     public void testRoundTripName() {
-        for (FetchDirection direction : FetchDirection.values()) {
+        for (final FetchDirection direction : FetchDirection.values()) {
             assertEquals(direction, FetchDirection.valueOf(direction.name()));
         }
     }
 
-    private boolean contains(FetchDirection[] values, FetchDirection direction) {
-        for (FetchDirection value : values) {
+    private boolean contains(final FetchDirection[] values, final FetchDirection direction) {
+        for (final FetchDirection value : values) {
             if (value == direction) {
                 return true;
             }

@@ -2,12 +2,15 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -841,6 +844,242 @@ class JdbcUtilBatchTest extends JdbcUtilTestSupport {
         verify(mockConnection, never()).commit();
         verify(mockConnection, never()).rollback();
         verify(mockConnection, never()).close();
+    }
+
+    @Test
+    void executeBatchUpdateCountsANullChunkAsZero() throws SQLException {
+        final List<Object[]> parameters = Arrays.asList(new Object[] { 1 }, new Object[] { 2 }, new Object[] { 3 });
+        when(mockPreparedStatement.executeBatch()).thenReturn(null);
+
+        assertEquals(0, JdbcUtil.executeBatchUpdate(mockConnection, "UPDATE account SET status = ?", parameters));
+        verify(mockPreparedStatement).executeBatch();
+    }
+
+    @Test
+    void executeBatchUpdateSumsTheOtherChunksWhenNullOrEmptyChunkReturned() throws SQLException {
+        final List<Object[]> parameters = Arrays.asList(new Object[] { 1 }, new Object[] { 2 }, new Object[] { 3 });
+        when(mockPreparedStatement.executeBatch()).thenReturn(new int[] { 2 }, null, new int[0]).thenReturn(new int[] { 4 });
+
+        assertEquals(2, JdbcUtil.executeBatchUpdate(mockConnection, "UPDATE account SET status = ?", parameters, 1));
+        verify(mockPreparedStatement, times(3)).executeBatch();
+
+        when(mockPreparedStatement.executeBatch()).thenReturn(null, new int[] { 4 });
+        assertEquals(4, JdbcUtil.executeBatchUpdate(mockDataSource, "UPDATE account SET status = ?", parameters, 2));
+    }
+
+    @Test
+    void executeLargeBatchUpdateCountsANullChunkAsZero() throws SQLException {
+        final List<Object[]> parameters = Arrays.asList(new Object[] { 1 }, new Object[] { 2 }, new Object[] { 3 });
+        when(mockPreparedStatement.executeLargeBatch()).thenReturn(null);
+
+        assertEquals(0L, JdbcUtil.executeLargeBatchUpdate(mockConnection, "UPDATE account SET status = ?", parameters));
+        verify(mockPreparedStatement).executeLargeBatch();
+    }
+
+    @Test
+    void executeLargeBatchUpdateSumsTheOtherChunksWhenNullOrEmptyChunkReturned() throws SQLException {
+        final List<Object[]> parameters = Arrays.asList(new Object[] { 1 }, new Object[] { 2 }, new Object[] { 3 });
+        when(mockPreparedStatement.executeLargeBatch()).thenReturn(new long[] { 2 }, null, new long[0]);
+
+        assertEquals(2L, JdbcUtil.executeLargeBatchUpdate(mockConnection, "UPDATE account SET status = ?", parameters, 1));
+        verify(mockPreparedStatement, times(3)).executeLargeBatch();
+
+        when(mockPreparedStatement.executeLargeBatch()).thenReturn(null, new long[] { 4 });
+        assertEquals(4L, JdbcUtil.executeLargeBatchUpdate(mockDataSource, "UPDATE account SET status = ?", parameters, 2));
+    }
+
+    @Test
+    void prepareBatchValidatesParametersListBeforePreparingStatement() throws SQLException {
+        final java.sql.Connection conn = mock(java.sql.Connection.class);
+        assertThrows(IllegalArgumentException.class, () -> JdbcUtil.prepareBatchStmt(conn, "INSERT INTO t VALUES (?)", null));
+        assertThrows(IllegalArgumentException.class, () -> JdbcUtil.prepareBatchCall(conn, "{call p(?)}", null));
+        verify(conn, never()).prepareStatement(org.mockito.ArgumentMatchers.anyString());
+        verify(conn, never()).prepareCall(org.mockito.ArgumentMatchers.anyString());
+    }
+
+    @Test
+    void prepareBatchStmtAndCall_validateAllRowsBeforePreparingStatement() throws Exception {
+        final java.sql.Connection conn = mock(java.sql.Connection.class);
+        when(conn.prepareStatement(org.mockito.ArgumentMatchers.anyString())).thenThrow(new SQLException("should not prepare"));
+        when(conn.prepareCall(org.mockito.ArgumentMatchers.anyString())).thenThrow(new SQLException("should not prepare"));
+
+        final ValidatingBatchBean validRow = new ValidatingBatchBean();
+        final List<Object> rows = List.of(validRow, java.util.Map.of("other", "x"));
+
+        assertThrows(IllegalArgumentException.class, () -> JdbcUtil.prepareBatchStmt(conn, "UPDATE t SET name = :name", rows));
+        assertThrows(IllegalArgumentException.class, () -> JdbcUtil.prepareBatchCall(conn, "{call p(:name)}", rows));
+        assertEquals(0, validRow.reads.get(), "row 0 getter must not be invoked when a later row fails upfront validation");
+        verify(conn, never()).prepareStatement(org.mockito.ArgumentMatchers.anyString());
+        verify(conn, never()).prepareCall(org.mockito.ArgumentMatchers.anyString());
+    }
+
+    @org.junit.jupiter.api.Tag("integration")
+    @Test
+    void batchUpdateWithBeansOfSeveralClassesAndMaps() throws Exception {
+        final javax.sql.DataSource h2Ds = JdbcUtil.createHikariDataSource("jdbc:h2:mem:batch_multi_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1", "sa", "");
+        try {
+            JdbcUtil.execute(h2Ds, "CREATE TABLE batch_item (id INT PRIMARY KEY, name VARCHAR(64))");
+            final String sql = "INSERT INTO batch_item (id, name) VALUES (:id, :name)";
+            final List<Object> rows = new ArrayList<>();
+            rows.add(batchBeanA(9101, "a1"));
+            rows.add(batchBeanA(9102, "a2"));
+            rows.add(batchBeanB(9103, "b1"));
+            rows.add(batchBeanA(9104, "a3"));
+            rows.add(java.util.Map.of("id", 9105, "name", "m1"));
+            rows.add(batchBeanB(9106, "b2"));
+
+            assertEquals(6, JdbcUtil.executeBatchUpdate(h2Ds, sql, rows, 4));
+            assertEquals(Arrays.asList("a1", "a2", "b1", "a3", "m1", "b2"),
+                    JdbcUtil.prepareQuery(h2Ds, "SELECT name FROM batch_item WHERE id BETWEEN 9101 AND 9106 ORDER BY id").list(String.class));
+
+            try (java.sql.Connection conn = h2Ds.getConnection();
+                 java.sql.PreparedStatement stmt = JdbcUtil.prepareBatchStmt(conn, sql,
+                         Arrays.asList(batchBeanB(9107, "b3"), batchBeanA(9108, "a4"), batchBeanB(9109, "b4")))) {
+                assertEquals(3, Arrays.stream(stmt.executeBatch()).sum());
+            }
+
+            assertEquals(Arrays.asList("b3", "a4", "b4"),
+                    JdbcUtil.prepareQuery(h2Ds, "SELECT name FROM batch_item WHERE id BETWEEN 9107 AND 9109 ORDER BY id").list(String.class));
+        } finally {
+            if (h2Ds instanceof AutoCloseable closeable) {
+                closeable.close();
+            }
+        }
+    }
+
+    @org.junit.jupiter.api.Tag("integration")
+    @Test
+    void batchUpdateValidatesNewBeanClassBeforeGetters() throws Exception {
+        final javax.sql.DataSource h2Ds = JdbcUtil.createHikariDataSource("jdbc:h2:mem:batch_validate_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1", "sa", "");
+        try {
+            JdbcUtil.execute(h2Ds, "CREATE TABLE batch_item (id INT PRIMARY KEY, name VARCHAR(64))");
+            final String sql = "INSERT INTO batch_item (id, name) VALUES (:id, :name)";
+            final BatchBeanWithoutName invalid = new BatchBeanWithoutName();
+            invalid.setId(9121);
+            BatchBeanWithoutName.getterCalls.set(0);
+
+            final IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
+                    () -> JdbcUtil.executeBatchUpdate(h2Ds, sql, Arrays.asList(batchBeanA(9120, "a"), invalid, batchBeanA(9122, "c"))));
+            assertTrue(thrown.getMessage().contains("name"), thrown.getMessage());
+            assertEquals(0, BatchBeanWithoutName.getterCalls.get());
+            assertEquals(0, JdbcUtil.prepareQuery(h2Ds, "SELECT COUNT(*) FROM batch_item WHERE id BETWEEN 9120 AND 9122").queryForInt().orElse(-1));
+        } finally {
+            if (h2Ds instanceof AutoCloseable closeable) {
+                closeable.close();
+            }
+        }
+    }
+
+    @Test
+    void batchProjectionContainsRows_descendsIntoTuple3TripleAndPair() {
+        final com.landawn.abacus.parser.ParserUtil.BeanInfo beanInfo = com.landawn.abacus.parser.ParserUtil.getBeanInfo(BatchBeanA.class);
+        final com.landawn.abacus.parser.ParserUtil.PropInfo idProp = beanInfo.getPropInfo("id");
+        final BatchBeanA row = batchBeanA(42, "n");
+        final com.landawn.abacus.jdbc.dao.Dao<?, ?> dao = mock(com.landawn.abacus.jdbc.dao.Dao.class);
+
+        try (BatchProjection ignored = new BatchProjection(dao, beanInfo, new com.landawn.abacus.parser.ParserUtil.PropInfo[] { idProp },
+                new BatchProjection.Handles())) {
+            assertTrue(BatchProjection.containsRows(com.landawn.abacus.util.Tuple.of("a", 1, row)));
+            assertTrue(BatchProjection.containsRows(com.landawn.abacus.util.Triple.of("a", row, "c")));
+            assertTrue(BatchProjection.containsRows(com.landawn.abacus.util.Pair.of("k", row)));
+            assertTrue(BatchProjection.containsRows(java.util.Map.entry(row, "v")));
+            assertFalse(BatchProjection.containsRows(com.landawn.abacus.util.Tuple.of("a", 1, "b")));
+            assertFalse(BatchProjection.containsRows(com.landawn.abacus.util.Triple.of("a", "b", "c")));
+            assertFalse(BatchProjection.containsRows(com.landawn.abacus.util.Pair.of("k", "v")));
+        }
+    }
+
+    public static class ValidatingBatchBean {
+        final java.util.concurrent.atomic.AtomicInteger reads = new java.util.concurrent.atomic.AtomicInteger();
+        private String name = "ok";
+
+        public String getName() {
+            reads.incrementAndGet();
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    public static class BatchBeanA {
+        private int id;
+        private String name;
+
+        public int getId() {
+            return id;
+        }
+
+        public void setId(final int id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    public static class BatchBeanB {
+        private String name;
+        private int id;
+        private String extra;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public int getId() {
+            return id;
+        }
+
+        public void setId(final int id) {
+            this.id = id;
+        }
+
+        public String getExtra() {
+            return extra;
+        }
+
+        public void setExtra(final String extra) {
+            this.extra = extra;
+        }
+    }
+
+    public static class BatchBeanWithoutName {
+        static final java.util.concurrent.atomic.AtomicInteger getterCalls = new java.util.concurrent.atomic.AtomicInteger();
+        private int id;
+
+        public int getId() {
+            getterCalls.incrementAndGet();
+            return id;
+        }
+
+        public void setId(final int id) {
+            this.id = id;
+        }
+    }
+
+    private static BatchBeanA batchBeanA(final int id, final String name) {
+        final BatchBeanA bean = new BatchBeanA();
+        bean.setId(id);
+        bean.setName(name);
+        return bean;
+    }
+
+    private static BatchBeanB batchBeanB(final int id, final String name) {
+        final BatchBeanB bean = new BatchBeanB();
+        bean.setId(id);
+        bean.setName(name);
+        return bean;
     }
 
     private void stubBatchCounts(final boolean largeBatch, final int... counts) throws SQLException {

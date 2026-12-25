@@ -2,12 +2,14 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -77,5 +79,24 @@ class JdbcOutParameterTest extends JdbcTestSupport {
 
         assertEquals(1, result.getOutParams().size());
         assertEquals(100, (Integer) result.getOutParamValue(1));
+    }
+
+    @Test
+    public void testOutParamResultReturnsStableUnmodifiableViews() {
+        final List<Jdbc.OutParam> sourceList = new ArrayList<>();
+        sourceList.add(Jdbc.OutParam.of(1, Types.INTEGER));
+        final Map<Object, Object> sourceMap = new LinkedHashMap<>();
+        sourceMap.put(1, 99);
+
+        final Jdbc.OutParamResult result = new Jdbc.OutParamResult(sourceList, sourceMap);
+        sourceList.clear();
+        sourceMap.clear();
+
+        assertSame(result.getOutParams(), result.getOutParams());
+        assertSame(result.getOutParamValues(), result.getOutParamValues());
+        assertEquals(1, result.getOutParams().size());
+        assertEquals(99, result.<Integer> getOutParamValue(1));
+        assertThrows(UnsupportedOperationException.class, () -> result.getOutParams().clear());
+        assertThrows(UnsupportedOperationException.class, () -> result.getOutParamValues().clear());
     }
 }

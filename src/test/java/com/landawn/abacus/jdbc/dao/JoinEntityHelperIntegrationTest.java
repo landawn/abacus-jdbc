@@ -2,44 +2,78 @@ package com.landawn.abacus.jdbc.dao;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 
+import java.lang.reflect.Field;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.sql.DataSource;
 
+import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestInstance.Lifecycle;
+import org.junit.jupiter.api.function.Executable;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.JoinedBy;
 import com.landawn.abacus.annotation.ReadOnly;
 import com.landawn.abacus.annotation.Table;
+import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.jdbc.Jdbc;
 import com.landawn.abacus.jdbc.JdbcUtil;
+import com.landawn.abacus.jdbc.JoinInfo;
+import com.landawn.abacus.jdbc.Propagation;
 import com.landawn.abacus.jdbc.SqlTransaction;
+import com.landawn.abacus.jdbc.annotation.CacheResult;
 import com.landawn.abacus.jdbc.annotation.DaoConfig;
+import com.landawn.abacus.jdbc.annotation.RefreshCache;
+import com.landawn.abacus.jdbc.annotation.Transactional;
+import com.landawn.abacus.query.Dsl;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.SqlDialect;
+import com.landawn.abacus.query.condition.Condition;
+import com.landawn.abacus.query.condition.Criteria;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.NamingPolicy;
+import com.landawn.abacus.util.Throwables;
+import com.landawn.abacus.util.stream.Stream;
 import com.landawn.abacus.util.u.Optional;
 
 /**
@@ -723,8 +757,7 @@ public class JoinEntityHelperIntegrationTest extends TestBase {
             }
         }
 
-        // An invalid name is rejected before any task is submitted (Round 16 review: its own task failed, once the task of the
-        // valid name before it had been submitted; that failure was attached to the rejection of the next submission).
+        // An invalid name is rejected before any task is submitted.
         final RejectAfterFirstExecutor executor = new RejectAfterFirstExecutor();
 
         try {
@@ -736,9 +769,7 @@ public class JoinEntityHelperIntegrationTest extends TestBase {
         }
     }
 
-    // Round 16 review: the parallel join deletes (and loads) checked each property name in its own task only: outside a
-    // transaction, the deletes of the valid names before an invalid one ran, each committing on its own, before the
-    // IllegalArgumentException. Every name is checked before any task runs now.
+    // Every join property name is validated before any parallel load or delete task is submitted.
     @Test
     public void testParallelDelete_WithAnInvalidName_DeletesNothing() throws Exception {
         final JoinUser seeded = seedUser("DeleteChecked", 1.0, 2.0);
@@ -786,10 +817,7 @@ public class JoinEntityHelperIntegrationTest extends TestBase {
         }
     }
 
-    // Round 17 review: the sequential overloads of several names checked each name only when they reached it: an invalid
-    // later name failed once the deletes of the names before it had run in their scope, which then marked the caller's
-    // transaction rollback-only (a caller catching the exception could not commit), and once the loads had filled in the
-    // properties before it. Every name is checked first now.
+    // Sequential multi-property loads and deletes validate every property name up front before modifying state or opening a nested transaction scope.
     @Test
     public void testSequentialJoinOperations_WithAnInvalidLaterName_DoNothing() throws Exception {
         final JoinUser seeded = seedUser("SequentialChecked", 1.0, 2.0);
@@ -881,9 +909,7 @@ public class JoinEntityHelperIntegrationTest extends TestBase {
         }
     }
 
-    // Round 17 review: the parallel loadJoinEntitiesIfAbsent checked that every name exists before it checked the join
-    // metadata of any, and the elements with another message, so it reported another failure than the sequential overload
-    // (another name, or the message of a null element). It checks name by name, as the sequential overload does.
+    // Parallel and sequential loadJoinEntitiesIfAbsent validate names and elements in the same order and report identical failures.
     @Test
     public void testLoadJoinEntitiesIfAbsent_ParallelAndSequential_ReportTheSameFailure() {
         final CheckedJoinUserDao checkedDao = JdbcUtil.createDao(CheckedJoinUserDao.class, ds);
@@ -906,9 +932,7 @@ public class JoinEntityHelperIntegrationTest extends TestBase {
                 () -> userDao.loadJoinEntitiesIfAbsent(leadingNull, List.of("orders", "backupOrders"), DIRECT_EXECUTOR));
     }
 
-    // Round 17 review (tests): the parallel loadJoinEntitiesIfAbsent against real join metadata: a property that is no join entity
-    // property is no error while it is non-null on every entity (there is nothing to load), and fails before any task runs
-    // once it is null on one of them; only the properties to load get a task.
+    // Parallel loadJoinEntitiesIfAbsent against real join metadata skips already-populated non-join properties and rejects absent ones before submitting tasks.
     @Test
     public void testParallelLoadJoinEntitiesIfAbsent_ChecksTheAbsentPropertiesBeforeAnyTask() {
         final JoinUser seeded = seedUser("Named", 1.0);
@@ -942,8 +966,7 @@ public class JoinEntityHelperIntegrationTest extends TestBase {
         assertEquals(expected.getMessage(), actual.getMessage());
     }
 
-    // Round 16 review (tests): the parallel join tasks run on the calling thread inside a transaction on the DAO's data source
-    // only: inside a transaction on another data source, they go to the executor.
+    // Parallel join tasks run inline only inside a transaction on the DAO's own DataSource; a transaction on another DataSource still uses the executor.
     @Test
     public void testParallelLoad_InATransactionOnAnotherDataSource_UsesTheExecutor() throws Exception {
         final JoinUser seeded = seedUser("OtherTransaction", 1.0, 2.0);
@@ -967,9 +990,7 @@ public class JoinEntityHelperIntegrationTest extends TestBase {
         }
     }
 
-    // BUG FIX: the wait for already-submitted tasks must survive an interrupt of the calling thread. getAsResult() returned
-    // at once when interrupted (and restored the flag, so every later wait returned at once too), so the rejection escaped
-    // while the submitted load was still running. The caller's interrupt status must still be set afterwards.
+    // Waiting for already-submitted tasks survives an interrupt on the calling thread and restores the interrupt status afterward.
     @Test
     public void testParallelLoad_ExecutorRejection_InterruptedCallerStillAwaitsSubmittedTasks() throws Exception {
         final JoinUser seeded = seedUser("LoadRejectedInterrupted", 1.0, 2.0);
@@ -1426,5 +1447,2289 @@ public class JoinEntityHelperIntegrationTest extends TestBase {
         assertEquals(List.of("DELETE FROM comp_child WHERE (((tenant = ?) AND (parent_code = ?)) OR ((tenant = ?) AND (parent_code = ?)))"), sqls);
         assertEquals(2, childDao.count(Filters.alwaysTrue()));
         assertEquals(List.of("t1-B-1", "t2-B-1"), childDao.list(Filters.alwaysTrue()).stream().map(CompChild::getNote).sorted().toList());
+    }
+
+    // =========================================================================
+    // Null element & disallowed null/default join-key integration fixtures/tests
+    // =========================================================================
+
+    @Table("jnk_user")
+    public static class JnkUser {
+        @Id
+        private Long id;
+        private String name;
+
+        // Two join properties of the same type: deletes by join entity class cover both in one transaction scope.
+        @JoinedBy("id=JnkOrder.userId")
+        private List<JnkOrder> orders;
+        @JoinedBy("id=JnkOrder.userId")
+        private List<JnkOrder> backupOrders;
+
+        public JnkUser() {
+        }
+
+        public JnkUser(final Long id) {
+            this.id = id;
+        }
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public List<JnkOrder> getOrders() {
+            return orders;
+        }
+
+        public void setOrders(final List<JnkOrder> orders) {
+            this.orders = orders;
+        }
+
+        public List<JnkOrder> getBackupOrders() {
+            return backupOrders;
+        }
+
+        public void setBackupOrders(final List<JnkOrder> backupOrders) {
+            this.backupOrders = backupOrders;
+        }
+    }
+
+    @Table("jnk_order")
+    public static class JnkOrder {
+        @Id
+        private Long id;
+        private Long userId;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public Long getUserId() {
+            return userId;
+        }
+
+        public void setUserId(final Long userId) {
+            this.userId = userId;
+        }
+    }
+
+    public interface JnkUserDao extends CrudDao<JnkUser, Long, JnkUserDao>, CrudJoinEntityHelper<JnkUser, Long, JnkUserDao> {
+    }
+
+    public interface UncheckedJnkUserDao
+            extends UncheckedCrudDao<JnkUser, Long, UncheckedJnkUserDao>, UncheckedCrudJoinEntityHelper<JnkUser, Long, UncheckedJnkUserDao> {
+    }
+
+    // Two join properties on different source keys: orders on id, address on addressId.
+    @Table("jnk_addr_user")
+    public static class JnkAddrUser {
+        @Id
+        private Long id;
+        private Long addressId;
+
+        @JoinedBy("id=JnkOrder.userId")
+        private List<JnkOrder> orders;
+        @JoinedBy("addressId=JnkAddress.id")
+        private JnkAddress address;
+
+        public JnkAddrUser() {
+        }
+
+        public JnkAddrUser(final Long id, final Long addressId) {
+            this.id = id;
+            this.addressId = addressId;
+        }
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public Long getAddressId() {
+            return addressId;
+        }
+
+        public void setAddressId(final Long addressId) {
+            this.addressId = addressId;
+        }
+
+        public List<JnkOrder> getOrders() {
+            return orders;
+        }
+
+        public void setOrders(final List<JnkOrder> orders) {
+            this.orders = orders;
+        }
+
+        public JnkAddress getAddress() {
+            return address;
+        }
+
+        public void setAddress(final JnkAddress address) {
+            this.address = address;
+        }
+    }
+
+    @Table("jnk_address")
+    public static class JnkAddress {
+        @Id
+        private Long id;
+        private String street;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getStreet() {
+            return street;
+        }
+
+        public void setStreet(final String street) {
+            this.street = street;
+        }
+    }
+
+    public interface JnkAddrUserDao extends CrudDao<JnkAddrUser, Long, JnkAddrUserDao>, CrudJoinEntityHelper<JnkAddrUser, Long, JnkAddrUserDao> {
+    }
+
+    public interface UncheckedJnkAddrUserDao
+            extends UncheckedCrudDao<JnkAddrUser, Long, UncheckedJnkAddrUserDao>, UncheckedCrudJoinEntityHelper<JnkAddrUser, Long, UncheckedJnkAddrUserDao> {
+    }
+
+    // A join key read through its getter: no field is named after the property.
+    public static class JnkGetterUser {
+        final AtomicInteger idReads = new AtomicInteger();
+        private Long userId;
+
+        @JoinedBy("id=JnkOrder.userId")
+        private List<JnkOrder> orders;
+
+        public Long getId() {
+            idReads.incrementAndGet();
+            return userId;
+        }
+
+        public void setId(final Long id) {
+            this.userId = id;
+        }
+
+        public List<JnkOrder> getOrders() {
+            return orders;
+        }
+
+        public void setOrders(final List<JnkOrder> orders) {
+            this.orders = orders;
+        }
+    }
+
+    public interface StrictJnkGetterUserDao extends Dao<JnkGetterUser, StrictJnkGetterUserDao>, JoinEntityHelper<JnkGetterUser, StrictJnkGetterUserDao> {
+    }
+
+    @DaoConfig(allowNullOrDefaultJoinKeys = true)
+    public interface LenientJnkGetterUserDao extends Dao<JnkGetterUser, LenientJnkGetterUserDao>, JoinEntityHelper<JnkGetterUser, LenientJnkGetterUserDao> {
+    }
+
+    @DaoConfig(allowNullOrDefaultJoinKeys = true)
+    public interface LenientJnkUserDao extends CrudDao<JnkUser, Long, LenientJnkUserDao>, CrudJoinEntityHelper<JnkUser, Long, LenientJnkUserDao> {
+    }
+
+    @Nested
+    @TestInstance(Lifecycle.PER_CLASS)
+    class NullElementAndNullKeyTests {
+
+        private static final List<String> NAMES = List.of("orders", "backupOrders");
+        private static final String NULL_KEY_MESSAGE = "The join property value can't be null or default for property: id";
+        private static final String NULL_ADDRESS_KEY_MESSAGE = "The join property value can't be null or default for property: addressId";
+
+        private JdbcDataSource jnkDs;
+        private JnkUserDao checkedDao;
+        private UncheckedJnkUserDao uncheckedDao;
+        private JnkAddrUserDao checkedAddrDao;
+        private UncheckedJnkAddrUserDao uncheckedAddrDao;
+
+        @BeforeAll
+        void initJnkDb() throws SQLException {
+            jnkDs = new JdbcDataSource();
+            jnkDs.setURL("jdbc:h2:mem:join_null_element_and_key_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1");
+
+            try (Connection conn = jnkDs.getConnection();
+                 Statement st = conn.createStatement()) {
+                st.execute("CREATE TABLE jnk_user (id BIGINT PRIMARY KEY, name VARCHAR(64))");
+                st.execute("CREATE TABLE jnk_order (id BIGINT PRIMARY KEY, user_id BIGINT)");
+                st.execute("CREATE TABLE jnk_addr_user (id BIGINT PRIMARY KEY, address_id BIGINT)");
+                st.execute("CREATE TABLE jnk_address (id BIGINT PRIMARY KEY, street VARCHAR(64))");
+            }
+
+            checkedDao = JdbcUtil.createDao(JnkUserDao.class, jnkDs);
+            uncheckedDao = JdbcUtil.createDao(UncheckedJnkUserDao.class, jnkDs);
+            checkedAddrDao = JdbcUtil.createDao(JnkAddrUserDao.class, jnkDs);
+            uncheckedAddrDao = JdbcUtil.createDao(UncheckedJnkAddrUserDao.class, jnkDs);
+        }
+
+        @AfterAll
+        void shutdownJnkDb() throws SQLException {
+            try (Connection conn = jnkDs.getConnection();
+                 Statement st = conn.createStatement()) {
+                st.execute("SHUTDOWN");
+            }
+        }
+
+        @BeforeEach
+        void seedJnk() throws SQLException {
+            try (Connection conn = jnkDs.getConnection();
+                 Statement st = conn.createStatement()) {
+                st.execute("DELETE FROM jnk_order");
+                st.execute("DELETE FROM jnk_user");
+                st.execute("DELETE FROM jnk_address");
+                st.execute("INSERT INTO jnk_user (id, name) VALUES (1, 'u1'), (2, 'u2')");
+                st.execute("INSERT INTO jnk_order (id, user_id) VALUES (10, 1), (11, 1), (20, 2)");
+                st.execute("INSERT INTO jnk_address (id, street) VALUES (5, 'main')");
+            }
+        }
+
+        private int orderCount() throws SQLException {
+            return count("jnk_order");
+        }
+
+        private int count(final String table) throws SQLException {
+            try (Connection conn = jnkDs.getConnection();
+                 Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM " + table)) {
+                rs.next();
+                return rs.getInt(1);
+            }
+        }
+
+        private static final class CountingExecutor implements Executor {
+            final AtomicInteger submitted = new AtomicInteger();
+
+            @Override
+            public void execute(final Runnable command) {
+                submitted.incrementAndGet();
+                command.run();
+            }
+        }
+
+        private static final Executor REJECTING_EXECUTOR = command -> {
+            throw new RejectedExecutionException("no task expected");
+        };
+
+        private interface ParallelCall {
+            void call(Collection<JnkUser> entities, Executor executor) throws Exception;
+        }
+
+        private interface ExecutorCall {
+            void call(Executor executor) throws Exception;
+        }
+
+        private List<ParallelCall> parallelCallsOfSeveralNames() {
+            return List.of((entities, executor) -> checkedDao.loadJoinEntities(entities, NAMES, executor),
+                    (entities, executor) -> uncheckedDao.loadJoinEntities(entities, NAMES, executor),
+                    (entities, executor) -> checkedDao.deleteJoinEntities(entities, NAMES, executor),
+                    (entities, executor) -> uncheckedDao.deleteJoinEntities(entities, NAMES, executor),
+                    (entities, executor) -> checkedDao.loadAllJoinEntities(entities, executor),
+                    (entities, executor) -> uncheckedDao.loadAllJoinEntities(entities, executor),
+                    (entities, executor) -> checkedDao.deleteAllJoinEntities(entities, executor),
+                    (entities, executor) -> uncheckedDao.deleteAllJoinEntities(entities, executor));
+        }
+
+        private void assertNullKeyRejected(final String label, final Executable call) {
+            final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, call, label);
+            assertTrue(e.getMessage().startsWith(NULL_KEY_MESSAGE), label + ": " + e.getMessage());
+        }
+
+        private void assertNullAddressKeyRejected(final String label, final Executable call) {
+            final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, call, label);
+            assertTrue(e.getMessage().startsWith(NULL_ADDRESS_KEY_MESSAGE), label + ": " + e.getMessage());
+            assertEquals(0, e.getSuppressed().length, label + ": no duplicate rejection of another task");
+        }
+
+        @Test
+        void parallelOverloadsOfSeveralNames_nullElementRejectedBeforeAnyTaskIsSubmitted() throws Exception {
+            for (final Collection<JnkUser> withNull : List.of(Arrays.asList(new JnkUser(1L), null), Arrays.asList(null, new JnkUser(1L)))) {
+                int callIndex = 0;
+
+                for (final ParallelCall call : parallelCallsOfSeveralNames()) {
+                    final String label = "call " + callIndex++;
+                    final CountingExecutor executor = new CountingExecutor();
+
+                    final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> call.call(withNull, executor), label);
+
+                    assertEquals(0, executor.submitted.get(), label + ": no task is submitted for a collection with a null element");
+                    assertEquals(0, e.getSuppressed().length, label + ": no duplicate rejection of another task");
+                    assertTrue(e.getMessage().contains("'entities'"), label + ": " + e.getMessage());
+
+                    assertThrows(IllegalArgumentException.class, () -> call.call(withNull, REJECTING_EXECUTOR), label);
+                }
+
+                assertEquals(3, orderCount(), "nothing was deleted");
+            }
+        }
+
+        @Test
+        void parallelOverloadsOfSeveralNames_otherChecksAndValidCalls() throws Exception {
+            final List<JnkUser> withNull = Arrays.asList(new JnkUser(1L), null);
+            final List<String> invalidNames = List.of("orders", "noSuchJoinProp");
+
+            for (final Executable call : List.<Executable> of(() -> checkedDao.loadJoinEntities(withNull, invalidNames, REJECTING_EXECUTOR),
+                    () -> uncheckedDao.loadJoinEntities(withNull, invalidNames, REJECTING_EXECUTOR),
+                    () -> checkedDao.deleteJoinEntities(withNull, invalidNames, REJECTING_EXECUTOR),
+                    () -> uncheckedDao.deleteJoinEntities(withNull, invalidNames, REJECTING_EXECUTOR))) {
+                final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, call);
+                assertTrue(e.getMessage().contains("noSuchJoinProp"), e.getMessage());
+            }
+
+            final List<JnkUser> users = List.of(new JnkUser(1L), new JnkUser(2L));
+            final CountingExecutor loadExecutor = new CountingExecutor();
+
+            checkedDao.loadJoinEntities(users, List.of("orders", "backupOrders", "orders"), loadExecutor);
+
+            assertEquals(2, loadExecutor.submitted.get(), "one task per distinct name");
+            assertEquals(2, users.get(0).getOrders().size());
+            assertEquals(1, users.get(1).getBackupOrders().size());
+
+            final CountingExecutor deleteExecutor = new CountingExecutor();
+
+            assertEquals(3, uncheckedDao.deleteJoinEntities(users, NAMES, deleteExecutor));
+            assertEquals(2, deleteExecutor.submitted.get());
+            assertEquals(0, orderCount());
+        }
+
+        @Test
+        void sequentialDeletesOfSeveralProperties_nullJoinKeyLeavesCallerTransactionActive() throws Exception {
+            final JnkUser noId = new JnkUser();
+            final JnkUser seeded = new JnkUser(1L);
+            final List<JnkUser> withNoId = List.of(seeded, noId);
+            final SqlTransaction tran = JdbcUtil.beginTransaction(jnkDs);
+
+            try {
+                assertNullKeyRejected("checked entity names", () -> checkedDao.deleteJoinEntities(noId, NAMES));
+                assertNullKeyRejected("unchecked entity names", () -> uncheckedDao.deleteJoinEntities(noId, NAMES));
+                assertNullKeyRejected("checked entity class", () -> checkedDao.deleteJoinEntities(noId, JnkOrder.class));
+                assertNullKeyRejected("unchecked entity class", () -> uncheckedDao.deleteJoinEntities(noId, JnkOrder.class));
+                assertNullKeyRejected("checked entity all", () -> checkedDao.deleteAllJoinEntities(noId));
+                assertNullKeyRejected("unchecked entity all", () -> uncheckedDao.deleteAllJoinEntities(noId));
+
+                assertNullKeyRejected("checked entities names", () -> checkedDao.deleteJoinEntities(withNoId, NAMES));
+                assertNullKeyRejected("unchecked entities names", () -> uncheckedDao.deleteJoinEntities(withNoId, NAMES));
+                assertNullKeyRejected("checked entities class", () -> checkedDao.deleteJoinEntities(withNoId, JnkOrder.class));
+                assertNullKeyRejected("unchecked entities class", () -> uncheckedDao.deleteJoinEntities(withNoId, JnkOrder.class));
+                assertNullKeyRejected("checked entities all", () -> checkedDao.deleteAllJoinEntities(withNoId));
+                assertNullKeyRejected("unchecked entities all", () -> uncheckedDao.deleteAllJoinEntities(withNoId));
+
+                assertNullKeyRejected("checked entity names executor", () -> checkedDao.deleteJoinEntities(noId, NAMES, REJECTING_EXECUTOR));
+                assertNullKeyRejected("unchecked entities names executor", () -> uncheckedDao.deleteJoinEntities(withNoId, NAMES, REJECTING_EXECUTOR));
+                assertNullKeyRejected("checked entities all executor", () -> checkedDao.deleteAllJoinEntities(withNoId, REJECTING_EXECUTOR));
+
+                assertNullKeyRejected("checked entity name", () -> checkedDao.deleteJoinEntities(noId, "orders"));
+                assertNullKeyRejected("unchecked single entity name", () -> uncheckedDao.deleteJoinEntities(List.of(noId), "orders"));
+
+                assertEquals(SqlTransaction.Status.ACTIVE, tran.status(), "no delete ran in a nested scope: the transaction is not rollback-only");
+                assertEquals(3, orderCount(), "nothing was deleted");
+
+                tran.commit();
+            } finally {
+                tran.rollbackIfNotCommitted();
+            }
+
+            assertEquals(3, orderCount());
+        }
+
+        @Test
+        void sequentialDeleteOfOnePropertyForSeveralEntities_nullJoinKeyLeavesCallerTransactionActive() throws Exception {
+            final List<JnkUser> withNoId = List.of(new JnkUser(1L), new JnkUser());
+            final SqlTransaction tran = JdbcUtil.beginTransaction(jnkDs);
+
+            try {
+                assertNullKeyRejected("checked entities name", () -> checkedDao.deleteJoinEntities(withNoId, "orders"));
+                assertNullKeyRejected("unchecked entities name", () -> uncheckedDao.deleteJoinEntities(withNoId, "orders"));
+                assertNullKeyRejected("checked entities one distinct name", () -> checkedDao.deleteJoinEntities(withNoId, List.of("orders", "orders")));
+
+                assertEquals(SqlTransaction.Status.ACTIVE, tran.status(), "no delete ran in a nested scope: the transaction is not rollback-only");
+                assertEquals(3, orderCount(), "nothing was deleted");
+
+                tran.commit();
+            } finally {
+                tran.rollbackIfNotCommitted();
+            }
+        }
+
+        @Test
+        void sequentialDeletesOfSeveralProperties_validKeysStillDelete() throws Exception {
+            final SqlTransaction tran = JdbcUtil.beginTransaction(jnkDs);
+
+            try {
+                assertEquals(2, checkedDao.deleteJoinEntities(new JnkUser(1L), NAMES));
+                assertEquals(1, uncheckedDao.deleteJoinEntities(List.of(new JnkUser(2L), new JnkUser(1L)), JnkOrder.class));
+                assertEquals(SqlTransaction.Status.ACTIVE, tran.status());
+
+                tran.commit();
+            } finally {
+                tran.rollbackIfNotCommitted();
+            }
+
+            assertEquals(0, orderCount());
+        }
+
+        @Test
+        void conditionalLoadValidatesTheOnlyMissingJoinBeforeSubmittingItsTask() {
+            final List<String> names = List.of("orders", "address");
+            final JnkAddrUser user = new JnkAddrUser(1L, null);
+            user.setOrders(List.of());
+            final List<JnkAddrUser> users = List.of(user);
+
+            assertNullAddressKeyRejected("checked entity", () -> checkedAddrDao.loadJoinEntitiesIfAbsent(user, names, REJECTING_EXECUTOR));
+            assertNullAddressKeyRejected("checked collection", () -> checkedAddrDao.loadJoinEntitiesIfAbsent(users, names, REJECTING_EXECUTOR));
+            assertNullAddressKeyRejected("unchecked entity", () -> uncheckedAddrDao.loadJoinEntitiesIfAbsent(user, names, REJECTING_EXECUTOR));
+            assertNullAddressKeyRejected("unchecked collection", () -> uncheckedAddrDao.loadJoinEntitiesIfAbsent(users, names, REJECTING_EXECUTOR));
+            assertNullAddressKeyRejected("all checked", () -> checkedAddrDao.loadAllJoinEntitiesIfAbsent(user, REJECTING_EXECUTOR));
+            assertNullAddressKeyRejected("all unchecked", () -> uncheckedAddrDao.loadAllJoinEntitiesIfAbsent(users, REJECTING_EXECUTOR));
+        }
+
+        @Test
+        @SuppressWarnings("deprecation")
+        void parallelOverloadsOfSeveralProperties_nullKeyOfOnePropertyRejectedBeforeAnyTaskIsSubmitted() throws Exception {
+            final List<String> names = List.of("orders", "address");
+            final JnkAddrUser noAddress = new JnkAddrUser(1L, null);
+            final List<JnkAddrUser> withNoAddress = List.of(new JnkAddrUser(2L, 5L), noAddress);
+            final List<ExecutorCall> calls = List.of(executor -> checkedAddrDao.deleteJoinEntities(noAddress, names, executor),
+                    executor -> uncheckedAddrDao.deleteJoinEntities(noAddress, names, executor),
+                    executor -> checkedAddrDao.deleteJoinEntities(withNoAddress, names, executor),
+                    executor -> uncheckedAddrDao.deleteJoinEntities(withNoAddress, names, executor),
+                    executor -> checkedAddrDao.deleteAllJoinEntities(noAddress, executor),
+                    executor -> uncheckedAddrDao.deleteAllJoinEntities(noAddress, executor),
+                    executor -> checkedAddrDao.deleteAllJoinEntities(withNoAddress, executor),
+                    executor -> uncheckedAddrDao.deleteAllJoinEntities(withNoAddress, executor),
+                    executor -> checkedAddrDao.loadJoinEntities(noAddress, names, executor),
+                    executor -> uncheckedAddrDao.loadJoinEntities(noAddress, names, executor),
+                    executor -> checkedAddrDao.loadJoinEntities(withNoAddress, names, executor),
+                    executor -> uncheckedAddrDao.loadJoinEntities(withNoAddress, names, executor),
+                    executor -> checkedAddrDao.loadAllJoinEntities(noAddress, executor), executor -> uncheckedAddrDao.loadAllJoinEntities(noAddress, executor),
+                    executor -> checkedAddrDao.loadAllJoinEntities(withNoAddress, executor),
+                    executor -> uncheckedAddrDao.loadAllJoinEntities(withNoAddress, executor));
+            int callIndex = 0;
+
+            for (final ExecutorCall call : calls) {
+                final String label = "call " + callIndex++;
+                final CountingExecutor executor = new CountingExecutor();
+
+                assertNullAddressKeyRejected(label, () -> call.call(executor));
+                assertEquals(0, executor.submitted.get(), label + ": no task is submitted");
+                assertNullAddressKeyRejected(label + " (rejecting executor)", () -> call.call(REJECTING_EXECUTOR));
+                assertEquals(3, orderCount(), label + ": no order was deleted");
+                assertEquals(1, count("jnk_address"), label + ": no address was deleted");
+
+                for (final JnkAddrUser user : withNoAddress) {
+                    assertNull(user.getOrders(), label + ": no join was loaded");
+                    assertNull(user.getAddress(), label + ": no join was loaded");
+                }
+            }
+
+            callIndex = 0;
+
+            for (final Executable call : List.<Executable> of(() -> checkedAddrDao.deleteJoinEntities(noAddress, names, true),
+                    () -> uncheckedAddrDao.deleteJoinEntities(noAddress, names, true), () -> checkedAddrDao.deleteJoinEntities(withNoAddress, names, true),
+                    () -> uncheckedAddrDao.deleteJoinEntities(withNoAddress, names, true), () -> checkedAddrDao.deleteAllJoinEntities(noAddress, true),
+                    () -> uncheckedAddrDao.deleteAllJoinEntities(noAddress, true), () -> checkedAddrDao.deleteAllJoinEntities(withNoAddress, true),
+                    () -> uncheckedAddrDao.deleteAllJoinEntities(withNoAddress, true), () -> checkedAddrDao.loadJoinEntities(noAddress, names, true),
+                    () -> uncheckedAddrDao.loadJoinEntities(withNoAddress, names, true), () -> checkedAddrDao.loadAllJoinEntities(withNoAddress, true),
+                    () -> uncheckedAddrDao.loadAllJoinEntities(noAddress, true))) {
+                final String label = "inParallel call " + callIndex++;
+
+                assertNullAddressKeyRejected(label, call);
+                assertEquals(3, orderCount(), label + ": no order was deleted");
+                assertEquals(1, count("jnk_address"), label + ": no address was deleted");
+                assertNull(noAddress.getOrders(), label + ": no join was loaded");
+            }
+
+            final CountingExecutor executor = new CountingExecutor();
+            final JnkAddrUser withAddress = new JnkAddrUser(1L, 5L);
+
+            checkedAddrDao.loadJoinEntities(withAddress, names, executor);
+            assertEquals(2, withAddress.getOrders().size());
+            assertEquals("main", withAddress.getAddress().getStreet());
+
+            assertEquals(3, uncheckedAddrDao.deleteJoinEntities(withAddress, names, executor));
+            assertEquals(4, executor.submitted.get());
+            assertEquals(1, orderCount());
+            assertEquals(0, count("jnk_address"));
+        }
+
+        @Test
+        void sourceSelectPropNames_nullEmptyOrBlankNameRejectedUpFront() throws SQLException {
+            final Condition cond = Filters.eq("id", 1L);
+            final List<Class<?>> classes = List.of(JnkOrder.class);
+
+            for (final Collection<String> names : List.<Collection<String>> of(Arrays.asList("id", " "), Arrays.asList("id", ""), Arrays.asList("id", null))) {
+                final List<Executable> calls = List.of(() -> checkedDao.findFirst(names, JnkOrder.class, cond),
+                        () -> checkedDao.findFirst(names, classes, cond), () -> checkedDao.findFirst(names, true, cond),
+                        () -> checkedDao.findFirst(names, false, cond), () -> checkedDao.findOnlyOne(names, JnkOrder.class, cond),
+                        () -> checkedDao.findOnlyOne(names, classes, cond), () -> checkedDao.findOnlyOne(names, true, cond),
+                        () -> checkedDao.findOnlyOne(names, false, cond), () -> checkedDao.list(names, JnkOrder.class, cond),
+                        () -> checkedDao.list(names, classes, cond), () -> checkedDao.list(names, true, cond), () -> checkedDao.list(names, false, cond),
+                        () -> checkedDao.stream(names, JnkOrder.class, cond), () -> checkedDao.stream(names, classes, cond),
+                        () -> checkedDao.stream(names, List.<Class<?>> of(), cond), () -> checkedDao.stream(names, true, cond),
+                        () -> checkedDao.stream(names, false, cond), () -> checkedDao.get(1L, names, JnkOrder.class), () -> checkedDao.get(1L, names, classes),
+                        () -> checkedDao.get(1L, names, true), () -> checkedDao.get(1L, names, false), () -> checkedDao.getOrNull(1L, names, JnkOrder.class),
+                        () -> checkedDao.getOrNull(1L, names, classes), () -> checkedDao.getOrNull(1L, names, true),
+                        () -> checkedDao.getOrNull(1L, names, false), () -> uncheckedDao.findFirst(names, JnkOrder.class, cond),
+                        () -> uncheckedDao.findFirst(names, classes, cond), () -> uncheckedDao.findFirst(names, true, cond),
+                        () -> uncheckedDao.findFirst(names, false, cond), () -> uncheckedDao.findOnlyOne(names, JnkOrder.class, cond),
+                        () -> uncheckedDao.findOnlyOne(names, classes, cond), () -> uncheckedDao.findOnlyOne(names, true, cond),
+                        () -> uncheckedDao.findOnlyOne(names, false, cond), () -> uncheckedDao.list(names, JnkOrder.class, cond),
+                        () -> uncheckedDao.list(names, classes, cond), () -> uncheckedDao.list(names, true, cond), () -> uncheckedDao.list(names, false, cond),
+                        () -> uncheckedDao.stream(names, JnkOrder.class, cond), () -> uncheckedDao.stream(names, classes, cond),
+                        () -> uncheckedDao.stream(names, true, cond), () -> uncheckedDao.get(1L, names, JnkOrder.class),
+                        () -> uncheckedDao.get(1L, names, classes), () -> uncheckedDao.get(1L, names, true), () -> uncheckedDao.get(1L, names, false),
+                        () -> uncheckedDao.getOrNull(1L, names, JnkOrder.class), () -> uncheckedDao.getOrNull(1L, names, classes),
+                        () -> uncheckedDao.getOrNull(1L, names, true), () -> uncheckedDao.getOrNull(1L, names, false));
+                int callIndex = 0;
+
+                for (final Executable call : calls) {
+                    final String label = "call " + callIndex++ + " with " + names;
+                    final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, call, label);
+
+                    assertTrue(e.getMessage().contains("'sourceSelectPropNames'"), label + ": " + e.getMessage());
+                }
+            }
+
+            final JnkUser user = checkedDao.findFirst(List.of("name"), JnkOrder.class, cond).orElseThrow();
+            assertEquals(2, user.getOrders().size());
+            assertFalse(uncheckedDao.list(List.of("name"), true, cond).isEmpty());
+        }
+
+        @Test
+        void joinInfoCheckJoinKeys() {
+            final JoinInfo ordersJoin = JoinInfo.getPropJoinInfo(JnkUserDao.class, JnkUser.class, "jnk_user", "orders");
+
+            ordersJoin.checkJoinKeys(new JnkUser(1L));
+            ordersJoin.checkAllJoinKeys(List.of(new JnkUser(1L), new JnkUser(2L)));
+            ordersJoin.checkAllJoinKeys(List.of());
+
+            assertNullKeyRejected("null key", () -> ordersJoin.checkJoinKeys(new JnkUser()));
+            assertNullKeyRejected("null key of an element", () -> ordersJoin.checkAllJoinKeys(List.of(new JnkUser(1L), new JnkUser())));
+            assertThrows(IllegalArgumentException.class, () -> ordersJoin.checkJoinKeys(null));
+            assertThrows(IllegalArgumentException.class, () -> ordersJoin.checkAllJoinKeys(null));
+            assertThrows(IllegalArgumentException.class, () -> ordersJoin.checkAllJoinKeys(Arrays.asList(new JnkUser(1L), null)));
+
+            final JoinInfo lenientJoin = JoinInfo.getPropJoinInfo(LenientJnkUserDao.class, JnkUser.class, "jnk_user", "orders");
+
+            lenientJoin.checkJoinKeys(new JnkUser());
+            lenientJoin.checkAllJoinKeys(List.of(new JnkUser(1L), new JnkUser()));
+
+            final JoinInfo strictGetterJoin = JoinInfo.getPropJoinInfo(StrictJnkGetterUserDao.class, JnkGetterUser.class, "jnk_getter_user", "orders");
+            final JoinInfo lenientGetterJoin = JoinInfo.getPropJoinInfo(LenientJnkGetterUserDao.class, JnkGetterUser.class, "jnk_getter_user", "orders");
+            final JnkGetterUser getterUser = new JnkGetterUser();
+            getterUser.setId(1L);
+
+            strictGetterJoin.checkJoinKeys(getterUser);
+            assertEquals(1, getterUser.idReads.get(), "the strict check reads the key");
+
+            lenientGetterJoin.checkJoinKeys(getterUser);
+            lenientGetterJoin.checkAllJoinKeys(List.of(getterUser, getterUser));
+            assertEquals(1, getterUser.idReads.get(), "the lenient check reads no key");
+
+            assertThrows(IllegalArgumentException.class, () -> lenientGetterJoin.checkJoinKeys(null));
+            assertThrows(IllegalArgumentException.class, () -> lenientGetterJoin.checkAllJoinKeys(Arrays.asList(getterUser, null)));
+            assertThrows(IllegalArgumentException.class, () -> lenientGetterJoin.checkAllJoinKeys(null));
+        }
+    }
+
+    // =========================================================================
+    // Partial joinSelectPropNames integration fixtures & tests
+    // =========================================================================
+
+    @Table("jsp_user")
+    public static class JspUser {
+        @Id
+        private Long id;
+        private String name;
+
+        @JoinedBy("id=JspOrder.userId")
+        private List<JspOrder> orders;
+
+        @JoinedBy("id=JspUserRoleLink.userId, JspUserRoleLink.roleId=id")
+        private List<JspRole> roles;
+
+        public JspUser() {
+        }
+
+        public JspUser(final Long id) {
+            this.id = id;
+        }
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public List<JspOrder> getOrders() {
+            return orders;
+        }
+
+        public void setOrders(final List<JspOrder> orders) {
+            this.orders = orders;
+        }
+
+        public List<JspRole> getRoles() {
+            return roles;
+        }
+
+        public void setRoles(final List<JspRole> roles) {
+            this.roles = roles;
+        }
+    }
+
+    @Table("jsp_order")
+    public static class JspOrder {
+        @Id
+        private Long id;
+        private Long userId;
+        private Double amount;
+        private String note;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public Long getUserId() {
+            return userId;
+        }
+
+        public void setUserId(final Long userId) {
+            this.userId = userId;
+        }
+
+        public Double getAmount() {
+            return amount;
+        }
+
+        public void setAmount(final Double amount) {
+            this.amount = amount;
+        }
+
+        public String getNote() {
+            return note;
+        }
+
+        public void setNote(final String note) {
+            this.note = note;
+        }
+    }
+
+    @Table("jsp_role")
+    public static class JspRole {
+        @Id
+        private Long id;
+        private String name;
+        private String note;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public String getNote() {
+            return note;
+        }
+
+        public void setNote(final String note) {
+            this.note = note;
+        }
+    }
+
+    public interface JspUserDao extends CrudDao<JspUser, Long, JspUserDao>, CrudJoinEntityHelper<JspUser, Long, JspUserDao> {
+    }
+
+    public interface UncheckedJspUserDao
+            extends UncheckedCrudDao<JspUser, Long, UncheckedJspUserDao>, UncheckedCrudJoinEntityHelper<JspUser, Long, UncheckedJspUserDao> {
+    }
+
+    @Nested
+    @TestInstance(Lifecycle.PER_CLASS)
+    class SelectPropNamesTests {
+
+        private static final String BLANK_NAME_MESSAGE = "'joinSelectPropNames' cannot contain a null, empty or blank property name: ";
+
+        private JdbcDataSource jspDs;
+        private JspUserDao checkedDao;
+        private UncheckedJspUserDao uncheckedDao;
+
+        private interface Loader {
+            void load(JspUser entity, String joinEntityPropName, Collection<String> joinSelectPropNames) throws Exception;
+
+            void load(Collection<JspUser> entities, String joinEntityPropName, Collection<String> joinSelectPropNames) throws Exception;
+
+            void load(JspUser entity, Class<?> joinEntityClass, Collection<String> joinSelectPropNames) throws Exception;
+
+            void load(Collection<JspUser> entities, Class<?> joinEntityClass, Collection<String> joinSelectPropNames) throws Exception;
+
+            void loadIfAbsent(JspUser entity, String joinEntityPropName, Collection<String> joinSelectPropNames) throws Exception;
+
+            void loadIfAbsent(Collection<JspUser> entities, String joinEntityPropName, Collection<String> joinSelectPropNames) throws Exception;
+
+            void loadIfAbsent(JspUser entity, Class<?> joinEntityClass, Collection<String> joinSelectPropNames) throws Exception;
+
+            void loadIfAbsent(Collection<JspUser> entities, Class<?> joinEntityClass, Collection<String> joinSelectPropNames) throws Exception;
+        }
+
+        @BeforeAll
+        void initJspDb() throws SQLException {
+            jspDs = new JdbcDataSource();
+            jspDs.setURL("jdbc:h2:mem:join_select_prop_names_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1");
+
+            try (Connection conn = jspDs.getConnection();
+                 Statement st = conn.createStatement()) {
+                st.execute("CREATE TABLE jsp_user (id BIGINT PRIMARY KEY, name VARCHAR(64))");
+                st.execute("CREATE TABLE jsp_order (id BIGINT PRIMARY KEY, user_id BIGINT, amount DOUBLE, note VARCHAR(64))");
+                st.execute("CREATE TABLE jsp_role (id BIGINT PRIMARY KEY, name VARCHAR(64), note VARCHAR(64))");
+                st.execute("CREATE TABLE jsp_user_role_link (user_id BIGINT, role_id BIGINT)");
+
+                st.execute("INSERT INTO jsp_user (id, name) VALUES (1, 'u1'), (2, 'u2'), (3, 'u3')");
+                st.execute("INSERT INTO jsp_order (id, user_id, amount, note) VALUES (10, 1, 1.5, 'a'), (11, 1, 2.5, 'b'), (20, 2, 3.5, 'c')");
+                st.execute("INSERT INTO jsp_role (id, name, note) VALUES (100, 'admin', 'x'), (101, 'dev', 'y')");
+                st.execute("INSERT INTO jsp_user_role_link (user_id, role_id) VALUES (1, 100), (1, 101), (2, 101)");
+            }
+
+            checkedDao = JdbcUtil.createDao(JspUserDao.class, jspDs);
+            uncheckedDao = JdbcUtil.createDao(UncheckedJspUserDao.class, jspDs);
+        }
+
+        @AfterAll
+        void shutdownJspDb() throws SQLException {
+            try (Connection conn = jspDs.getConnection();
+                 Statement st = conn.createStatement()) {
+                st.execute("SHUTDOWN");
+            }
+        }
+
+        private List<Loader> loaders() {
+            final Loader checked = new Loader() {
+                @Override
+                public void load(final JspUser entity, final String name, final Collection<String> select) throws Exception {
+                    checkedDao.loadJoinEntities(entity, name, select);
+                }
+
+                @Override
+                public void load(final Collection<JspUser> entities, final String name, final Collection<String> select) throws Exception {
+                    checkedDao.loadJoinEntities(entities, name, select);
+                }
+
+                @Override
+                public void load(final JspUser entity, final Class<?> cls, final Collection<String> select) throws Exception {
+                    checkedDao.loadJoinEntities(entity, cls, select);
+                }
+
+                @Override
+                public void load(final Collection<JspUser> entities, final Class<?> cls, final Collection<String> select) throws Exception {
+                    checkedDao.loadJoinEntities(entities, cls, select);
+                }
+
+                @Override
+                public void loadIfAbsent(final JspUser entity, final String name, final Collection<String> select) throws Exception {
+                    checkedDao.loadJoinEntitiesIfAbsent(entity, name, select);
+                }
+
+                @Override
+                public void loadIfAbsent(final Collection<JspUser> entities, final String name, final Collection<String> select) throws Exception {
+                    checkedDao.loadJoinEntitiesIfAbsent(entities, name, select);
+                }
+
+                @Override
+                public void loadIfAbsent(final JspUser entity, final Class<?> cls, final Collection<String> select) throws Exception {
+                    checkedDao.loadJoinEntitiesIfAbsent(entity, cls, select);
+                }
+
+                @Override
+                public void loadIfAbsent(final Collection<JspUser> entities, final Class<?> cls, final Collection<String> select) throws Exception {
+                    checkedDao.loadJoinEntitiesIfAbsent(entities, cls, select);
+                }
+            };
+
+            final Loader unchecked = new Loader() {
+                @Override
+                public void load(final JspUser entity, final String name, final Collection<String> select) {
+                    uncheckedDao.loadJoinEntities(entity, name, select);
+                }
+
+                @Override
+                public void load(final Collection<JspUser> entities, final String name, final Collection<String> select) {
+                    uncheckedDao.loadJoinEntities(entities, name, select);
+                }
+
+                @Override
+                public void load(final JspUser entity, final Class<?> cls, final Collection<String> select) {
+                    uncheckedDao.loadJoinEntities(entity, cls, select);
+                }
+
+                @Override
+                public void load(final Collection<JspUser> entities, final Class<?> cls, final Collection<String> select) {
+                    uncheckedDao.loadJoinEntities(entities, cls, select);
+                }
+
+                @Override
+                public void loadIfAbsent(final JspUser entity, final String name, final Collection<String> select) {
+                    uncheckedDao.loadJoinEntitiesIfAbsent(entity, name, select);
+                }
+
+                @Override
+                public void loadIfAbsent(final Collection<JspUser> entities, final String name, final Collection<String> select) {
+                    uncheckedDao.loadJoinEntitiesIfAbsent(entities, name, select);
+                }
+
+                @Override
+                public void loadIfAbsent(final JspUser entity, final Class<?> cls, final Collection<String> select) {
+                    uncheckedDao.loadJoinEntitiesIfAbsent(entity, cls, select);
+                }
+
+                @Override
+                public void loadIfAbsent(final Collection<JspUser> entities, final Class<?> cls, final Collection<String> select) {
+                    uncheckedDao.loadJoinEntitiesIfAbsent(entities, cls, select);
+                }
+            };
+
+            return List.of(checked, unchecked);
+        }
+
+        private void assertOrdersWithAmountAndKeyOnly(final JspUser user, final int expectedCount) {
+            assertNotNull(user.getOrders(), "orders of user " + user.getId());
+            assertEquals(expectedCount, user.getOrders().size(), "orders of user " + user.getId());
+
+            for (final JspOrder order : user.getOrders()) {
+                assertEquals(user.getId(), order.getUserId(), "the referenced join key is selected with a partial selection");
+                assertNotNull(order.getAmount());
+                assertNull(order.getId(), "no other column is added to the selection");
+                assertNull(order.getNote(), "no other column is added to the selection");
+            }
+        }
+
+        private void assertRolesWithNameAndKeyOnly(final JspUser user, final int expectedCount) {
+            assertNotNull(user.getRoles(), "roles of user " + user.getId());
+            assertEquals(expectedCount, user.getRoles().size(), "roles of user " + user.getId());
+
+            for (final JspRole role : user.getRoles()) {
+                assertNotNull(role.getId(), "the referenced join key is selected with a partial selection");
+                assertNotNull(role.getName());
+                assertNull(role.getNote(), "no other column is added to the selection");
+            }
+        }
+
+        private String selectList(final String sql) {
+            return sql.substring("SELECT ".length(), sql.indexOf(" FROM "));
+        }
+
+        private int selectedColumnCount(final String sql, final String columnName) {
+            int count = 0;
+
+            for (final String item : selectList(sql).split(",")) {
+                final String column = item.trim().split(" ")[0];
+
+                if (column.equalsIgnoreCase(columnName)) {
+                    count++;
+                }
+            }
+
+            return count;
+        }
+
+        private void assertBlankNameRejected(final Collection<String> select, final Executable call) {
+            final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, call);
+            assertEquals(BLANK_NAME_MESSAGE + select, e.getMessage());
+        }
+
+        @Test
+        void oneParent_partialSelectionPopulatesReferencedKey_oneToMany() throws Exception {
+            final List<String> select = List.of("amount");
+
+            for (final Loader loader : loaders()) {
+                final JspUser byEntity = new JspUser(1L);
+                loader.load(byEntity, "orders", select);
+                assertOrdersWithAmountAndKeyOnly(byEntity, 2);
+
+                final JspUser byCollection = new JspUser(1L);
+                loader.load(List.of(byCollection), "orders", select);
+                assertOrdersWithAmountAndKeyOnly(byCollection, 2);
+
+                final JspUser byClass = new JspUser(1L);
+                loader.load(byClass, JspOrder.class, select);
+                assertOrdersWithAmountAndKeyOnly(byClass, 2);
+
+                final JspUser byClassAndCollection = new JspUser(2L);
+                loader.load(List.of(byClassAndCollection), JspOrder.class, select);
+                assertOrdersWithAmountAndKeyOnly(byClassAndCollection, 1);
+            }
+        }
+
+        @Test
+        void joinProjectionsRejectDatabaseCommentsBeforeReplacingAssociations() {
+            final List<String> select = List.of("id // note");
+            for (final Loader loader : loaders()) {
+                final JspUser one = new JspUser(1L);
+                final JspUser two = new JspUser(2L);
+                assertThrows(IllegalArgumentException.class, () -> loader.load(one, "orders", select));
+                assertThrows(IllegalArgumentException.class, () -> loader.load(List.of(one), JspOrder.class, select));
+                assertThrows(IllegalArgumentException.class, () -> loader.load(List.of(one, two), "roles", select));
+                assertNull(one.getOrders());
+                assertNull(one.getRoles());
+                assertNull(two.getRoles());
+            }
+        }
+
+        @Test
+        void joinProjectionsPreserveQuotedCommentMarkersAndH2Backslashes() throws Exception {
+            final List<String> select = List.of("E'//dir\\' AS note", "id");
+            for (final Loader loader : loaders()) {
+                final JspUser one = new JspUser(1L);
+                final JspUser two = new JspUser(2L);
+                loader.load(one, "orders", select);
+                assertEquals(2, one.getOrders().size());
+                assertEquals("//dir\\", one.getOrders().getFirst().getNote());
+                loader.load(List.of(one, two), "roles", select);
+                assertEquals(2, one.getRoles().size());
+                assertEquals(101L, two.getRoles().getFirst().getId());
+                assertEquals("//dir\\", two.getRoles().getFirst().getNote());
+                assertEquals("E'//dir\\' AS note", select.getFirst());
+            }
+        }
+
+        @Test
+        void twoParents_partialSelectionPopulatesReferencedKey_oneToMany() throws Exception {
+            for (final Loader loader : loaders()) {
+                final JspUser user1 = new JspUser(1L);
+                final JspUser user2 = new JspUser(2L);
+
+                loader.load(List.of(user1, user2), "orders", List.of("amount"));
+
+                assertOrdersWithAmountAndKeyOnly(user1, 2);
+                assertOrdersWithAmountAndKeyOnly(user2, 1);
+            }
+        }
+
+        @Test
+        void ifAbsent_oneOfTwoParentsAbsentPopulatesReferencedKey() throws Exception {
+            final List<String> select = List.of("amount");
+
+            for (final Loader loader : loaders()) {
+                final JspUser loaded = new JspUser(1L);
+                final List<JspOrder> alreadySet = new ArrayList<>();
+                loaded.setOrders(alreadySet);
+                final JspUser absent = new JspUser(2L);
+
+                loader.loadIfAbsent(List.of(loaded, absent), "orders", select);
+
+                assertSame(alreadySet, loaded.getOrders(), "a property that is set is left alone");
+                assertTrue(alreadySet.isEmpty());
+                assertOrdersWithAmountAndKeyOnly(absent, 1);
+
+                final JspUser absentAlone = new JspUser(1L);
+                loader.loadIfAbsent(absentAlone, "orders", select);
+                assertOrdersWithAmountAndKeyOnly(absentAlone, 2);
+
+                final JspUser absentByClass = new JspUser(1L);
+                absentByClass.setRoles(new ArrayList<>());
+                loader.loadIfAbsent(List.of(absentByClass), JspOrder.class, select);
+                assertOrdersWithAmountAndKeyOnly(absentByClass, 2);
+
+                final JspUser bothAbsent1 = new JspUser(1L);
+                final JspUser bothAbsent2 = new JspUser(2L);
+                loader.loadIfAbsent(List.of(bothAbsent1, bothAbsent2), "orders", select);
+                assertOrdersWithAmountAndKeyOnly(bothAbsent1, 2);
+                assertOrdersWithAmountAndKeyOnly(bothAbsent2, 1);
+            }
+        }
+
+        @Test
+        void partialSelectionPopulatesReferencedKey_manyToMany() throws Exception {
+            final List<String> select = List.of("name");
+
+            for (final Loader loader : loaders()) {
+                final JspUser one = new JspUser(1L);
+                loader.load(one, "roles", select);
+                assertRolesWithNameAndKeyOnly(one, 2);
+
+                final JspUser oneInCollection = new JspUser(2L);
+                loader.load(List.of(oneInCollection), "roles", select);
+                assertRolesWithNameAndKeyOnly(oneInCollection, 1);
+
+                final JspUser user1 = new JspUser(1L);
+                final JspUser user2 = new JspUser(2L);
+                final JspUser user3 = new JspUser(3L);
+                loader.load(List.of(user1, user2, user3), JspRole.class, select);
+                assertRolesWithNameAndKeyOnly(user1, 2);
+                assertRolesWithNameAndKeyOnly(user2, 1);
+                assertRolesWithNameAndKeyOnly(user3, 0);
+            }
+        }
+
+        @Test
+        void singleEntitySelectSql_addsOnlyMissingKey() {
+            final JoinInfo ordersJoin = JoinInfo.getPropJoinInfo(JspUserDao.class, JspUser.class, "jsp_user", "orders");
+            final java.util.function.Function<Collection<String>, String> sqlBuilder = ordersJoin.selectSqlPlan(Dsl.PSC)._1;
+
+            final String selectAll = sqlBuilder.apply(null);
+            assertEquals(selectAll, sqlBuilder.apply(List.of()));
+            assertEquals(1, selectedColumnCount(selectAll, "user_id"), selectAll);
+            assertEquals(1, selectedColumnCount(selectAll, "note"), selectAll);
+
+            final String partial = sqlBuilder.apply(List.of("amount"));
+            assertEquals(1, selectedColumnCount(partial, "user_id"), partial);
+            assertEquals(1, selectedColumnCount(partial, "amount"), partial);
+            assertEquals(2, selectList(partial).split(",").length, partial);
+
+            for (final List<String> withKey : List.of(List.of("userId", "amount"), List.of("amount", "user_id"), List.of("amount", "USER_ID"))) {
+                final String sql = sqlBuilder.apply(withKey);
+                assertEquals(1, selectedColumnCount(sql, "user_id"), withKey + ": " + sql);
+                assertEquals(2, selectList(sql).split(",").length, withKey + ": " + sql);
+            }
+
+            assertEquals(partial, ordersJoin.batchSelectSqlPlan(Dsl.PSC)._1.apply(List.of("amount"), 1));
+        }
+
+        @Test
+        void noEntities_blankSelectNameRejected() {
+            for (final Loader loader : loaders()) {
+                for (final Collection<String> select : Arrays.<Collection<String>> asList(List.of(" "), List.of(""), Arrays.asList("amount", null))) {
+                    for (final Collection<JspUser> none : Arrays.<Collection<JspUser>> asList(null, new ArrayList<>())) {
+                        assertBlankNameRejected(select, () -> loader.load(none, JspOrder.class, select));
+                        assertBlankNameRejected(select, () -> loader.load(none, "orders", select));
+                        assertBlankNameRejected(select, () -> loader.loadIfAbsent(none, JspOrder.class, select));
+                        assertBlankNameRejected(select, () -> loader.loadIfAbsent(none, "orders", select));
+                    }
+                }
+            }
+        }
+
+        @Test
+        void ifAbsent_propertyAlreadySet_blankSelectNameRejected() {
+            for (final Loader loader : loaders()) {
+                for (final Collection<String> select : Arrays.<Collection<String>> asList(List.of(" "), Arrays.asList((String) null))) {
+                    final JspUser loaded = new JspUser(1L);
+                    final List<JspOrder> alreadySet = new ArrayList<>();
+                    loaded.setOrders(alreadySet);
+
+                    assertBlankNameRejected(select, () -> loader.loadIfAbsent(loaded, "orders", select));
+                    assertBlankNameRejected(select, () -> loader.loadIfAbsent(List.of(loaded), "orders", select));
+                    assertBlankNameRejected(select, () -> loader.loadIfAbsent(loaded, JspOrder.class, select));
+                    assertBlankNameRejected(select, () -> loader.loadIfAbsent(List.of(loaded), JspOrder.class, select));
+
+                    assertSame(alreadySet, loaded.getOrders());
+                }
+            }
+        }
+
+        @Test
+        void entitiesToLoad_blankSelectNameRejectedBeforeAnyLoad() {
+            final List<String> select = List.of("amount", " ");
+
+            for (final Loader loader : loaders()) {
+                final JspUser user = new JspUser(1L);
+
+                assertBlankNameRejected(select, () -> loader.load(user, JspOrder.class, select));
+                assertBlankNameRejected(select, () -> loader.load(List.of(user), JspOrder.class, select));
+                assertBlankNameRejected(select, () -> loader.load(user, "orders", select));
+                assertBlankNameRejected(select, () -> loader.load(List.of(user), "orders", select));
+                assertBlankNameRejected(select, () -> loader.loadIfAbsent(user, "orders", select));
+                assertBlankNameRejected(select, () -> loader.loadIfAbsent(List.of(user), "orders", select));
+                assertBlankNameRejected(select, () -> loader.loadIfAbsent(user, JspOrder.class, select));
+                assertBlankNameRejected(select, () -> loader.loadIfAbsent(List.of(user), JspOrder.class, select));
+
+                assertNull(user.getOrders(), "nothing was loaded");
+            }
+        }
+
+        @Test
+        void selectAllAndOtherArgumentChecksUnchanged() {
+            for (final Loader loader : loaders()) {
+                for (final Collection<String> selectAll : Arrays.<Collection<String>> asList(null, List.of())) {
+                    assertDoesNotThrow(() -> loader.load(new ArrayList<>(), JspOrder.class, selectAll));
+                    assertDoesNotThrow(() -> loader.loadIfAbsent(new ArrayList<>(), JspOrder.class, selectAll));
+                    assertDoesNotThrow(() -> loader.loadIfAbsent(new ArrayList<>(), "orders", selectAll));
+
+                    final JspUser user = new JspUser(1L);
+                    assertDoesNotThrow(() -> loader.loadIfAbsent(user, "orders", selectAll));
+                    assertEquals(2, user.getOrders().size());
+                    assertEquals(Long.valueOf(1L), user.getOrders().get(0).getUserId());
+                    assertNotNull(user.getOrders().get(0).getNote());
+                }
+
+                assertEquals("'joinEntityClass' cannot be null",
+                        assertThrows(IllegalArgumentException.class, () -> loader.load(new ArrayList<>(), (Class<?>) null, List.of(" "))).getMessage());
+                assertDoesNotThrow(() -> loader.load(new ArrayList<>(), String.class, null));
+                assertDoesNotThrow(() -> loader.loadIfAbsent(new ArrayList<>(), String.class, null));
+                assertTrue(assertThrows(IllegalArgumentException.class, () -> loader.loadIfAbsent(new ArrayList<>(), "noSuchProp", List.of(" "))).getMessage()
+                        .contains("noSuchProp"));
+                assertTrue(assertThrows(IllegalArgumentException.class, () -> loader.loadIfAbsent(new JspUser(1L), "noSuchProp", List.of(" "))).getMessage()
+                        .contains("noSuchProp"));
+            }
+        }
+    }
+
+    // ==================== Routed DataSource Pinning Integration (H2) ====================
+
+    @Table("routed_child_one")
+    public static class RoutedChildOne {
+        private Long parentId;
+        private String label;
+
+        public Long getParentId() {
+            return parentId;
+        }
+
+        public void setParentId(final Long parentId) {
+            this.parentId = parentId;
+        }
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
+
+    @Table("routed_child_two")
+    public static class RoutedChildTwo {
+        private Long parentId;
+        private String detail;
+
+        public Long getParentId() {
+            return parentId;
+        }
+
+        public void setParentId(final Long parentId) {
+            this.parentId = parentId;
+        }
+
+        public String getDetail() {
+            return detail;
+        }
+
+        public void setDetail(final String detail) {
+            this.detail = detail;
+        }
+    }
+
+    @Table("routed_parent")
+    public static class RoutedParent {
+        @Id
+        private Long id;
+        @JoinedBy("id = parentId")
+        private List<RoutedChildOne> ones;
+        @JoinedBy("id = parentId")
+        private List<RoutedChildTwo> twos;
+
+        public RoutedParent() {
+        }
+
+        public RoutedParent(final Long id) {
+            this.id = id;
+        }
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public List<RoutedChildOne> getOnes() {
+            return ones;
+        }
+
+        public void setOnes(final List<RoutedChildOne> ones) {
+            this.ones = ones;
+        }
+
+        public List<RoutedChildTwo> getTwos() {
+            return twos;
+        }
+
+        public void setTwos(final List<RoutedChildTwo> twos) {
+            this.twos = twos;
+        }
+    }
+
+    @Table("routed_twin_child")
+    public static class RoutedTwinChild {
+        private Long primaryParentId;
+        private Long secondaryParentId;
+        private String tag;
+
+        public Long getPrimaryParentId() {
+            return primaryParentId;
+        }
+
+        public void setPrimaryParentId(final Long primaryParentId) {
+            this.primaryParentId = primaryParentId;
+        }
+
+        public Long getSecondaryParentId() {
+            return secondaryParentId;
+        }
+
+        public void setSecondaryParentId(final Long secondaryParentId) {
+            this.secondaryParentId = secondaryParentId;
+        }
+
+        public String getTag() {
+            return tag;
+        }
+
+        public void setTag(final String tag) {
+            this.tag = tag;
+        }
+    }
+
+    @Table("routed_twin_parent")
+    public static class RoutedTwinParent {
+        @Id
+        private Long id;
+        @JoinedBy("id = primaryParentId")
+        private List<RoutedTwinChild> primaryChildren;
+        @JoinedBy("id = secondaryParentId")
+        private List<RoutedTwinChild> secondaryChildren;
+
+        public RoutedTwinParent() {
+        }
+
+        public RoutedTwinParent(final Long id) {
+            this.id = id;
+        }
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public List<RoutedTwinChild> getPrimaryChildren() {
+            return primaryChildren;
+        }
+
+        public void setPrimaryChildren(final List<RoutedTwinChild> primaryChildren) {
+            this.primaryChildren = primaryChildren;
+        }
+
+        public List<RoutedTwinChild> getSecondaryChildren() {
+            return secondaryChildren;
+        }
+
+        public void setSecondaryChildren(final List<RoutedTwinChild> secondaryChildren) {
+            this.secondaryChildren = secondaryChildren;
+        }
+    }
+
+    public interface RoutedParentPlainDao extends Dao<RoutedParent, RoutedParentPlainDao>, JoinEntityHelper<RoutedParent, RoutedParentPlainDao> {
+    }
+
+    public interface RoutingParentDao extends CrudDao<RoutedParent, Long, RoutingParentDao>, JoinEntityHelper<RoutedParent, RoutingParentDao> {
+        AtomicReference<java.util.function.Supplier<DataSource>> NEXT_DS = new AtomicReference<>();
+
+        @Override
+        default DataSource dataSource() {
+            final java.util.function.Supplier<DataSource> supplier = NEXT_DS.get();
+            if (supplier == null) {
+                throw new IllegalStateException("RoutingParentDao.NEXT_DS is not configured");
+            }
+            return supplier.get();
+        }
+
+        @Transactional(propagation = Propagation.REQUIRED)
+        default int runChildrenCleanupAndFailInRequired(final RoutedParent parent) throws SQLException {
+            deleteJoinEntities(parent, List.of("ones", "twos"));
+            throw new IllegalStateException("force rollback in REQUIRED");
+        }
+
+        @Transactional(propagation = Propagation.MANDATORY)
+        default DataSource readDataSourceInMandatory() {
+            return dataSource();
+        }
+
+        @Transactional(propagation = Propagation.NOT_SUPPORTED)
+        default DataSource readDataSourceInNotSupported() {
+            return dataSource();
+        }
+    }
+
+    public interface RoutingCacheableParentDao extends ReadOnlyDao<RoutedParent, RoutingCacheableParentDao> {
+        @Override
+        default DataSource dataSource() {
+            final java.util.function.Supplier<DataSource> supplier = RoutingParentDao.NEXT_DS.get();
+            if (supplier == null) {
+                throw new IllegalStateException("RoutingParentDao.NEXT_DS is not configured");
+            }
+            return supplier.get();
+        }
+
+        @CacheResult(enabled = true)
+        default int cachedDataSourceIdentity() {
+            return System.identityHashCode(dataSource());
+        }
+
+        @RefreshCache
+        default int refreshCacheDataSourceIdentity() {
+            return System.identityHashCode(dataSource());
+        }
+    }
+
+    public interface RoutingCrudParentDao
+            extends CrudDao<RoutedParent, Long, RoutingCrudParentDao>, CrudJoinEntityHelper<RoutedParent, Long, RoutingCrudParentDao> {
+        @Override
+        default DataSource dataSource() {
+            final java.util.function.Supplier<DataSource> supplier = RoutingParentDao.NEXT_DS.get();
+            if (supplier == null) {
+                throw new IllegalStateException("RoutingParentDao.NEXT_DS is not configured");
+            }
+            return supplier.get();
+        }
+    }
+
+    public interface CapturingRoutingParentDao extends RoutingCrudParentDao {
+        @Override
+        default Stream<RoutedParent> stream(final Collection<String> selectPropNames, final Condition cond) {
+            // Capture the target immediately, while leaving the actual SELECT lazy.
+            return JdbcUtil.createDao(RoutedParentPlainDao.class, dataSource()).stream(selectPropNames, cond);
+        }
+    }
+
+    public interface PagedRoutingParentDao extends RoutingCrudParentDao {
+        @Override
+        default Stream<RoutedParent> stream(final Collection<String> selectPropNames, final Condition cond) {
+            return Stream.of(0, JdbcUtil.DEFAULT_BATCH_SIZE).flatmap(offset -> {
+                try {
+                    return list(selectPropNames, Criteria.builder().where(cond).orderBy("id").limit(JdbcUtil.DEFAULT_BATCH_SIZE, offset).build());
+                } catch (final SQLException e) {
+                    throw new UncheckedSQLException(e);
+                }
+            });
+        }
+    }
+
+    public interface RoutingUncheckedCrudParentDao extends UncheckedCrudDao<RoutedParent, Long, RoutingUncheckedCrudParentDao>,
+            UncheckedCrudJoinEntityHelper<RoutedParent, Long, RoutingUncheckedCrudParentDao> {
+        @Override
+        default DataSource dataSource() {
+            final java.util.function.Supplier<DataSource> supplier = RoutingParentDao.NEXT_DS.get();
+            if (supplier == null) {
+                throw new IllegalStateException("RoutingParentDao.NEXT_DS is not configured");
+            }
+            return supplier.get();
+        }
+    }
+
+    public interface RoutingTwinParentDao
+            extends CrudDao<RoutedTwinParent, Long, RoutingTwinParentDao>, CrudJoinEntityHelper<RoutedTwinParent, Long, RoutingTwinParentDao> {
+        @Override
+        default DataSource dataSource() {
+            final java.util.function.Supplier<DataSource> supplier = RoutingParentDao.NEXT_DS.get();
+            if (supplier == null) {
+                throw new IllegalStateException("RoutingParentDao.NEXT_DS is not configured");
+            }
+            return supplier.get();
+        }
+    }
+
+    public interface RoutingUncheckedTwinParentDao extends UncheckedCrudDao<RoutedTwinParent, Long, RoutingUncheckedTwinParentDao>,
+            UncheckedCrudJoinEntityHelper<RoutedTwinParent, Long, RoutingUncheckedTwinParentDao> {
+        @Override
+        default DataSource dataSource() {
+            final java.util.function.Supplier<DataSource> supplier = RoutingParentDao.NEXT_DS.get();
+            if (supplier == null) {
+                throw new IllegalStateException("RoutingParentDao.NEXT_DS is not configured");
+            }
+            return supplier.get();
+        }
+    }
+
+    @Nested
+    class RoutedDataSourcePinningIntegrationTests {
+
+        @Test
+        public void testExecutorJoinDeletesAndLoadsStayPinnedToActiveTransactionDataSource() throws SQLException {
+            final JdbcDataSource dsA = new JdbcDataSource();
+            dsA.setURL("jdbc:h2:mem:join_route_a_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+            final JdbcDataSource dsB = new JdbcDataSource();
+            dsB.setURL("jdbc:h2:mem:join_route_b_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+
+            try (Connection connA = dsA.getConnection();
+                 Connection connB = dsB.getConnection()) {
+                for (final Connection c : List.of(connA, connB)) {
+                    JdbcUtil.executeUpdate(c, "CREATE TABLE routed_parent (id BIGINT PRIMARY KEY)");
+                    JdbcUtil.executeUpdate(c, "CREATE TABLE routed_child_one (parent_id BIGINT, label VARCHAR(64))");
+                    JdbcUtil.executeUpdate(c, "CREATE TABLE routed_child_two (parent_id BIGINT, detail VARCHAR(64))");
+                    JdbcUtil.executeUpdate(c, "INSERT INTO routed_parent VALUES (1)");
+                    JdbcUtil.executeUpdate(c, "INSERT INTO routed_child_one VALUES (1, 'one')");
+                    JdbcUtil.executeUpdate(c, "INSERT INTO routed_child_two VALUES (1, 'two')");
+                }
+
+                final RoutingParentDao dao = JdbcUtil.createDao(RoutingParentDao.class, dsA);
+                final Executor forbiddenExecutor = cmd -> {
+                    throw new AssertionError("Executor must not be used inside an active transaction");
+                };
+
+                try {
+                    final AtomicInteger routeCalls = new AtomicInteger();
+                    RoutingParentDao.NEXT_DS.set(() -> routeCalls.getAndIncrement() == 0 ? dsA : dsB);
+                    try (SqlTransaction txA = JdbcUtil.beginTransaction(dsA)) {
+                        final RoutedParent p = new RoutedParent(1L);
+                        assertEquals(2, dao.deleteJoinEntities(p, List.of("ones", "twos"), forbiddenExecutor));
+                        assertEquals(1, routeCalls.get(), "dataSource() must be resolved only once");
+                        txA.rollback();
+                    }
+                    assertEquals(1, JdbcUtil.prepareQuery(connA, "SELECT COUNT(*) FROM routed_child_one").queryForInt().orElseZero(),
+                            "rolling back DB A must undo DB A's deletes");
+                    assertEquals(1, JdbcUtil.prepareQuery(connA, "SELECT COUNT(*) FROM routed_child_two").queryForInt().orElseZero());
+                    assertEquals(1, JdbcUtil.prepareQuery(connB, "SELECT COUNT(*) FROM routed_child_one").queryForInt().orElseZero(),
+                            "DB B must remain untouched");
+                    assertEquals(1, JdbcUtil.prepareQuery(connB, "SELECT COUNT(*) FROM routed_child_two").queryForInt().orElseZero());
+
+                    routeCalls.set(0);
+                    try (SqlTransaction txA = JdbcUtil.beginTransaction(dsA)) {
+                        assertEquals(1, dao.deleteJoinEntities(new RoutedParent(1L), List.of("ones"), forbiddenExecutor));
+                        assertEquals(1, routeCalls.get());
+                        txA.rollback();
+                    }
+                    assertEquals(1, JdbcUtil.prepareQuery(connA, "SELECT COUNT(*) FROM routed_child_one").queryForInt().orElseZero());
+                    assertEquals(1, JdbcUtil.prepareQuery(connB, "SELECT COUNT(*) FROM routed_child_one").queryForInt().orElseZero());
+
+                    routeCalls.set(0);
+                    try (SqlTransaction txA = JdbcUtil.beginTransaction(dsA)) {
+                        assertEquals(2, dao.deleteJoinEntities(List.of(new RoutedParent(1L)), List.of("ones", "twos"), forbiddenExecutor));
+                        assertEquals(1, routeCalls.get());
+                        txA.rollback();
+                    }
+                    assertEquals(1, JdbcUtil.prepareQuery(connA, "SELECT COUNT(*) FROM routed_child_one").queryForInt().orElseZero());
+                    assertEquals(1, JdbcUtil.prepareQuery(connA, "SELECT COUNT(*) FROM routed_child_two").queryForInt().orElseZero());
+                    assertEquals(1, JdbcUtil.prepareQuery(connB, "SELECT COUNT(*) FROM routed_child_one").queryForInt().orElseZero());
+                    assertEquals(1, JdbcUtil.prepareQuery(connB, "SELECT COUNT(*) FROM routed_child_two").queryForInt().orElseZero());
+
+                    routeCalls.set(0);
+                    try (SqlTransaction txA = JdbcUtil.beginTransaction(dsA)) {
+                        JdbcUtil.executeUpdate(dsA, "INSERT INTO routed_child_one VALUES (1, 'uncommitted-A')");
+                        final RoutedParent p = new RoutedParent(1L);
+                        dao.loadJoinEntities(p, List.of("ones", "twos"), forbiddenExecutor);
+                        assertEquals(1, routeCalls.get());
+                        assertEquals(2, p.getOnes().size(), "must read uncommitted rows from DB A instead of routing to DB B");
+                        assertEquals(1, p.getTwos().size());
+                        txA.rollback();
+                    }
+                } finally {
+                    RoutingParentDao.NEXT_DS.set(null);
+                }
+            }
+        }
+
+        @Test
+        public void testRoutedJoinAndTransactionalOpsStayPinnedWithActiveDaoCacheScope() throws SQLException {
+            final JdbcDataSource dsA = new JdbcDataSource();
+            dsA.setURL("jdbc:h2:mem:join_cache_route_a_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+            final JdbcDataSource dsB = new JdbcDataSource();
+            dsB.setURL("jdbc:h2:mem:join_cache_route_b_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+
+            try (Connection connA = dsA.getConnection();
+                 Connection connB = dsB.getConnection()) {
+                for (final Connection c : List.of(connA, connB)) {
+                    JdbcUtil.executeUpdate(c, "CREATE TABLE routed_parent (id BIGINT PRIMARY KEY)");
+                    JdbcUtil.executeUpdate(c, "CREATE TABLE routed_child_one (parent_id BIGINT, label VARCHAR(64))");
+                    JdbcUtil.executeUpdate(c, "CREATE TABLE routed_child_two (parent_id BIGINT, detail VARCHAR(64))");
+                    JdbcUtil.executeUpdate(c, "INSERT INTO routed_parent VALUES (1)");
+                    JdbcUtil.executeUpdate(c, "INSERT INTO routed_child_one VALUES (1, 'one')");
+                    JdbcUtil.executeUpdate(c, "INSERT INTO routed_child_two VALUES (1, 'two')");
+                }
+
+                final RoutingParentDao dao = JdbcUtil.createDao(RoutingParentDao.class, dsA);
+                final RoutingCacheableParentDao cacheableDao = JdbcUtil.createDao(RoutingCacheableParentDao.class, dsA,
+                        JdbcUtil.DaoCreationOptions.builder().cache(Jdbc.DaoCache.createByMap()).build());
+                final Executor forbiddenExecutor = cmd -> {
+                    throw new AssertionError("Executor must not be used inside an active transaction");
+                };
+
+                try {
+                    final AtomicInteger routeCalls = new AtomicInteger();
+                    RoutingParentDao.NEXT_DS.set(() -> routeCalls.getAndIncrement() == 0 ? dsA : dsB);
+
+                    // 1) Active openDaoCacheScope() + executor join delete inside DB A's transaction
+                    try (JdbcUtil.DaoCacheScope ignoredCache = JdbcUtil.openDaoCacheScope();
+                         SqlTransaction txA = JdbcUtil.beginTransaction(dsA)) {
+                        final RoutedParent p = new RoutedParent(1L);
+                        assertEquals(2, dao.deleteJoinEntities(p, List.of("ones", "twos"), forbiddenExecutor));
+                        assertEquals(1, routeCalls.get(), "dataSource() must be resolved once even with openDaoCacheScope()");
+                        txA.rollback();
+                    }
+                    assertEquals(1, JdbcUtil.prepareQuery(connA, "SELECT COUNT(*) FROM routed_child_one").queryForInt().orElseZero());
+                    assertEquals(1, JdbcUtil.prepareQuery(connA, "SELECT COUNT(*) FROM routed_child_two").queryForInt().orElseZero());
+                    assertEquals(1, JdbcUtil.prepareQuery(connB, "SELECT COUNT(*) FROM routed_child_one").queryForInt().orElseZero(),
+                            "rolling back DB A must leave DB B untouched");
+                    assertEquals(1, JdbcUtil.prepareQuery(connB, "SELECT COUNT(*) FROM routed_child_two").queryForInt().orElseZero(),
+                            "rolling back DB A must leave DB B untouched");
+
+                    // 2) Active openDaoCacheScope() + executor join load inside DB A's transaction
+                    routeCalls.set(0);
+                    try (JdbcUtil.DaoCacheScope ignoredCache = JdbcUtil.openDaoCacheScope();
+                         SqlTransaction txA = JdbcUtil.beginTransaction(dsA)) {
+                        JdbcUtil.executeUpdate(dsA, "INSERT INTO routed_child_one VALUES (1, 'uncommitted-A')");
+                        JdbcUtil.executeUpdate(dsA, "INSERT INTO routed_child_two VALUES (1, 'uncommitted-A-2')");
+                        final RoutedParent p = new RoutedParent(1L);
+                        dao.loadJoinEntities(p, List.of("ones", "twos"), forbiddenExecutor);
+                        assertEquals(1, routeCalls.get());
+                        assertEquals(2, p.getOnes().size(), "join read with active cache scope must see uncommitted rows in DB A");
+                        assertEquals(2, p.getTwos().size(), "join read with active cache scope must see uncommitted rows in DB A");
+                        txA.rollback();
+                    }
+
+                    // 3) Sequential multi-prop join load (both without and with openDaoCacheScope())
+                    for (final boolean withCacheScope : new boolean[] { false, true }) {
+                        routeCalls.set(0);
+                        try (JdbcUtil.DaoCacheScope ignoredCache = withCacheScope ? JdbcUtil.openDaoCacheScope() : null;
+                             SqlTransaction txA = JdbcUtil.beginTransaction(dsA)) {
+                            JdbcUtil.executeUpdate(dsA, "INSERT INTO routed_child_one VALUES (1, 'seq-A-1')");
+                            JdbcUtil.executeUpdate(dsA, "INSERT INTO routed_child_two VALUES (1, 'seq-A-2')");
+                            final RoutedParent p = new RoutedParent(1L);
+                            dao.loadJoinEntities(p, List.of("ones", "twos"));
+                            assertEquals(1, routeCalls.get(), "sequential multi-prop load must resolve dataSource() once (cacheScope=" + withCacheScope + ")");
+                            assertEquals(2, p.getOnes().size());
+                            assertEquals(2, p.getTwos().size());
+                            txA.rollback();
+                        }
+                    }
+
+                    // 4) @RefreshCache and @CacheResult(enabled = true) on a Cacheable DAO pin the resolved DataSource across the body.
+                    routeCalls.set(0);
+                    try (SqlTransaction txA = JdbcUtil.beginTransaction(dsA)) {
+                        assertEquals(System.identityHashCode(dsA), cacheableDao.refreshCacheDataSourceIdentity());
+                        assertEquals(1, routeCalls.get(), "@RefreshCache must pin its resolved DataSource");
+                        txA.rollback();
+                    }
+
+                    routeCalls.set(0);
+                    assertEquals(System.identityHashCode(dsA), cacheableDao.cachedDataSourceIdentity());
+                    assertEquals(1, routeCalls.get(), "@CacheResult must pin its resolved DataSource");
+
+                    // 5) @Transactional(REQUIRED / MANDATORY / NOT_SUPPORTED) pins the resolved DataSource across its body.
+                    routeCalls.set(0);
+                    assertThrows(IllegalStateException.class, () -> dao.runChildrenCleanupAndFailInRequired(new RoutedParent(1L)));
+                    assertEquals(1, routeCalls.get(), "@Transactional(REQUIRED) must pin its resolved DataSource");
+                    assertEquals(1, JdbcUtil.prepareQuery(connA, "SELECT COUNT(*) FROM routed_child_one").queryForInt().orElseZero());
+                    assertEquals(1, JdbcUtil.prepareQuery(connB, "SELECT COUNT(*) FROM routed_child_one").queryForInt().orElseZero(),
+                            "rolling back REQUIRED on DB A must leave DB B untouched");
+
+                    routeCalls.set(0);
+                    try (SqlTransaction txA = JdbcUtil.beginTransaction(dsA)) {
+                        assertSame(dsA, dao.readDataSourceInMandatory());
+                        assertEquals(1, routeCalls.get());
+                        routeCalls.set(0);
+                        assertSame(dsA, dao.readDataSourceInNotSupported());
+                        assertEquals(1, routeCalls.get());
+                        txA.rollback();
+                    }
+                } finally {
+                    RoutingParentDao.NEXT_DS.set(null);
+                }
+            }
+        }
+
+        @Test
+        public void testRoutedDataSourcePinnedAcrossIfAbsentJoinLoaderAndParentReads() throws SQLException {
+            final JdbcDataSource dsA = new JdbcDataSource();
+            dsA.setURL("jdbc:h2:mem:pin_all_reads_a_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+            final JdbcDataSource dsB = new JdbcDataSource();
+            dsB.setURL("jdbc:h2:mem:pin_all_reads_b_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+
+            try (Connection connA = dsA.getConnection();
+                 Connection connB = dsB.getConnection()) {
+                for (final Connection c : List.of(connA, connB)) {
+                    final String tag = c == connA ? "from-A" : "from-B";
+                    JdbcUtil.executeUpdate(c, "CREATE TABLE routed_parent (id BIGINT PRIMARY KEY)");
+                    JdbcUtil.executeUpdate(c, "CREATE TABLE routed_child_one (parent_id BIGINT, label VARCHAR(64))");
+                    JdbcUtil.executeUpdate(c, "CREATE TABLE routed_child_two (parent_id BIGINT, detail VARCHAR(64))");
+                    JdbcUtil.executeUpdate(c, "INSERT INTO routed_parent VALUES (1)");
+                    JdbcUtil.executeUpdate(c, "INSERT INTO routed_parent VALUES (2)");
+                    JdbcUtil.executeUpdate(c, "INSERT INTO routed_child_one VALUES (1, '" + tag + "')");
+                    JdbcUtil.executeUpdate(c, "INSERT INTO routed_child_one VALUES (2, '" + tag + "')");
+                    JdbcUtil.executeUpdate(c, "INSERT INTO routed_child_two VALUES (1, '" + tag + "')");
+                    JdbcUtil.executeUpdate(c, "INSERT INTO routed_child_two VALUES (2, '" + tag + "')");
+
+                    JdbcUtil.executeUpdate(c, "CREATE TABLE routed_twin_parent (id BIGINT PRIMARY KEY)");
+                    JdbcUtil.executeUpdate(c, "CREATE TABLE routed_twin_child (primary_parent_id BIGINT, secondary_parent_id BIGINT, tag VARCHAR(64))");
+                    JdbcUtil.executeUpdate(c, "INSERT INTO routed_twin_parent VALUES (1)");
+                    JdbcUtil.executeUpdate(c, "INSERT INTO routed_twin_child VALUES (1, 1, '" + tag + "')");
+                }
+
+                final RoutingCrudParentDao checkedDao = JdbcUtil.createDao(RoutingCrudParentDao.class, dsA);
+                final RoutingUncheckedCrudParentDao uncheckedDao = JdbcUtil.createDao(RoutingUncheckedCrudParentDao.class, dsA);
+                final RoutingTwinParentDao checkedTwinDao = JdbcUtil.createDao(RoutingTwinParentDao.class, dsA);
+                final RoutingUncheckedTwinParentDao uncheckedTwinDao = JdbcUtil.createDao(RoutingUncheckedTwinParentDao.class, dsA);
+
+                try {
+                    final AtomicInteger routeCalls = new AtomicInteger();
+                    RoutingParentDao.NEXT_DS.set(() -> routeCalls.getAndIncrement() == 0 ? dsA : dsB);
+
+                    // 1) Both loadJoinEntitiesIfAbsent(..., Class<?>, Collection<String>) overloads (checked & unchecked).
+                    for (final JoinEntityReadOps<RoutedTwinParent, ?> twinDao : List.<JoinEntityReadOps<RoutedTwinParent, ?>> of(checkedTwinDao,
+                            uncheckedTwinDao)) {
+                        routeCalls.set(0);
+                        final RoutedTwinParent singleAbsent = new RoutedTwinParent(1L);
+                        twinDao.loadJoinEntitiesIfAbsent(singleAbsent, RoutedTwinChild.class, null);
+                        assertEquals(1, routeCalls.get());
+                        assertEquals("from-A", singleAbsent.getPrimaryChildren().getFirst().getTag());
+                        assertEquals("from-A", singleAbsent.getSecondaryChildren().getFirst().getTag());
+
+                        routeCalls.set(0);
+                        twinDao.loadJoinEntitiesIfAbsent(singleAbsent, RoutedTwinChild.class, null);
+                        assertEquals(0, routeCalls.get(), "already-populated single entity must not call dataSource()");
+
+                        routeCalls.set(0);
+                        final RoutedTwinParent singleOneAbsent = new RoutedTwinParent(1L);
+                        final List<RoutedTwinChild> existingPrimary = List.of();
+                        singleOneAbsent.setPrimaryChildren(existingPrimary);
+                        twinDao.loadJoinEntitiesIfAbsent(singleOneAbsent, RoutedTwinChild.class, null);
+                        assertEquals(1, routeCalls.get());
+                        assertSame(existingPrimary, singleOneAbsent.getPrimaryChildren());
+                        assertEquals("from-A", singleOneAbsent.getSecondaryChildren().getFirst().getTag());
+
+                        routeCalls.set(0);
+                        final RoutedTwinParent colAbsent = new RoutedTwinParent(1L);
+                        twinDao.loadJoinEntitiesIfAbsent(List.of(colAbsent), RoutedTwinChild.class, null);
+                        assertEquals(1, routeCalls.get());
+                        assertEquals("from-A", colAbsent.getPrimaryChildren().getFirst().getTag());
+                        assertEquals("from-A", colAbsent.getSecondaryChildren().getFirst().getTag());
+
+                        routeCalls.set(0);
+                        twinDao.loadJoinEntitiesIfAbsent(List.of(colAbsent), RoutedTwinChild.class, null);
+                        assertEquals(0, routeCalls.get(), "already-populated collection must not call dataSource()");
+
+                        routeCalls.set(0);
+                        final RoutedTwinParent colOneAbsent = new RoutedTwinParent(1L);
+                        final List<RoutedTwinChild> existingColPrimary = List.of();
+                        colOneAbsent.setPrimaryChildren(existingColPrimary);
+                        twinDao.loadJoinEntitiesIfAbsent(List.of(colAbsent, colOneAbsent), RoutedTwinChild.class, null);
+                        assertEquals(1, routeCalls.get());
+                        assertSame(existingColPrimary, colOneAbsent.getPrimaryChildren());
+                        assertEquals("from-A", colOneAbsent.getSecondaryChildren().getFirst().getTag());
+
+                        // Single-pass key validation: already-populated entity with null key skips key check,
+                        // whereas a missing property with a null key rejects up front without touching dataSource().
+                        routeCalls.set(0);
+                        final RoutedTwinParent populatedNullKey = new RoutedTwinParent(null);
+                        populatedNullKey.setPrimaryChildren(List.of());
+                        populatedNullKey.setSecondaryChildren(List.of());
+                        twinDao.loadJoinEntitiesIfAbsent(populatedNullKey, RoutedTwinChild.class, null);
+                        twinDao.loadJoinEntitiesIfAbsent(List.of(populatedNullKey), RoutedTwinChild.class, null);
+                        assertEquals(0, routeCalls.get());
+
+                        final RoutedTwinParent missingNullKey = new RoutedTwinParent(null);
+                        missingNullKey.setPrimaryChildren(List.of());
+                        assertThrows(IllegalArgumentException.class, () -> twinDao.loadJoinEntitiesIfAbsent(missingNullKey, RoutedTwinChild.class, null));
+                        assertThrows(IllegalArgumentException.class,
+                                () -> twinDao.loadJoinEntitiesIfAbsent(List.of(missingNullKey), RoutedTwinChild.class, null));
+                        assertEquals(0, routeCalls.get());
+                    }
+
+                    // 2) Collection overloads, JoinLoader multi-class / multi-batch loops, & parent+join reads (checked & unchecked).
+                    for (final CrudJoinEntityReadOps<RoutedParent, Long, ?> dao : List.<CrudJoinEntityReadOps<RoutedParent, Long, ?>> of(checkedDao,
+                            uncheckedDao)) {
+                        routeCalls.set(0);
+                        final List<RoutedParent> loadCol = List.of(new RoutedParent(1L));
+                        dao.loadJoinEntities(loadCol, List.of("ones", "twos"));
+                        assertEquals(1, routeCalls.get());
+                        assertEquals("from-A", loadCol.getFirst().getOnes().getFirst().getLabel());
+                        assertEquals("from-A", loadCol.getFirst().getTwos().getFirst().getDetail());
+
+                        routeCalls.set(0);
+                        final List<RoutedParent> loadIfAbsentCol = List.of(new RoutedParent(1L));
+                        dao.loadJoinEntitiesIfAbsent(loadIfAbsentCol, List.of("ones", "twos"));
+                        assertEquals(1, routeCalls.get());
+                        assertEquals("from-A", loadIfAbsentCol.getFirst().getOnes().getFirst().getLabel());
+                        assertEquals("from-A", loadIfAbsentCol.getFirst().getTwos().getFirst().getDetail());
+
+                        routeCalls.set(0);
+                        final RoutedParent jlSingle = new RoutedParent(1L);
+                        JoinLoader.load(dao, jlSingle, List.of(RoutedChildOne.class, RoutedChildTwo.class));
+                        assertEquals(1, routeCalls.get());
+                        assertEquals("from-A", jlSingle.getOnes().getFirst().getLabel());
+                        assertEquals("from-A", jlSingle.getTwos().getFirst().getDetail());
+
+                        routeCalls.set(0);
+                        final List<RoutedParent> jlBatch = List.of(new RoutedParent(1L), new RoutedParent(2L));
+                        JoinLoader.loadBatches(dao, jlBatch, List.of(RoutedChildOne.class, RoutedChildTwo.class), 1);
+                        assertEquals(1, routeCalls.get());
+                        assertEquals("from-A", jlBatch.get(0).getOnes().getFirst().getLabel());
+                        assertEquals("from-A", jlBatch.get(1).getTwos().getFirst().getDetail());
+
+                        routeCalls.set(0);
+                        final List<RoutedParent> jlAllBatch = List.of(new RoutedParent(1L), new RoutedParent(2L));
+                        JoinLoader.loadAllBatches(dao, jlAllBatch, 1);
+                        assertEquals(1, routeCalls.get());
+                        assertEquals("from-A", jlAllBatch.get(0).getOnes().getFirst().getLabel());
+                        assertEquals("from-A", jlAllBatch.get(1).getTwos().getFirst().getDetail());
+
+                        // Empty inputs in JoinLoader and batchGet must never touch dataSource().
+                        routeCalls.set(0);
+                        JoinLoader.load(dao, null, List.of(RoutedChildOne.class, RoutedChildTwo.class));
+                        JoinLoader.loadBatches(dao, List.<RoutedParent> of(), List.of(RoutedChildOne.class, RoutedChildTwo.class), 1);
+                        JoinLoader.loadAllBatches(dao, List.<RoutedParent> of(), 1);
+                        assertTrue(dao.batchGet(List.<Long> of(), null, RoutedChildOne.class, 10).isEmpty());
+                        assertTrue(dao.batchGet(List.<Long> of(), null, List.<Class<?>> of(RoutedChildOne.class), 10).isEmpty());
+                        assertTrue(dao.batchGet(List.<Long> of(), null, true, 10).isEmpty());
+                        assertEquals(0, routeCalls.get(), "empty inputs must not call dataSource()");
+
+                        // findFirst (all 3 overloads)
+                        routeCalls.set(0);
+                        final RoutedParent ff1 = dao.findFirst(null, RoutedChildOne.class, Filters.eq("id", 1L)).orElseThrow();
+                        assertEquals(1, routeCalls.get());
+                        assertEquals("from-A", ff1.getOnes().getFirst().getLabel());
+
+                        routeCalls.set(0);
+                        final RoutedParent ff2 = dao.findFirst(null, List.of(RoutedChildOne.class, RoutedChildTwo.class), Filters.eq("id", 1L)).orElseThrow();
+                        assertEquals(1, routeCalls.get());
+                        assertEquals("from-A", ff2.getOnes().getFirst().getLabel());
+                        assertEquals("from-A", ff2.getTwos().getFirst().getDetail());
+
+                        routeCalls.set(0);
+                        final RoutedParent ff3 = dao.findFirst(null, true, Filters.eq("id", 1L)).orElseThrow();
+                        assertEquals(1, routeCalls.get());
+                        assertEquals("from-A", ff3.getOnes().getFirst().getLabel());
+                        assertEquals("from-A", ff3.getTwos().getFirst().getDetail());
+
+                        // findOnlyOne (all 3 overloads)
+                        routeCalls.set(0);
+                        final RoutedParent fo1 = dao.findOnlyOne(null, RoutedChildOne.class, Filters.eq("id", 1L)).orElseThrow();
+                        assertEquals(1, routeCalls.get());
+                        assertEquals("from-A", fo1.getOnes().getFirst().getLabel());
+
+                        routeCalls.set(0);
+                        final RoutedParent fo2 = dao.findOnlyOne(null, List.of(RoutedChildOne.class, RoutedChildTwo.class), Filters.eq("id", 1L)).orElseThrow();
+                        assertEquals(1, routeCalls.get());
+                        assertEquals("from-A", fo2.getTwos().getFirst().getDetail());
+
+                        routeCalls.set(0);
+                        final RoutedParent fo3 = dao.findOnlyOne(null, true, Filters.eq("id", 1L)).orElseThrow();
+                        assertEquals(1, routeCalls.get());
+                        assertEquals("from-A", fo3.getTwos().getFirst().getDetail());
+
+                        // list (all 3 overloads)
+                        routeCalls.set(0);
+                        final List<RoutedParent> l1 = dao.list(null, RoutedChildOne.class, Filters.eq("id", 1L));
+                        assertEquals(1, routeCalls.get());
+                        assertEquals("from-A", l1.getFirst().getOnes().getFirst().getLabel());
+
+                        routeCalls.set(0);
+                        final List<RoutedParent> l2 = dao.list(null, List.of(RoutedChildOne.class, RoutedChildTwo.class), Filters.eq("id", 1L));
+                        assertEquals(1, routeCalls.get());
+                        assertEquals("from-A", l2.getFirst().getTwos().getFirst().getDetail());
+
+                        routeCalls.set(0);
+                        final List<RoutedParent> l3 = dao.list(null, true, Filters.eq("id", 1L));
+                        assertEquals(1, routeCalls.get());
+                        assertEquals("from-A", l3.getFirst().getTwos().getFirst().getDetail());
+
+                        // getOrNull (all 5 overloads)
+                        routeCalls.set(0);
+                        assertEquals("from-A", dao.getOrNull(1L, RoutedChildOne.class).getOnes().getFirst().getLabel());
+                        assertEquals(1, routeCalls.get());
+
+                        routeCalls.set(0);
+                        assertEquals("from-A", dao.getOrNull(1L, true).getTwos().getFirst().getDetail());
+                        assertEquals(1, routeCalls.get());
+
+                        routeCalls.set(0);
+                        assertEquals("from-A", dao.getOrNull(1L, null, RoutedChildOne.class).getOnes().getFirst().getLabel());
+                        assertEquals(1, routeCalls.get());
+
+                        routeCalls.set(0);
+                        assertEquals("from-A", dao.getOrNull(1L, null, List.of(RoutedChildOne.class, RoutedChildTwo.class)).getTwos().getFirst().getDetail());
+                        assertEquals(1, routeCalls.get());
+
+                        routeCalls.set(0);
+                        assertEquals("from-A", dao.getOrNull(1L, null, true).getTwos().getFirst().getDetail());
+                        assertEquals(1, routeCalls.get());
+
+                        // batchGet (all 3 core 4-arg overloads)
+                        routeCalls.set(0);
+                        final List<RoutedParent> bg1 = dao.batchGet(List.of(1L, 2L), null, RoutedChildOne.class, 1);
+                        assertEquals(1, routeCalls.get());
+                        assertEquals(2, bg1.size());
+                        assertEquals("from-A", bg1.get(0).getOnes().getFirst().getLabel());
+                        assertEquals("from-A", bg1.get(1).getOnes().getFirst().getLabel());
+
+                        routeCalls.set(0);
+                        final List<RoutedParent> bg2 = dao.batchGet(List.of(1L, 2L), null, List.of(RoutedChildOne.class, RoutedChildTwo.class), 1);
+                        assertEquals(1, routeCalls.get());
+                        assertEquals(2, bg2.size());
+                        assertEquals("from-A", bg2.get(0).getTwos().getFirst().getDetail());
+                        assertEquals("from-A", bg2.get(1).getTwos().getFirst().getDetail());
+
+                        routeCalls.set(0);
+                        final List<RoutedParent> bg3 = dao.batchGet(List.of(1L, 2L), null, true, 1);
+                        assertEquals(1, routeCalls.get());
+                        assertEquals(2, bg3.size());
+                        assertEquals("from-A", bg3.get(0).getTwos().getFirst().getDetail());
+                        assertEquals("from-A", bg3.get(1).getTwos().getFirst().getDetail());
+                    }
+
+                    // 3) When no join loading is requested, JoinEntityReadOps / CrudJoinEntityReadOps must not invoke dataSource() via JoinTasks.callPinned.
+                    final RoutingCrudParentDao noJoinMock = mock(RoutingCrudParentDao.class, CALLS_REAL_METHODS);
+                    doAnswer(inv -> {
+                        throw new AssertionError("dataSource() must not be called when no join loading is requested");
+                    }).when(noJoinMock).dataSource();
+                    final RoutedParent stubParent = new RoutedParent(1L);
+                    final Condition id1 = Filters.eq("id", 1L);
+                    doReturn(Optional.of(stubParent)).when(noJoinMock).findFirst((Collection<String>) null, id1);
+                    doReturn(Optional.of(stubParent)).when(noJoinMock).findOnlyOne((Collection<String>) null, id1);
+                    doReturn(List.of(stubParent)).when(noJoinMock).list((Collection<String>) null, id1);
+                    doReturn(stubParent).when(noJoinMock).getOrNull(1L);
+                    doReturn(stubParent).when(noJoinMock).getOrNull(1L, (Collection<String>) null);
+                    doReturn(List.of(stubParent)).when(noJoinMock).batchGet(List.of(1L), (Collection<String>) null, 10);
+
+                    assertSame(stubParent, noJoinMock.findFirst(null, List.<Class<?>> of(), id1).orElseThrow());
+                    assertSame(stubParent, noJoinMock.findFirst(null, false, id1).orElseThrow());
+                    assertSame(stubParent, noJoinMock.findOnlyOne(null, List.<Class<?>> of(), id1).orElseThrow());
+                    assertSame(stubParent, noJoinMock.findOnlyOne(null, false, id1).orElseThrow());
+                    assertEquals(List.of(stubParent), noJoinMock.list(null, List.<Class<?>> of(), id1));
+                    assertEquals(List.of(stubParent), noJoinMock.list(null, false, id1));
+                    assertSame(stubParent, noJoinMock.getOrNull(1L, false));
+                    assertSame(stubParent, noJoinMock.getOrNull(1L, null, List.<Class<?>> of()));
+                    assertSame(stubParent, noJoinMock.getOrNull(1L, null, false));
+                    assertEquals(List.of(stubParent), noJoinMock.batchGet(List.of(1L), null, List.<Class<?>> of(), 10));
+                    assertEquals(List.of(stubParent), noJoinMock.batchGet(List.of(1L), null, false, 10));
+                } finally {
+                    RoutingParentDao.NEXT_DS.set(null);
+                }
+            }
+        }
+
+        @Test
+        public void testStreamAllOverloadsPinRoutedDataSourceAcrossBatchesWithoutLeak() throws Exception {
+            final JdbcDataSource dsA = new JdbcDataSource();
+            dsA.setURL("jdbc:h2:mem:stream_pin_a_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+            final JdbcDataSource dsB = new JdbcDataSource();
+            dsB.setURL("jdbc:h2:mem:stream_pin_b_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+
+            final int totalRows = JdbcUtil.DEFAULT_BATCH_SIZE + 5; // spans 2 batches (200 + 5)
+
+            try (Connection connA = dsA.getConnection();
+                 Connection connB = dsB.getConnection()) {
+                for (final Connection c : List.of(connA, connB)) {
+                    JdbcUtil.executeUpdate(c, "CREATE TABLE routed_parent (id BIGINT PRIMARY KEY)");
+                    JdbcUtil.executeUpdate(c, "CREATE TABLE routed_child_one (parent_id BIGINT, label VARCHAR(64))");
+                    JdbcUtil.executeUpdate(c, "CREATE TABLE routed_child_two (parent_id BIGINT, detail VARCHAR(64))");
+                }
+
+                try (PreparedStatement psParent = connA.prepareStatement("INSERT INTO routed_parent VALUES (?)");
+                     PreparedStatement psOne = connA.prepareStatement("INSERT INTO routed_child_one VALUES (?, 'from-A')");
+                     PreparedStatement psTwo = connA.prepareStatement("INSERT INTO routed_child_two VALUES (?, 'from-A')")) {
+                    for (long i = 1; i <= totalRows; i++) {
+                        psParent.setLong(1, i);
+                        psParent.addBatch();
+                        psOne.setLong(1, i);
+                        psOne.addBatch();
+                        psTwo.setLong(1, i);
+                        psTwo.addBatch();
+                    }
+                    psParent.executeBatch();
+                    psOne.executeBatch();
+                    psTwo.executeBatch();
+                }
+
+                JdbcUtil.executeUpdate(connB, "INSERT INTO routed_parent VALUES (9001)");
+                JdbcUtil.executeUpdate(connB, "INSERT INTO routed_parent VALUES (9002)");
+                JdbcUtil.executeUpdate(connB, "INSERT INTO routed_child_one VALUES (1, 'from-B')");
+                JdbcUtil.executeUpdate(connB, "INSERT INTO routed_child_one VALUES (" + totalRows + ", 'from-B')");
+                JdbcUtil.executeUpdate(connB, "INSERT INTO routed_child_two VALUES (1, 'from-B')");
+                JdbcUtil.executeUpdate(connB, "INSERT INTO routed_child_two VALUES (" + totalRows + ", 'from-B')");
+
+                final RoutingCrudParentDao checkedDao = JdbcUtil.createDao(RoutingCrudParentDao.class, dsA);
+                final RoutingUncheckedCrudParentDao uncheckedDao = JdbcUtil.createDao(RoutingUncheckedCrudParentDao.class, dsA);
+
+                final Field pinTlField = DaoUtil.class.getDeclaredField("PINNED_DATA_SOURCE");
+                pinTlField.setAccessible(true);
+                final ThreadLocal<?> pinTl = (ThreadLocal<?>) pinTlField.get(null);
+
+                try {
+                    final AtomicInteger routeCalls = new AtomicInteger();
+
+                    for (final JoinEntityHelper<RoutedParent, ?> dao : List.<JoinEntityHelper<RoutedParent, ?>> of(checkedDao, uncheckedDao)) {
+                        final DaoBase<?, ?> daoBase = (DaoBase<?, ?>) dao;
+                        RoutingParentDao.NEXT_DS.set(() -> routeCalls.getAndIncrement() == 0 ? dsA : dsB);
+
+                        // 1) stream(selectPropNames, Class, cond)
+                        routeCalls.set(0);
+                        final List<RoutedParent> s1 = new ArrayList<>();
+                        try (Stream<RoutedParent> stream = dao.stream(null, RoutedChildOne.class, Filters.alwaysTrue())) {
+                            assertEquals(0, routeCalls.get(), "stream creation must remain lazy");
+                            assertNull(DaoUtil.pinnedDataSource(daoBase));
+                            stream.forEach(p -> {
+                                assertNull(DaoUtil.pinnedDataSource(daoBase), "ThreadLocal pin must not remain set across yields");
+                                s1.add(p);
+                            });
+                        }
+                        assertEquals(1, routeCalls.get(), "dataSource() must be resolved only once across cursor open and all batches");
+                        assertEquals(totalRows, s1.size());
+                        assertEquals("from-A", s1.getFirst().getOnes().getFirst().getLabel());
+                        assertEquals("from-A", s1.getLast().getOnes().getFirst().getLabel());
+                        assertNull(pinTl.get());
+
+                        // 2) stream(selectPropNames, Collection<Class<?>>, cond)
+                        routeCalls.set(0);
+                        final List<RoutedParent> s2 = new ArrayList<>();
+                        try (Stream<RoutedParent> stream = dao.stream(null, List.of(RoutedChildOne.class, RoutedChildTwo.class), Filters.alwaysTrue())) {
+                            assertEquals(0, routeCalls.get());
+                            stream.forEach(p -> {
+                                assertNull(DaoUtil.pinnedDataSource(daoBase));
+                                s2.add(p);
+                            });
+                        }
+                        assertEquals(1, routeCalls.get());
+                        assertEquals(totalRows, s2.size());
+                        assertEquals("from-A", s2.getFirst().getOnes().getFirst().getLabel());
+                        assertEquals("from-A", s2.getLast().getTwos().getFirst().getDetail());
+                        assertNull(pinTl.get());
+
+                        // 3) stream(selectPropNames, boolean includeAllJoinEntities, cond)
+                        routeCalls.set(0);
+                        final List<RoutedParent> s3 = new ArrayList<>();
+                        try (Stream<RoutedParent> stream = dao.stream(null, true, Filters.alwaysTrue())) {
+                            assertEquals(0, routeCalls.get());
+                            stream.forEach(p -> {
+                                assertNull(DaoUtil.pinnedDataSource(daoBase));
+                                s3.add(p);
+                            });
+                        }
+                        assertEquals(1, routeCalls.get());
+                        assertEquals(totalRows, s3.size());
+                        assertEquals("from-A", s3.getFirst().getOnes().getFirst().getLabel());
+                        assertEquals("from-A", s3.getLast().getTwos().getFirst().getDetail());
+                        assertNull(pinTl.get());
+
+                        // 4) Closing an unconsumed stream never resolves dataSource() and leaves no ThreadLocal pin.
+                        routeCalls.set(0);
+                        try (Stream<RoutedParent> unconsumed = dao.stream(null, RoutedChildOne.class, Filters.alwaysTrue())) {
+                            assertEquals(0, routeCalls.get());
+                        }
+                        assertEquals(0, routeCalls.get());
+                        assertNull(pinTl.get());
+
+                        // 5) Under an active outer pin, stream honors the outer pin without calling dataSource() and keeps it intact.
+                        routeCalls.set(0);
+                        RoutingParentDao.NEXT_DS.set(() -> {
+                            routeCalls.incrementAndGet();
+                            return dsB;
+                        });
+                        DaoUtil.withPinnedDataSource(daoBase, dsA, () -> {
+                            final List<RoutedParent> pinnedOut = new ArrayList<>();
+                            try (Stream<RoutedParent> stream = dao.stream(null, RoutedChildOne.class, Filters.alwaysTrue())) {
+                                stream.forEach(p -> {
+                                    assertSame(dsA, DaoUtil.pinnedDataSource(daoBase));
+                                    pinnedOut.add(p);
+                                });
+                            }
+                            assertEquals(totalRows, pinnedOut.size());
+                            assertEquals("from-A", pinnedOut.getLast().getOnes().getFirst().getLabel());
+                            assertSame(dsA, DaoUtil.pinnedDataSource(daoBase));
+                            return null;
+                        });
+                        assertEquals(0, routeCalls.get());
+                        assertNull(pinTl.get());
+                    }
+                } finally {
+                    RoutingParentDao.NEXT_DS.set(null);
+                }
+            }
+        }
+
+        @Test
+        public void testParentStreamFactoryUsesTheRouteAtFirstTraversal() throws SQLException {
+            final JdbcDataSource dsA = new JdbcDataSource();
+            dsA.setURL("jdbc:h2:mem:parent_factory_a_" + UUID.randomUUID());
+            final JdbcDataSource dsB = new JdbcDataSource();
+            dsB.setURL("jdbc:h2:mem:parent_factory_b_" + UUID.randomUUID());
+
+            try (Connection a = dsA.getConnection();
+                 Connection b = dsB.getConnection()) {
+                for (final Connection conn : List.of(a, b)) {
+                    JdbcUtil.executeUpdate(conn, "CREATE TABLE routed_parent (id BIGINT PRIMARY KEY)");
+                    JdbcUtil.executeUpdate(conn, "INSERT INTO routed_parent VALUES (" + (conn == a ? 1 : 2) + ")");
+                    JdbcUtil.executeUpdate(conn, "CREATE TABLE routed_child_one (parent_id BIGINT, label VARCHAR(64))");
+                    JdbcUtil.executeUpdate(conn, "CREATE TABLE routed_child_two (parent_id BIGINT, detail VARCHAR(64))");
+                }
+                JdbcUtil.executeUpdate(b, "INSERT INTO routed_child_one VALUES (1, 'wrong-parent'), (2, 'from-B')");
+                JdbcUtil.executeUpdate(b, "INSERT INTO routed_child_two VALUES (2, 'from-B')");
+
+                final CapturingRoutingParentDao dao = JdbcUtil.createDao(CapturingRoutingParentDao.class, dsA);
+                final AtomicInteger routeCalls = new AtomicInteger();
+                RoutingParentDao.NEXT_DS.set(() -> dsA);
+                final List<String> selection = new ArrayList<>(List.of("id"));
+                try (Stream<RoutedParent> one = dao.stream(selection, RoutedChildOne.class, Filters.alwaysTrue());
+                     Stream<RoutedParent> many = dao.stream(selection, List.of(RoutedChildOne.class, RoutedChildTwo.class), Filters.alwaysTrue());
+                     Stream<RoutedParent> all = dao.stream(selection, true, Filters.alwaysTrue())) {
+                    selection.add("missing_column");
+                    RoutingParentDao.NEXT_DS.set(() -> {
+                        routeCalls.incrementAndGet();
+                        return dsB;
+                    });
+                    for (final Stream<RoutedParent> stream : List.of(one, many, all)) {
+                        final RoutedParent row = stream.toList().getFirst();
+                        assertEquals(2L, row.getId());
+                        assertEquals("from-B", row.getOnes().getFirst().getLabel());
+                        if (stream != one) {
+                            assertEquals("from-B", row.getTwos().getFirst().getDetail());
+                        }
+                        assertNull(DaoUtil.pinnedDataSource(dao));
+                    }
+                    assertEquals(3, routeCalls.get());
+                } finally {
+                    RoutingParentDao.NEXT_DS.set(null);
+                }
+            }
+        }
+
+        @Test
+        public void testLazyParentPagesStayOnTheInitialRouteWhenTheConsumerChangesIt() throws SQLException {
+            final JdbcDataSource dsA = new JdbcDataSource();
+            dsA.setURL("jdbc:h2:mem:parent_pages_a_" + UUID.randomUUID());
+            final JdbcDataSource dsB = new JdbcDataSource();
+            dsB.setURL("jdbc:h2:mem:parent_pages_b_" + UUID.randomUUID());
+            final long lastId = JdbcUtil.DEFAULT_BATCH_SIZE + 1L;
+
+            try (Connection connA = dsA.getConnection();
+                 Connection connB = dsB.getConnection()) {
+                for (final Connection conn : List.of(connA, connB)) {
+                    JdbcUtil.executeUpdate(conn, "CREATE TABLE routed_parent (id BIGINT PRIMARY KEY)");
+                    JdbcUtil.executeUpdate(conn, "INSERT INTO routed_parent SELECT X FROM SYSTEM_RANGE(1, " + JdbcUtil.DEFAULT_BATCH_SIZE + ")");
+                    JdbcUtil.executeUpdate(conn, "INSERT INTO routed_parent VALUES (" + (conn == connA ? lastId : lastId + 1) + ")");
+                    JdbcUtil.executeUpdate(conn, "CREATE TABLE routed_child_one (parent_id BIGINT, label VARCHAR(64))");
+                    JdbcUtil.executeUpdate(conn, "INSERT INTO routed_child_one SELECT X, '" + (conn == connA ? "from-A" : "from-B") + "' FROM SYSTEM_RANGE(1, "
+                            + (lastId + 1) + ")");
+                }
+
+                final PagedRoutingParentDao dao = JdbcUtil.createDao(PagedRoutingParentDao.class, dsA);
+                RoutingParentDao.NEXT_DS.set(() -> dsA);
+                try (Stream<RoutedParent> stream = dao.stream(null, RoutedChildOne.class, Filters.alwaysTrue())) {
+                    final Iterator<RoutedParent> rows = Stream.iteratorWithoutCloseWarning(stream);
+                    for (long id = 1; id < lastId; id++) {
+                        assertEquals(id, rows.next().getId());
+                    }
+                    assertNull(DaoUtil.pinnedDataSource(dao));
+                    RoutingParentDao.NEXT_DS.set(() -> dsB);
+                    assertTrue(rows.hasNext());
+                    final RoutedParent last = rows.next();
+                    assertEquals(lastId, last.getId());
+                    assertEquals("from-A", last.getOnes().getFirst().getLabel());
+                    assertFalse(rows.hasNext());
+                    assertNull(DaoUtil.pinnedDataSource(dao));
+                } finally {
+                    RoutingParentDao.NEXT_DS.set(null);
+                }
+            }
+        }
+
+        @Test
+        @SuppressWarnings("deprecation")
+        public void testParallelJoinTasksLoadAndDeleteOutsideTransactionPinDataSourceOnWorkers() throws Exception {
+            final JdbcDataSource dsA = new JdbcDataSource();
+            dsA.setURL("jdbc:h2:mem:parallel_pin_a_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+            final JdbcDataSource dsB = new JdbcDataSource();
+            dsB.setURL("jdbc:h2:mem:parallel_pin_b_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+
+            try (Connection connA = dsA.getConnection();
+                 Connection connB = dsB.getConnection()) {
+                for (final Connection c : List.of(connA, connB)) {
+                    final String tag = c == connA ? "from-A" : "from-B";
+                    JdbcUtil.executeUpdate(c, "CREATE TABLE routed_parent (id BIGINT PRIMARY KEY)");
+                    JdbcUtil.executeUpdate(c, "CREATE TABLE routed_child_one (parent_id BIGINT, label VARCHAR(64))");
+                    JdbcUtil.executeUpdate(c, "CREATE TABLE routed_child_two (parent_id BIGINT, detail VARCHAR(64))");
+                    JdbcUtil.executeUpdate(c, "INSERT INTO routed_parent VALUES (1)");
+                    JdbcUtil.executeUpdate(c, "INSERT INTO routed_child_one VALUES (1, '" + tag + "')");
+                    JdbcUtil.executeUpdate(c, "INSERT INTO routed_child_two VALUES (1, '" + tag + "')");
+                }
+
+                final RoutingCrudParentDao checkedDao = JdbcUtil.createDao(RoutingCrudParentDao.class, dsA);
+                final RoutingUncheckedCrudParentDao uncheckedDao = JdbcUtil.createDao(RoutingUncheckedCrudParentDao.class, dsA);
+
+                final Field pinTlField = DaoUtil.class.getDeclaredField("PINNED_DATA_SOURCE");
+                pinTlField.setAccessible(true);
+                final ThreadLocal<?> pinTl = (ThreadLocal<?>) pinTlField.get(null);
+
+                final ExecutorService pool = Executors.newFixedThreadPool(2);
+                final ExecutorService singleWorker = Executors.newSingleThreadExecutor();
+                final Thread callerThread = Thread.currentThread();
+
+                try {
+                    final AtomicInteger routeCalls = new AtomicInteger();
+
+                    // 1) Direct JoinTasks.load and JoinTasks.delete on a worker thread
+                    for (final JoinEntityHelper<RoutedParent, ?> dao : List.<JoinEntityHelper<RoutedParent, ?>> of(checkedDao, uncheckedDao)) {
+                        final DaoBase<?, ?> daoBase = (DaoBase<?, ?>) dao;
+                        RoutingParentDao.NEXT_DS.set(() -> routeCalls.getAndIncrement() == 0 ? dsA : dsB);
+
+                        routeCalls.set(0);
+                        final List<DataSource> loadWorkerDs = Collections.synchronizedList(new ArrayList<>());
+                        JoinTasks.load(dao, List.of("ones", "twos"), singleWorker, prop -> {
+                            assertNotSame(callerThread, Thread.currentThread());
+                            loadWorkerDs.add(DaoUtil.pinnedDataSource(daoBase));
+                        });
+                        assertEquals(1, routeCalls.get());
+                        assertEquals(List.of(dsA, dsA), loadWorkerDs);
+                        assertNull(singleWorker.submit(() -> pinTl.get()).get(5, TimeUnit.SECONDS), "worker ThreadLocal must be cleared after JoinTasks.load");
+
+                        routeCalls.set(0);
+                        final List<DataSource> deleteWorkerDs = Collections.synchronizedList(new ArrayList<>());
+                        final int deleted = JoinTasks.delete(dao, JoinTasks.transactionState(dao), List.of("ones", "twos"), singleWorker, prop -> {
+                            assertNotSame(callerThread, Thread.currentThread());
+                            deleteWorkerDs.add(DaoUtil.pinnedDataSource(daoBase));
+                            return 1;
+                        });
+                        assertEquals(2, deleted);
+                        assertEquals(1, routeCalls.get());
+                        assertEquals(List.of(dsA, dsA), deleteWorkerDs);
+                        assertNull(singleWorker.submit(() -> pinTl.get()).get(5, TimeUnit.SECONDS),
+                                "worker ThreadLocal must be cleared after JoinTasks.delete");
+
+                        // Under an active calling-thread pin, worker threads inherit dsA without calling dataSource().
+                        routeCalls.set(0);
+                        RoutingParentDao.NEXT_DS.set(() -> {
+                            routeCalls.incrementAndGet();
+                            return dsB;
+                        });
+                        DaoUtil.withPinnedDataSource(daoBase, dsA, () -> {
+                            final List<DataSource> inheritedLoadDs = Collections.synchronizedList(new ArrayList<>());
+                            JoinTasks.load(dao, List.of("ones", "twos"), singleWorker, prop -> inheritedLoadDs.add(DaoUtil.pinnedDataSource(daoBase)));
+                            assertEquals(List.of(dsA, dsA), inheritedLoadDs);
+
+                            final List<DataSource> inheritedDeleteDs = Collections.synchronizedList(new ArrayList<>());
+                            assertEquals(2, JoinTasks.delete(dao, JoinTasks.transactionState(dao), List.of("ones", "twos"), singleWorker, prop -> {
+                                inheritedDeleteDs.add(DaoUtil.pinnedDataSource(daoBase));
+                                return 1;
+                            }));
+                            assertEquals(List.of(dsA, dsA), inheritedDeleteDs);
+                            assertEquals(1, JoinTasks.delete(dao, JoinTasks.transactionState(dao), List.of("ones"), Runnable::run, prop -> {
+                                assertSame(dsA, DaoUtil.pinnedDataSource(daoBase));
+                                return 1;
+                            }));
+                            assertSame(dsA, DaoUtil.pinnedDataSource(daoBase));
+                            final IllegalStateException failed = new IllegalStateException("worker failed");
+                            assertSame(failed, assertThrows(IllegalStateException.class,
+                                    () -> JoinTasks.delete(dao, JoinTasks.transactionState(dao), List.of("ones"), singleWorker, prop -> {
+                                        assertSame(dsA, DaoUtil.pinnedDataSource(daoBase));
+                                        throw failed;
+                                    })));
+                            return null;
+                        });
+                        assertEquals(0, routeCalls.get());
+                        assertNull(singleWorker.submit(() -> pinTl.get()).get(5, TimeUnit.SECONDS));
+                    }
+
+                    // 2) End-to-end parallel loadJoinEntities & deleteJoinEntities against H2 DB A vs DB B (outside a transaction).
+                    for (final JoinEntityHelper<RoutedParent, ?> dao : List.<JoinEntityHelper<RoutedParent, ?>> of(checkedDao, uncheckedDao)) {
+                        RoutingParentDao.NEXT_DS.set(() -> routeCalls.getAndIncrement() == 0 ? dsA : dsB);
+
+                        JdbcUtil.executeUpdate(connA, "DELETE FROM routed_child_one");
+                        JdbcUtil.executeUpdate(connA, "DELETE FROM routed_child_two");
+                        JdbcUtil.executeUpdate(connA, "INSERT INTO routed_child_one VALUES (1, 'from-A')");
+                        JdbcUtil.executeUpdate(connA, "INSERT INTO routed_child_two VALUES (1, 'from-A')");
+
+                        routeCalls.set(0);
+                        final RoutedParent p = new RoutedParent(1L);
+                        dao.loadJoinEntities(p, List.of("ones", "twos"), pool);
+                        assertEquals(1, routeCalls.get());
+                        assertEquals("from-A", p.getOnes().getFirst().getLabel());
+                        assertEquals("from-A", p.getTwos().getFirst().getDetail());
+
+                        routeCalls.set(0);
+                        assertEquals(2, dao.deleteJoinEntities(p, List.of("ones", "twos"), pool));
+                        assertEquals(1, routeCalls.get());
+                        JdbcUtil.executeUpdate(connA, "INSERT INTO routed_child_one VALUES (1, 'from-A')");
+                        JdbcUtil.executeUpdate(connA, "INSERT INTO routed_child_two VALUES (1, 'from-A')");
+                        routeCalls.set(0);
+                        assertEquals(2, dao.deleteJoinEntities(List.of(p), List.of("ones", "twos"), pool));
+                        assertEquals(1, routeCalls.get());
+                        assertEquals(0, JdbcUtil.prepareQuery(connA, "SELECT COUNT(*) FROM routed_child_one").queryForInt().orElseZero());
+                        assertEquals(0, JdbcUtil.prepareQuery(connA, "SELECT COUNT(*) FROM routed_child_two").queryForInt().orElseZero());
+                        assertEquals(1, JdbcUtil.prepareQuery(connB, "SELECT COUNT(*) FROM routed_child_one").queryForInt().orElseZero(),
+                                "DB B must remain untouched");
+                        assertEquals(1, JdbcUtil.prepareQuery(connB, "SELECT COUNT(*) FROM routed_child_two").queryForInt().orElseZero(),
+                                "DB B must remain untouched");
+                    }
+                } finally {
+                    RoutingParentDao.NEXT_DS.set(null);
+                    pool.shutdownNow();
+                    singleWorker.shutdownNow();
+                }
+            }
+        }
+    }
+}
+
+@Table("jsp_user_role_link")
+final class JspUserRoleLink {
+    private Long userId;
+    private Long roleId;
+
+    public Long getUserId() {
+        return userId;
+    }
+
+    public void setUserId(final Long userId) {
+        this.userId = userId;
+    }
+
+    public Long getRoleId() {
+        return roleId;
+    }
+
+    public void setRoleId(final Long roleId) {
+        this.roleId = roleId;
     }
 }
