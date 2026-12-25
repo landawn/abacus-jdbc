@@ -1288,7 +1288,8 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
         when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("payload");
         when(mockResultSet.getBoolean(2)).thenReturn(true, false, true);
         final ObjIteratorEx<?> rows = bean
-                ? JdbcUtil.iterate(mockResultSet, (rs, labels) -> rs.getBoolean(2), BiRowMapper.builder().get("payload", Jdbc.ColumnGetter.GET_BLOB).to(Payload.class))
+                ? JdbcUtil.iterate(mockResultSet, (rs, labels) -> rs.getBoolean(2),
+                        BiRowMapper.builder().get("payload", Jdbc.ColumnGetter.GET_BLOB).to(Payload.class))
                 : JdbcUtil.iterate(mockResultSet, rs -> rs.getBoolean(2), RowMapper.toDisposableObjArray(), null);
 
         assertTrue(rows.hasNext());

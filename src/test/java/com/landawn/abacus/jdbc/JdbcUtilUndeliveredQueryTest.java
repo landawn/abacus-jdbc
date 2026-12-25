@@ -37,8 +37,8 @@ class JdbcUtilUndeliveredQueryTest extends JdbcUtilTestSupport {
         final AssertionError failure = new AssertionError("close");
         if (releaseConnection) {
             doThrow(failure).when(mockConnection).close();
-            assertSame(failure, assertThrows(AssertionError.class, () -> JdbcUtil.runIgnoringSpringTransaction(
-                    () -> JdbcUtil.executeQuery(mockDataSource, "SELECT :payload", java.util.Map.of("payload", input)))));
+            assertSame(failure, assertThrows(AssertionError.class, () -> JdbcUtil
+                    .runIgnoringSpringTransaction(() -> JdbcUtil.executeQuery(mockDataSource, "SELECT :payload", java.util.Map.of("payload", input)))));
         } else {
             doThrow(failure).when(mockPreparedStatement).close();
             assertSame(failure, assertThrows(AssertionError.class, () -> JdbcUtil.executeQuery(mockConnection, "SELECT ?", input)));

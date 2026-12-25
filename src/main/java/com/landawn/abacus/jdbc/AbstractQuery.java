@@ -9254,7 +9254,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             return wrapDatasetExtraction(results, traversal);
         }
         final ResultExtractor<? extends R> reader = extractor instanceof final Jdbc.SkippableResultExtractor<? extends R> rows
-                ? rs -> rows.read(rs, traversal.skipping) : extractor;
+                ? rs -> rows.read(rs, traversal.skipping)
+                : extractor;
         return traversal.wrap(results.mapE(rs -> JdbcUtil.extractAndCloseResultSet(rs, reader)));
     }
 
@@ -9270,7 +9271,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         }
         final BooleanSupplier cancelled = () -> traversal.iterator == null;
         final BiResultExtractor<? extends R> reader = extractor instanceof final Jdbc.SkippableBiResultExtractor<? extends R> rows
-                ? (rs, labels) -> rows.read(rs, labels, traversal.skipping) : extractor;
+                ? (rs, labels) -> rows.read(rs, labels, traversal.skipping)
+                : extractor;
         return traversal.wrap(results.mapE(rs -> JdbcUtil.extractAndCloseResultSet(rs, reader, cancelled)));
     }
 
@@ -9415,7 +9417,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             final Object previous = DaoImpl.BoundInputs.enter(borrowed);
             final JdbcUtil.ResultHandles prior = priorResults;
             try (var protection = JdbcUtil.HandleProtection.enter(directInputs);
-                    var earlier = prior == null ? null : prior.beginResult(skip)) {
+                 var earlier = prior == null ? null : prior.beginResult(skip)) {
                 // Finish a cursor lookup before extraction even for a direct next(). Once a
                 // row iterator is attached, its own next() already checks for closure.
                 if (activeRows == null && !checkNext()) {

@@ -2442,7 +2442,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         N.checkArgNotNull(entity, cs.entity);
         N.checkArgNotNull(executor, cs.executor);
 
-        loadJoinEntitiesIfAbsent(entity, DaoUtil.getEntityJoinInfo(targetDaoInterface(), resolveEntityClass(this, entity), targetTableName()).keySet(), executor);
+        loadJoinEntitiesIfAbsent(entity, DaoUtil.getEntityJoinInfo(targetDaoInterface(), resolveEntityClass(this, entity), targetTableName()).keySet(),
+                executor);
     }
 
     /**

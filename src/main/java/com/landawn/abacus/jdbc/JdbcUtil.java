@@ -3607,8 +3607,7 @@ public final class JdbcUtil {
         return getColumnValue(rs, columnIndex, checkDateType, null);
     }
 
-    static Object getColumnValue(final ResultSet rs, final int columnIndex, final boolean checkDateType, final ResultCapture capture)
-            throws SQLException {
+    static Object getColumnValue(final ResultSet rs, final int columnIndex, final boolean checkDateType, final ResultCapture capture) throws SQLException {
         // Adapted from JdbcUtils#getResultSetValue(ResultSet, int) in SpringJdbc under Apache License, Version 2.0.
         Object ret = rs.getObject(columnIndex);
         // These final classes cannot also implement a JDBC handle interface. A driver-specific
