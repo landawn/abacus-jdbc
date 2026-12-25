@@ -862,6 +862,44 @@ class AbstractQueryExecutionTest extends AbstractQueryTestSupport {
     }
 
     @Test
+    void futureTaskExecutorForReusesEntryPopulatedWhileWaitingForMonitor() throws Exception {
+        final Field cacheField = AbstractQuery.class.getDeclaredField("defaultFutureTaskAsyncExecutor");
+        cacheField.setAccessible(true);
+        final Object saved = cacheField.get(null);
+        final Executor first = Runnable::run;
+        final Executor second = Runnable::run;
+        final AtomicReference<AsyncExecutor> workerResult = new AtomicReference<>();
+        final AtomicReference<Throwable> workerFailure = new AtomicReference<>();
+        try {
+            AbstractQuery.futureTaskExecutorFor(first, true);
+            final AsyncExecutor expected;
+            final Thread worker = new Thread(() -> {
+                try {
+                    workerResult.set(AbstractQuery.futureTaskExecutorFor(second, true));
+                } catch (final Throwable t) {
+                    workerFailure.set(t);
+                }
+            }, "future-task-executor-dcl-worker");
+            worker.setDaemon(true);
+            synchronized (AbstractQuery.class) {
+                worker.start();
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (worker.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                    Thread.onSpinWait();
+                }
+                assertEquals(Thread.State.BLOCKED, worker.getState());
+                expected = AbstractQuery.futureTaskExecutorFor(second, true);
+            }
+            worker.join(5000);
+            assertFalse(worker.isAlive());
+            assertNull(workerFailure.get());
+            assertSame(expected, workerResult.get());
+        } finally {
+            cacheField.set(null, saved);
+        }
+    }
+
+    @Test
     void callAsyncWithCustomExecutorDoesNotTouchDefaultAsyncExecutor() throws Exception {
         final CountDownLatch held = new CountDownLatch(1);
         final CountDownLatch release = new CountDownLatch(1);

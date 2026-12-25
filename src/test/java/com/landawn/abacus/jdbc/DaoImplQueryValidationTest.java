@@ -3285,5 +3285,571 @@ public class DaoImplQueryValidationTest extends TestBase {
                 assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(reservedDaoClass, metaDs));
             }
         }
+
+        // ---- Query resolution, block labels, validation, callbacks, overrides, SQL literal scanning & dialect syntax ----
+
+        @Table("comp_rec_item")
+        public static class CompositeRecEntity {
+            @Id
+            private long tenantId;
+            @Id
+            private long itemId;
+            private String name;
+
+            public long getTenantId() {
+                return tenantId;
+            }
+
+            public void setTenantId(final long tenantId) {
+                this.tenantId = tenantId;
+            }
+
+            public long getItemId() {
+                return itemId;
+            }
+
+            public void setItemId(final long itemId) {
+                this.itemId = itemId;
+            }
+
+            public String getName() {
+                return name;
+            }
+
+            public void setName(final String name) {
+                this.name = name;
+            }
+        }
+
+        public record CompositeRecId(long tenantId, long itemId) {
+        }
+
+        public interface CompositeRecIdDao extends com.landawn.abacus.jdbc.dao.CrudDao<CompositeRecEntity, CompositeRecId, CompositeRecIdDao> {
+        }
+
+        public interface InvalidCompositeStringIdDao extends com.landawn.abacus.jdbc.dao.CrudDao<CompositeRecEntity, String, InvalidCompositeStringIdDao> {
+        }
+
+        public interface WhitespaceSqlScriptIdDao extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, WhitespaceSqlScriptIdDao> {
+            @com.landawn.abacus.jdbc.annotation.SqlScript(id = "bad id")
+            String BAD_SQL = "SELECT 1";
+        }
+
+        public interface ThreeDuplicateBindDao extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, ThreeDuplicateBindDao> {
+            @Query("SELECT name FROM val_item WHERE id = :id")
+            String dup(@Bind("id") long a, @Bind("id") long b, @Bind("id") long c) throws SQLException;
+        }
+
+        public interface ReservedSysTimeBindDao extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, ReservedSysTimeBindDao> {
+            @Query(value = "SELECT name FROM val_item WHERE code = :sysTime", injectCurrentTimeParameters = true)
+            String bad(@Bind("sysTime") String t) throws SQLException;
+        }
+
+        public interface ReservedSysDateBindDao extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, ReservedSysDateBindDao> {
+            @Query(value = "SELECT name FROM val_item WHERE code = :sysDate", injectCurrentTimeParameters = true)
+            String bad(@Bind("sysDate") String d) throws SQLException;
+        }
+
+        public interface TwoMissingBindNamesDao extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, TwoMissingBindNamesDao> {
+            @Query("SELECT name FROM val_item WHERE id = :id")
+            String bad(@Bind("missing1") long a, @Bind("missing2") long b) throws SQLException;
+        }
+
+        public interface ThreeDuplicateFragmentDao extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, ThreeDuplicateFragmentDao> {
+            @Query("SELECT {col} FROM val_item")
+            String bad(@SqlFragment("col") String a, @SqlFragment("col") String b, @SqlFragment("col") String c) throws SQLException;
+        }
+
+        public interface PartialMissingFragmentDao extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, PartialMissingFragmentDao> {
+            @Query("SELECT {present} FROM val_item")
+            String bad(@SqlFragment("present") String a, @SqlFragment("absent") String b) throws SQLException;
+        }
+
+        public interface BindListOnPositionalProcedureDao extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, BindListOnPositionalProcedureDao> {
+            @Query(value = "{call sp_in({ids})}", procedure = true)
+            int bad(@BindList("ids") List<Long> ids) throws SQLException;
+        }
+
+        public interface UnclosedBraceFragmentDao extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, UnclosedBraceFragmentDao> {
+            @Query("SELECT {{open} FROM val_item")
+            String ok(@SqlFragment("{open") String col) throws SQLException;
+        }
+
+        public interface DeprecatedParamAnnotationDao extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, DeprecatedParamAnnotationDao> {
+            @Query("SELECT name FROM val_item WHERE id = ?")
+            String find(@Deprecated long id) throws SQLException;
+        }
+
+        public interface RowMapperOpFindOnlyOneDao extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, RowMapperOpFindOnlyOneDao> {
+            @Query(value = "SELECT name FROM val_item", op = QueryOperation.findOnlyOne)
+            String bad(Jdbc.RowMapper<String> m) throws SQLException;
+        }
+
+        public interface RowMapperOpStreamDao extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, RowMapperOpStreamDao> {
+            @Query(value = "SELECT name FROM val_item", op = QueryOperation.stream)
+            com.landawn.abacus.util.stream.Stream<String> bad(Jdbc.RowMapper<String> m) throws SQLException;
+        }
+
+        public interface RowMapperOpListAllDao extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, RowMapperOpListAllDao> {
+            @Query(value = "{call sp()}", procedure = true, op = QueryOperation.listAll)
+            List<List<String>> bad(Jdbc.RowMapper<String> m) throws SQLException;
+        }
+
+        public interface RowMapperOpUpdateDao extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, RowMapperOpUpdateDao> {
+            @Query(value = "SELECT name FROM val_item", op = QueryOperation.update)
+            int bad(Jdbc.RowMapper<String> m) throws SQLException;
+        }
+
+        public interface ExtractorOpQueryDao extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, ExtractorOpQueryDao> {
+            @Query(value = "SELECT name FROM val_item", op = QueryOperation.query)
+            String bad(Jdbc.ResultExtractor<String> e) throws SQLException;
+        }
+
+        public interface ExtractorOpQueryAllDao extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, ExtractorOpQueryAllDao> {
+            @Query(value = "{call sp()}", procedure = true, op = QueryOperation.queryAll)
+            List<String> bad(Jdbc.ResultExtractor<String> e) throws SQLException;
+        }
+
+        public interface ExtractorOpStreamAllDao extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, ExtractorOpStreamAllDao> {
+            @Query(value = "{call sp()}", procedure = true, op = QueryOperation.streamAll)
+            com.landawn.abacus.util.stream.Stream<String> bad(Jdbc.ResultExtractor<String> e) throws SQLException;
+        }
+
+        public interface ExtractorOpListDao extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, ExtractorOpListDao> {
+            @Query(value = "SELECT name FROM val_item", op = QueryOperation.list)
+            List<String> bad(Jdbc.ResultExtractor<String> e) throws SQLException;
+        }
+
+        public interface CustomPaginateOverloadsDao extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, CustomPaginateOverloadsDao> {
+            default String paginate(final String a, final String b) {
+                return a + b;
+            }
+
+            default String paginate(final String a, final String b, final String c, final String d, final String e, final String f) {
+                return a;
+            }
+
+            default String paginate(final com.landawn.abacus.query.condition.Condition c, final int size,
+                    final Jdbc.BiParametersSetter<PreparedQuery, Object> s, final String extra) {
+                return extra;
+            }
+
+            default String paginate(final String notCond, final int size, final String notSetter) {
+                return notCond;
+            }
+
+            default String queryForCustomSingle(final int id) {
+                return "c:" + id;
+            }
+        }
+
+        public interface NonSelectQueryOnlyOpDao extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, NonSelectQueryOnlyOpDao> {
+            @Query(value = "UPDATE val_item SET name = 'x'", op = QueryOperation.exists)
+            boolean bad() throws SQLException;
+        }
+
+        public interface GenericSameDeclaringCollisionBase<T>
+                extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, GenericSameDeclaringCollisionDao> {
+            String collide(T value);
+
+            default String collide(final String value) {
+                return "s:" + value;
+            }
+        }
+
+        public interface GenericSameDeclaringCollisionDao extends GenericSameDeclaringCollisionBase<String> {
+            @Override
+            default String collide(final String value) {
+                return "d:" + value;
+            }
+        }
+
+        public interface CovariantSiblingA {
+            CharSequence siblingValue() throws SQLException;
+        }
+
+        public interface CovariantSiblingB {
+            String siblingValue() throws SQLException;
+        }
+
+        public interface CovariantSiblingDao
+                extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, CovariantSiblingDao>, CovariantSiblingA, CovariantSiblingB {
+            @Override
+            @Query("SELECT name FROM val_item WHERE id = 1")
+            String siblingValue() throws SQLException;
+        }
+
+        public interface PlainRoutedValDao extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, PlainRoutedValDao> {
+            java.util.concurrent.atomic.AtomicReference<DataSource> ROUTE = new java.util.concurrent.atomic.AtomicReference<>();
+
+            @Override
+            default DataSource dataSource() {
+                return ROUTE.get();
+            }
+        }
+
+        public interface CloseVmErrorQueryDao extends com.landawn.abacus.jdbc.dao.CrudDao<ValidationItem, Long, CloseVmErrorQueryDao> {
+            @Query("SELECT name FROM val_item WHERE id = ?")
+            String findById(long id) throws SQLException;
+        }
+
+        @SuppressWarnings("unused")
+        interface ResolveQuerySamples {
+            @Query(id = { "validId", "bad-id" })
+            void mixedBadId();
+
+            @Query("")
+            void emptySql();
+
+            @Query(id = "emptyMapped")
+            void emptyMapped();
+
+            @Query(id = "timeoutOnly")
+            void timeoutOnly();
+
+            @Query(id = "fetchAndBatchOnly")
+            void fetchAndBatchOnly();
+
+            @Query("<<;")
+            void blockJustOpener();
+
+            @Query("<<123>> BEGIN NULL; END;")
+            void blockDigitLabel();
+
+            @Query("<<lbl;")
+            void blockLabelNoClose();
+
+            @Query("<<lbl BEGIN NULL; END;")
+            void blockLabelWrongClose();
+
+            @Query("<<lbl>>;")
+            void blockLabelNoBody();
+
+            @Query("<<\"quoted\">> BEGIN NULL; END;")
+            void blockQuotedLabel();
+
+            @Query("<<_under>> BEGIN NULL; END;")
+            void blockUnderscoreLabel();
+
+            @Query("<<lbl>> BEGIN NULL; END;")
+            void blockPlainLabel();
+        }
+
+        @Test
+        void resolveQuery_andValidation_andOverrides_andDslPolicyAndRawSetHelpers() throws Exception {
+            final DataSource metaDs = h2;
+            // resolveQuery edge cases (L707, L710, L714, L724, L729, L734, L813, L837)
+            assertThrows(IllegalArgumentException.class,
+                    () -> DaoImpl.resolveQuery(ResolveQuerySamples.class.getMethod("mixedBadId").getAnnotation(Query.class), null));
+            assertThrows(IllegalArgumentException.class,
+                    () -> DaoImpl.resolveQuery(ResolveQuerySamples.class.getMethod("emptySql").getAnnotation(Query.class), null));
+
+            final SqlMapper mapper = new SqlMapper();
+            mapper.add("emptyMapped", com.landawn.abacus.query.ParsedSql.parse(";"));
+            assertThrows(IllegalArgumentException.class,
+                    () -> DaoImpl.resolveQuery(ResolveQuerySamples.class.getMethod("emptyMapped").getAnnotation(Query.class), mapper));
+
+            mapper.add("timeoutOnly", com.landawn.abacus.query.ParsedSql.parse("SELECT 1"), Map.of(SqlMapper.TIMEOUT, "15"));
+            assertNotNull(DaoImpl.resolveQuery(ResolveQuerySamples.class.getMethod("timeoutOnly").getAnnotation(Query.class), mapper));
+
+            mapper.add("fetchAndBatchOnly", com.landawn.abacus.query.ParsedSql.parse("SELECT 1"),
+                    Map.of(SqlMapper.FETCH_SIZE, "50", SqlMapper.BATCH_SIZE, "100"));
+            assertNotNull(DaoImpl.resolveQuery(ResolveQuerySamples.class.getMethod("fetchAndBatchOnly").getAnnotation(Query.class), mapper));
+
+            for (final String name : List.of("blockJustOpener", "blockDigitLabel", "blockLabelNoClose", "blockLabelWrongClose", "blockLabelNoBody",
+                    "blockQuotedLabel", "blockUnderscoreLabel", "blockPlainLabel")) {
+                assertNotNull(DaoImpl.resolveQuery(ResolveQuerySamples.class.getMethod(name).getAnnotation(Query.class), null));
+            }
+
+            // isQueryOnlyOperation (L2704)
+            final Method isQueryOnly = DaoImpl.class.getDeclaredMethod("isQueryOnlyOperation", QueryOperation.class);
+            isQueryOnly.setAccessible(true);
+            for (final QueryOperation op : QueryOperation.values()) {
+                final boolean expected = op == QueryOperation.exists || op == QueryOperation.findFirst || op == QueryOperation.findOnlyOne
+                        || op == QueryOperation.list || op == QueryOperation.query || op == QueryOperation.stream || op == QueryOperation.queryForSingle
+                        || op == QueryOperation.queryForUnique;
+                assertEquals(expected, isQueryOnly.invoke(null, op));
+            }
+            assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(NonSelectQueryOnlyOpDao.class, metaDs));
+
+            // Composite record ID valid, String invalid (L8770)
+            assertDoesNotThrow(() -> JdbcUtil.createDao(CompositeRecIdDao.class, metaDs));
+            assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createDao(InvalidCompositeStringIdDao.class, metaDs));
+
+            // @SqlScript with whitespace id (L9922) and Dsl with NAMED_SQL policy (L9809)
+            assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createDao(WhitespaceSqlScriptIdDao.class, metaDs));
+            assertThrows(IllegalArgumentException.class,
+                    () -> DaoImpl.createDao(CompositeRecIdDao.class, null, metaDs, com.landawn.abacus.query.Dsl.NSC, null, null, null));
+
+            // Duplicate @Bind (3x), reserved @Bind("sysTime"/"sysDate"), missing @Bind (2x) (L3712, L3750, L8513)
+            assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(ThreeDuplicateBindDao.class, metaDs));
+            assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(ReservedSysTimeBindDao.class, metaDs));
+            assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(ReservedSysDateBindDao.class, metaDs));
+            assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createDao(TwoMissingBindNamesDao.class, metaDs));
+
+            // Direct blank-name guard in validateNamedParameterBindings (L3707-3708)
+            final Class<?> queryInfoClass = Class.forName("com.landawn.abacus.jdbc.DaoImpl$QueryInfo");
+            final Method validateNamed = DaoImpl.class.getDeclaredMethod("validateNamedParameterBindings", queryInfoClass, String[].class, String.class);
+            validateNamed.setAccessible(true);
+            assertInstanceOf(UnsupportedOperationException.class,
+                    assertThrows(InvocationTargetException.class, () -> validateNamed.invoke(null, null, new String[] { "   " }, "m")).getCause());
+
+            // Fragments & callbacks & @Deprecated param annotation (L8430, L8546, L8551, L8598, L8620, L8648, L8703)
+            assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createDao(ThreeDuplicateFragmentDao.class, metaDs));
+            assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createDao(PartialMissingFragmentDao.class, metaDs));
+            assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(BindListOnPositionalProcedureDao.class, metaDs));
+            assertDoesNotThrow(() -> JdbcUtil.createDao(UnclosedBraceFragmentDao.class, metaDs));
+            assertDoesNotThrow(() -> JdbcUtil.createDao(DeprecatedParamAnnotationDao.class, metaDs));
+
+            for (final Class<? extends com.landawn.abacus.jdbc.dao.DaoBase> cls : List.of(RowMapperOpFindOnlyOneDao.class, RowMapperOpStreamDao.class,
+                    RowMapperOpListAllDao.class, RowMapperOpUpdateDao.class, ExtractorOpQueryDao.class, ExtractorOpQueryAllDao.class,
+                    ExtractorOpStreamAllDao.class, ExtractorOpListDao.class)) {
+                assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(cls, metaDs));
+            }
+
+            // Custom paginate overloads (L7750-7761), queryForCustomSingle (L4920), generic collision & covariant siblings (L8934, L8953)
+            final CustomPaginateOverloadsDao pagDao = JdbcUtil.createDao(CustomPaginateOverloadsDao.class, metaDs);
+            assertEquals("ab", pagDao.paginate("a", "b"));
+            assertEquals("a", pagDao.paginate("a", "b", "c", "d", "e", "f"));
+            assertEquals("ex", pagDao.paginate(null, 10, null, "ex"));
+            assertEquals("nc", pagDao.paginate("nc", 10, "ns"));
+            assertEquals("c:5", pagDao.queryForCustomSingle(5));
+            assertDoesNotThrow(() -> JdbcUtil.createDao(GenericSameDeclaringCollisionDao.class, metaDs));
+            assertDoesNotThrow(() -> JdbcUtil.createDao(CovariantSiblingDao.class, metaDs));
+
+            // isMoreSpecificOverride direct check for same declaring class, covariant return & JoinEntityHelper (L8934, L8953, L8964-8965)
+            final Method isMoreSpecific = DaoImpl.class.getDeclaredMethod("isMoreSpecificOverride", Method.class, Method.class);
+            isMoreSpecific.setAccessible(true);
+            assertTrue((Boolean) isMoreSpecific.invoke(null, GenericSameDeclaringCollisionBase.class.getMethod("collide", String.class),
+                    GenericSameDeclaringCollisionBase.class.getMethod("collide", Object.class)));
+            assertFalse((Boolean) isMoreSpecific.invoke(null, CovariantSiblingA.class.getMethod("siblingValue"),
+                    CovariantSiblingB.class.getMethod("siblingValue")));
+            assertTrue((Boolean) isMoreSpecific.invoke(null, CovariantSiblingB.class.getMethod("siblingValue"),
+                    CovariantSiblingA.class.getMethod("siblingValue")));
+
+            // collectDaoTypeBindings empty (L8793)
+            final Method collectBindings = DaoImpl.class.getDeclaredMethod("collectDaoTypeBindings", java.lang.reflect.Type.class);
+            collectBindings.setAccessible(true);
+            assertEquals(Map.of(), collectBindings.invoke(null, CovariantSiblingA.class));
+
+            // assignmentOperatorIndex, isDelimitedIdentifier, isRawSetExpression (L7910, L7929-7930, L8055)
+            final Method assignIdx = DaoImpl.class.getDeclaredMethod("assignmentOperatorIndex", String.class);
+            assignIdx.setAccessible(true);
+            assertTrue((Integer) assignIdx.invoke(null, "\"a\"\"b\" = 1") > 0);
+            assertTrue((Integer) assignIdx.invoke(null, "[a]]b] = 1") > 0);
+            assertEquals(-1, assignIdx.invoke(null, "\"a\""));
+
+            final Method isDelimited = DaoImpl.class.getDeclaredMethod("isDelimitedIdentifier", String.class);
+            isDelimited.setAccessible(true);
+            assertFalse((Boolean) isDelimited.invoke(null, ""));
+            assertTrue((Boolean) isDelimited.invoke(null, "\"a\""));
+            assertTrue((Boolean) isDelimited.invoke(null, "`a`"));
+            assertTrue((Boolean) isDelimited.invoke(null, "[a]"));
+            assertFalse((Boolean) isDelimited.invoke(null, "\"a"));
+            assertFalse((Boolean) isDelimited.invoke(null, "`a"));
+            assertFalse((Boolean) isDelimited.invoke(null, "[a"));
+
+            assertFalse(DaoImpl.isRawSetExpression("'a\\=1"));
+            assertTrue(DaoImpl.isRawSetExpression("`a\\` = 1"));
+            assertTrue(DaoImpl.isRawSetExpression("x = 'a\\'b'"));
+            assertFalse(DaoImpl.isRawSetExpression("'a\\' = x"));
+
+            // isPaginationSignature direct branch check (L7750-7761)
+            final Method isPagSig = DaoImpl.class.getDeclaredMethod("isPaginationSignature", Class[].class);
+            isPagSig.setAccessible(true);
+            assertFalse((Boolean) isPagSig.invoke(null, (Object) new Class<?>[] { com.landawn.abacus.query.condition.Condition.class, int.class }));
+            assertFalse((Boolean) isPagSig.invoke(null, (Object) new Class<?>[] { Collection.class, com.landawn.abacus.query.condition.Condition.class,
+                    int.class, Jdbc.BiParametersSetter.class, Jdbc.ResultExtractor.class, String.class }));
+            assertFalse((Boolean) isPagSig.invoke(null,
+                    (Object) new Class<?>[] { com.landawn.abacus.query.condition.Condition.class, int.class, Jdbc.BiParametersSetter.class, String.class }));
+            assertFalse((Boolean) isPagSig.invoke(null, (Object) new Class<?>[] { String.class, int.class, Jdbc.BiParametersSetter.class }));
+            assertFalse((Boolean) isPagSig.invoke(null,
+                    (Object) new Class<?>[] { com.landawn.abacus.query.condition.Condition.class, long.class, Jdbc.BiParametersSetter.class }));
+            assertFalse(
+                    (Boolean) isPagSig.invoke(null, (Object) new Class<?>[] { com.landawn.abacus.query.condition.Condition.class, int.class, String.class }));
+            assertTrue((Boolean) isPagSig.invoke(null, (Object) new Class<?>[] { Collection.class, com.landawn.abacus.query.condition.Condition.class,
+                    int.class, Jdbc.BiParametersSetter.class, Jdbc.BiResultExtractor.class }));
+
+            // forwardedMethodName for large-result preparation methods (L5693, L5698-5699)
+            final Method forwardedName = DaoImpl.class.getDeclaredMethod("forwardedMethodName", String.class);
+            forwardedName.setAccessible(true);
+            assertEquals("prepareQuery", forwardedName.invoke(null, "prepareQueryForLargeResult"));
+            assertEquals("prepareNamedQuery", forwardedName.invoke(null, "prepareNamedQueryForLargeResult"));
+        }
+
+        @Test
+        void prepareQueryCloseVmError_andSqlLiteralSyntaxScanningBranches() throws Exception {
+            // prepareQuery close() throwing VirtualMachineError overrides SQLException (L4591)
+            final DataSource vmDs = mock(DataSource.class);
+            final Connection vmConn = mock(Connection.class);
+            final PreparedStatement vmPs = mock(PreparedStatement.class);
+            when(vmDs.getConnection()).thenReturn(vmConn);
+            when(vmConn.prepareStatement(anyString())).thenReturn(vmPs);
+            when(vmPs.getConnection()).thenReturn(vmConn);
+            Mockito.doThrow(new SQLException("bind-fail")).when(vmPs).setLong(anyInt(), Mockito.anyLong());
+            Mockito.doThrow(new OutOfMemoryError("close-oom")).when(vmPs).close();
+
+            final CloseVmErrorQueryDao vmDao = JdbcUtil.createDao(CloseVmErrorQueryDao.class, vmDs);
+            final OutOfMemoryError oom = assertThrows(OutOfMemoryError.class, () -> vmDao.findById(1L));
+            assertEquals("close-oom", oom.getMessage());
+
+            // withLiteralSyntax, StatementExpressions.columns (HashSet >= 2), null/empty args, routed DAO & HSQLDB detectedSyntax (L4667, 4750, 4910-5102)
+            try (Statement st = keeper.createStatement()) {
+                st.executeUpdate("DELETE FROM val_item");
+                st.execute("INSERT INTO val_item (id, name, code) VALUES (1, 'alpha', 'A1'), (2, 'beta', 'B2')");
+            }
+
+            final JdbcDataSource hsql = new JdbcDataSource();
+            hsql.setURL("jdbc:h2:mem:lit_syntax_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+            try (Connection hc = hsql.getConnection();
+                 Statement hs = hc.createStatement()) {
+                hs.execute("CREATE TABLE val_item (id BIGINT PRIMARY KEY, name VARCHAR(64), code VARCHAR(64))");
+                hs.execute("INSERT INTO val_item (id, name, code) VALUES (1, 'h1', 'C1')");
+            }
+
+            PlainRoutedValDao.ROUTE.set(hsql);
+            try {
+                final PlainRoutedValDao routed = JdbcUtil.createDao(PlainRoutedValDao.class, hsql);
+                // Unordered HashSet with >= 2 columns (L4750)
+                final Set<String> hashCols = new java.util.HashSet<>(List.of("name", "code"));
+                assertEquals(1, routed.list(hashCols, com.landawn.abacus.query.Filters.eq("id", 1L)).size());
+                // getOrNull(id) and getOrNull(id, selectPropNames) (L4924)
+                assertNotNull(routed.getOrNull(1L));
+                assertNotNull(routed.getOrNull(1L, List.of("name")));
+                // Null/empty args early-return in withLiteralSyntax (L4941, L4946)
+                assertThrows(IllegalArgumentException.class, () -> routed.queryForString("name", (com.landawn.abacus.query.condition.Condition) null));
+                assertThrows(IllegalArgumentException.class, () -> routed.queryForString("   ", com.landawn.abacus.query.Filters.eq("id", 1L)));
+                assertThrows(IllegalArgumentException.class, () -> routed.update((Map<String, Object>) null, com.landawn.abacus.query.Filters.eq("id", 1L)));
+                assertThrows(IllegalArgumentException.class, () -> routed.update(Map.of(), com.landawn.abacus.query.Filters.eq("id", 1L)));
+                assertThrows(IllegalArgumentException.class,
+                        () -> routed.update(new ValidationItem(), List.of(), com.landawn.abacus.query.Filters.eq("id", 1L)));
+                // First call detects syntax on routed DAO; second call sees detectedSyntax != null (L4667, L4910, L4950)
+                assertEquals(1, routed.count(com.landawn.abacus.query.Filters.expr("id > 0 // ORDER BY id")));
+                assertEquals(1, routed.count(com.landawn.abacus.query.Filters.expr("id > 0 // ORDER BY id")));
+            } finally {
+                PlainRoutedValDao.ROUTE.set(null);
+            }
+
+            // HSQLDB database: detectedSyntax cached hit inside stripTrailingRowClauses (L5058-5059, L5086-5088, L5102)
+            final org.hsqldb.jdbc.JDBCDataSource hsqldb = new org.hsqldb.jdbc.JDBCDataSource();
+            hsqldb.setUrl("jdbc:hsqldb:mem:hsql_strip_" + UUID.randomUUID());
+            hsqldb.setUser("SA");
+            hsqldb.setPassword("");
+            try (Connection c = hsqldb.getConnection();
+                 Statement st = c.createStatement()) {
+                st.execute("CREATE TABLE val_item (id BIGINT PRIMARY KEY, name VARCHAR(64), code VARCHAR(64))");
+                st.execute("INSERT INTO val_item (id, name, code) VALUES (1, 'v1', 'K1')");
+                final CloseVmErrorQueryDao hsqlDao = JdbcUtil.createDao(CloseVmErrorQueryDao.class, hsqldb);
+                // First call triggers metadata detection for HSQLDB
+                assertEquals(1, hsqlDao.count(com.landawn.abacus.query.Filters.expr("id > 0 -- note\r\n")));
+                // Second call with '//' sees HSQLDB detectedSyntax already cached
+                assertEquals(1, hsqlDao.count(com.landawn.abacus.query.Filters.expr("id > 0 AND name <> '//' ORDER BY id")));
+            }
+
+            // Direct tests for RowSyntax.of, handleLimit, mayNeedLiteralScan, stripTrailingRowClauses, scanRowClauses (L4637, 4793-4794, 4873-4898, 5058-5436)
+            final Class<?> rowSyntaxClass = Class.forName("com.landawn.abacus.jdbc.DaoImpl$RowSyntax");
+            final Class<?> dialectSourceClass = Class.forName("com.landawn.abacus.jdbc.DaoImpl$DialectSource");
+            final Class<?> literalContextClass = DaoSqlLiterals.LiteralContext.class;
+            final Object configuredSrc = Enum.valueOf(dialectSourceClass.asSubclass(Enum.class), "CONFIGURED");
+            final Object metadataSrc = Enum.valueOf(dialectSourceClass.asSubclass(Enum.class), "METADATA");
+            final Object predicateCtx = DaoSqlLiterals.LiteralContext.PREDICATE;
+            final Object columnCtx = DaoSqlLiterals.LiteralContext.COLUMN;
+
+            final Method rowSyntaxOf = rowSyntaxClass.getDeclaredMethod("of", com.landawn.abacus.query.SqlDialect.ProductInfo.class, dialectSourceClass);
+            rowSyntaxOf.setAccessible(true);
+            final Object sqliteSyntax = rowSyntaxOf.invoke(null, new com.landawn.abacus.query.SqlDialect.ProductInfo("SQLite", "3"), configuredSrc);
+            final Object mssqlSyntax = rowSyntaxOf.invoke(null, new com.landawn.abacus.query.SqlDialect.ProductInfo("Microsoft SQL Server", "16"),
+                    configuredSrc);
+            final Object sybaseSyntax = rowSyntaxOf.invoke(null, new com.landawn.abacus.query.SqlDialect.ProductInfo("Sybase", "16"), configuredSrc);
+            final Object mysqlSyntax = rowSyntaxOf.invoke(null, new com.landawn.abacus.query.SqlDialect.ProductInfo("MySQL", "8"), configuredSrc);
+            final Object oracleSyntax = rowSyntaxOf.invoke(null, new com.landawn.abacus.query.SqlDialect.ProductInfo("Oracle", "21"), configuredSrc);
+            final Object snowflakeSyntax = rowSyntaxOf.invoke(null, new com.landawn.abacus.query.SqlDialect.ProductInfo("Snowflake", "8"), configuredSrc);
+            final Object hsqldbSyntax = rowSyntaxOf.invoke(null, new com.landawn.abacus.query.SqlDialect.ProductInfo("HSQL Database Engine", "2"),
+                    configuredSrc);
+            final Object pgSyntax = rowSyntaxOf.invoke(null, new com.landawn.abacus.query.SqlDialect.ProductInfo("PostgreSQL", "16"), configuredSrc);
+            final Object h2Syntax = rowSyntaxOf.invoke(null, new com.landawn.abacus.query.SqlDialect.ProductInfo("H2", "2"), metadataSrc);
+            assertNotNull(mssqlSyntax);
+            assertNotNull(sybaseSyntax);
+
+            // mayNeedLiteralScan (L4873, L4895, L4898)
+            final Method mayNeedScan = DaoImpl.class.getDeclaredMethod("mayNeedLiteralScan", String.class, rowSyntaxClass, boolean.class);
+            mayNeedScan.setAccessible(true);
+            assertTrue((Boolean) mayNeedScan.invoke(null, "name = Q'[abc]'", oracleSyntax, false));
+            assertTrue((Boolean) mayNeedScan.invoke(null, "name = Q'[abc]'", null, false));
+            assertFalse((Boolean) mayNeedScan.invoke(null, "name = Q'[abc]'", mysqlSyntax, false));
+            assertTrue((Boolean) mayNeedScan.invoke(null, "id > 0 // note", snowflakeSyntax, false));
+            assertFalse((Boolean) mayNeedScan.invoke(null, "id > 0", snowflakeSyntax, false));
+            assertTrue((Boolean) mayNeedScan.invoke(null, "id > 0 -- note\r", hsqldbSyntax, false));
+            assertTrue((Boolean) mayNeedScan.invoke(null, "id > 0 -- note\r\n", mysqlSyntax, false));
+            assertFalse((Boolean) mayNeedScan.invoke(null, "id > 0 -- note\n", mysqlSyntax, false));
+
+            // handleLimit (L4793-4794)
+            final Method handleLimit = DaoImpl.class.getDeclaredMethod("handleLimit", com.landawn.abacus.query.condition.Condition.class, int.class,
+                    boolean.class);
+            handleLimit.setAccessible(true);
+            final var critWithOrder = com.landawn.abacus.query.condition.Criteria.builder()
+                    .where(com.landawn.abacus.query.Filters.expr("id > 0 ORDER BY id"))
+                    .orderBy("name")
+                    .build();
+            assertNotNull(handleLimit.invoke(null, critWithOrder, 5, true));
+            assertNotNull(handleLimit.invoke(null, com.landawn.abacus.query.Filters.expr("id > 0 ORDER BY id LIMIT 5"), 1, true));
+
+            // stripTrailingRowClauses with proxy == null (L5058-5059)
+            final Method strip1 = DaoImpl.class.getDeclaredMethod("stripTrailingRowClauses", com.landawn.abacus.query.condition.SqlExpression.class);
+            strip1.setAccessible(true);
+            final var slashExpr = com.landawn.abacus.query.Filters.expr("id > 0 // ORDER BY id");
+            assertSame(slashExpr, strip1.invoke(null, slashExpr));
+
+            // resolveRowSyntax with cached != null and detectedSyntax == null (L5086-5088, L5102)
+            final Method resolveSyntax = DaoImpl.class.getDeclaredMethod("resolveRowSyntax", com.landawn.abacus.jdbc.dao.DaoBase.class,
+                    com.landawn.abacus.util.Holder.class, java.util.concurrent.atomic.AtomicReference.class);
+            resolveSyntax.setAccessible(true);
+            final var cachedRef = new java.util.concurrent.atomic.AtomicReference<Object>(h2Syntax);
+            assertSame(h2Syntax, resolveSyntax.invoke(null, null, null, cachedRef));
+            final CloseVmErrorQueryDao h2Dao = JdbcUtil.createDao(CloseVmErrorQueryDao.class, h2);
+            assertNotNull(resolveSyntax.invoke(null, h2Dao, null, null));
+
+            // scanRowClauses comprehensive lexer branches (L5161-5436)
+            final Method scan6 = DaoImpl.class.getDeclaredMethod("scanRowClauses", String.class, rowSyntaxClass, com.landawn.abacus.jdbc.dao.DaoBase.class,
+                    com.landawn.abacus.util.Holder.class, java.util.concurrent.atomic.AtomicReference.class, literalContextClass);
+            scan6.setAccessible(true);
+            final Object standardSyntax = rowSyntaxClass.getDeclaredField("STANDARD").get(null);
+
+            // Embedded CR, MySQL # vs #{, column comment vs subtraction (L5161-5168)
+            assertNotNull(scan6.invoke(null, "id > 0 -- note\r AND id < 5", standardSyntax, h2Dao, null, null, predicateCtx));
+            assertNotNull(scan6.invoke(null, "id > 0 -- note\r\n AND id < 5", mysqlSyntax, null, null, null, predicateCtx));
+            assertNotNull(scan6.invoke(null, "id > 0 -- note\n AND id < 5", mysqlSyntax, null, null, null, predicateCtx));
+            assertNotNull(scan6.invoke(null, "id = #{id}", standardSyntax, h2Dao, null, null, predicateCtx));
+            assertNotNull(scan6.invoke(null, "id > 0 # note", standardSyntax, h2Dao, null, null, predicateCtx));
+            assertNotNull(scan6.invoke(null, "a - b", h2Syntax, null, null, null, columnCtx));
+            assertThrows(InvocationTargetException.class, () -> scan6.invoke(null, "a -- note", h2Syntax, null, null, null, columnCtx));
+
+            // Executable MySQL comment & optimizer hint with inner opener (L5180, L5185)
+            assertThrows(InvocationTargetException.class, () -> scan6.invoke(null, "/*!50000 id > 0 */", mysqlSyntax, null, null, null, predicateCtx));
+            assertNotNull(scan6.invoke(null, "/*!50000 id > 0 */", h2Syntax, null, null, null, predicateCtx));
+            assertThrows(InvocationTargetException.class, () -> scan6.invoke(null, "/*+ /* hint */ id > 0", oracleSyntax, null, null, null, predicateCtx));
+            assertThrows(InvocationTargetException.class, () -> scan6.invoke(null, "/*+ /* hint */ id > 0", mysqlSyntax, null, null, null, predicateCtx));
+            assertNotNull(scan6.invoke(null, "/*+ /* hint */ */ id > 0", pgSyntax, null, null, null, predicateCtx));
+
+            // HSQLDB charset prefix with escaped quote, SQLite parameter, unresolvedDao triggers (L5226, L5231-5232, L5243)
+            assertNotNull(scan6.invoke(null, "_utf8'a\\' = 'x'", hsqldbSyntax, null, null, null, predicateCtx));
+            assertNotNull(scan6.invoke(null, "id = $param AND code = :c", sqliteSyntax, null, null, null, predicateCtx));
+            assertNotNull(scan6.invoke(null, "id = $a(b)", standardSyntax, h2Dao, null, null, predicateCtx));
+
+            // Brackets, unterminated / escaped quotes, H2 adjacent strings, Postgres unterminated E' (L5267-5302)
+            assertNotNull(scan6.invoke(null, "a[1] = 1 AND b ] c", pgSyntax, null, null, null, predicateCtx));
+            assertNotNull(scan6.invoke(null, "id = 'abc\\", standardSyntax, h2Dao, null, null, predicateCtx));
+            assertNotNull(scan6.invoke(null, "id = \"abc\\def\"", standardSyntax, h2Dao, null, null, predicateCtx));
+            assertThrows(InvocationTargetException.class, () -> scan6.invoke(null, "id = 'a' -- note\n 'b'", standardSyntax, h2Dao, null, null, predicateCtx));
+            assertNotNull(scan6.invoke(null, "id = E'a\\'\n'unterminated", pgSyntax, null, null, null, predicateCtx));
+
+            // Hash params, colons, FETCH FIRST/NEXT/OTHER, LIMIT expressions & functions, repeated ORDER BY (L5327-5436)
+            for (final String sql : List.of("id = #{id}", "id = #", "id = #a", "id::int = 1", "id:", "id = :_id", "id = :1", "id > 0 FETCH NEXT 5 ROWS ONLY",
+                    "id > 0 FETCH FIRST 5 ROWS ONLY", "id > 0 FETCH OTHER", "id > 0 LIMIT [1]", "id > 0 LIMIT (1)", "id > 0 LIMIT @n", "id > 0 LIMIT -1",
+                    "id > 0 LIMIT +1", "id > 0 LIMIT NULL", "id > 0 LIMIT fn(1)", "id > 0 LIMIT s.fn(1)", "id > 0 LIMIT \"fn\"(1)", "id > 0 LIMIT fn + 1",
+                    "id > 0 ORDER BY id ORDER BY name")) {
+                assertNotNull(scan6.invoke(null, sql, pgSyntax, null, null, null, predicateCtx), sql);
+            }
+        }
     }
 }

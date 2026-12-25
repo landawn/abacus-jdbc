@@ -3069,4 +3069,304 @@ class DaoImplGeneratedKeyTest extends TestBase {
             assertNull(entity.id, "Rolling back enclosing transaction must restore initial null ID via copyInitialValues()");
         }
     }
+
+    // ---- Composite-ID isDefaultIdTester and custom INSERT branch coverage ----
+
+    @Table("gk_comp_bean_row")
+    public static class CompBeanRow {
+        @Id
+        private long partA;
+        @Id
+        private String partB;
+        private String label;
+
+        public long getPartA() {
+            return partA;
+        }
+
+        public void setPartA(final long partA) {
+            this.partA = partA;
+        }
+
+        public String getPartB() {
+            return partB;
+        }
+
+        public void setPartB(final String partB) {
+            this.partB = partB;
+        }
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
+
+    public static class CompBeanKey {
+        private long partA;
+        private String partB;
+
+        public CompBeanKey() {
+        }
+
+        public CompBeanKey(final long partA, final String partB) {
+            this.partA = partA;
+            this.partB = partB;
+        }
+
+        public long getPartA() {
+            return partA;
+        }
+
+        public void setPartA(final long partA) {
+            this.partA = partA;
+        }
+
+        public String getPartB() {
+            return partB;
+        }
+
+        public void setPartB(final String partB) {
+            this.partB = partB;
+        }
+    }
+
+    public interface CompBeanKeyDao extends CrudDao<CompBeanRow, CompBeanKey, CompBeanKeyDao> {
+    }
+
+    public static class SubIdentityRow extends IdentityRow {
+    }
+
+    @Table("gk_final_row")
+    public static final class FinalIdentityRow {
+        @Id
+        private Long id;
+        private String name;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    public interface FinalEntityMarkerInsertDao extends Dao<FinalIdentityRow, FinalEntityMarkerInsertDao> {
+        @Query("INSERT INTO gk_final_row (name) VALUES (:name)")
+        void insertBySerializable(@Bind("name") Serializable arg) throws SQLException;
+    }
+
+    public interface MayInsertEntityVariantsDao extends CrudDao<IdentityRow, Long, MayInsertEntityVariantsDao> {
+        @Query("INSERT INTO identity_row (name) VALUES (:name)")
+        void insertSubclass(SubIdentityRow row) throws SQLException;
+
+        @Query("INSERT INTO identity_row (name) VALUES (:name)")
+        void insertMap(Map<String, Object> values) throws SQLException;
+
+        @Query(value = "INSERT INTO identity_row (name) VALUES (?)", collectionAsSingleParameter = true)
+        void insertCollectionAsSingle(java.util.Collection<String> values) throws SQLException;
+
+        @Query(value = "INSERT INTO identity_row (name) VALUES (?)", collectionAsSingleParameter = true)
+        void insertMarkerInterface(Runnable marker) throws SQLException;
+    }
+
+    public interface InvalidBatchInsertThreeParamsDao extends CrudDao<IdentityRow, Long, InvalidBatchInsertThreeParamsDao> {
+        @Query(value = "INSERT INTO identity_row (name) VALUES (?)", batch = true)
+        void badBatchInsert(List<String> rows, int batchSize, String extra) throws SQLException;
+    }
+
+    public interface InvalidOptionalWildcardInsertDao extends CrudDao<IdentityRow, Long, InvalidOptionalWildcardInsertDao> {
+        @Query("INSERT INTO identity_row (name) VALUES (:name)")
+        Optional<?> insertWildcard(IdentityRow row) throws SQLException;
+    }
+
+    public interface InvalidBatchWildcardInsertDao extends CrudDao<IdentityRow, Long, InvalidBatchWildcardInsertDao> {
+        @Query(value = "INSERT INTO identity_row (name) VALUES (:name)", batch = true)
+        List<?> batchInsertWildcard(List<IdentityRow> rows) throws SQLException;
+    }
+
+    @Table("gk_no_auto_prim")
+    public static class NoAutoPrimRow {
+        @Id
+        private long id;
+        private String name;
+
+        public long getId() {
+            return id;
+        }
+
+        public void setId(final long id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    public interface NoAutoPrimInsertDao extends CrudDao<NoAutoPrimRow, Long, NoAutoPrimInsertDao> {
+        @Query("INSERT INTO gk_no_auto_prim (id, name) VALUES (:id, :name)")
+        Optional<Long> insertReturningOptional(NoAutoPrimRow row) throws SQLException;
+
+        @Query(value = "INSERT INTO gk_no_auto_prim (id, name) VALUES (:id, :name)", batch = true)
+        ArrayList<Long> batchInsertReturningArrayList(List<NoAutoPrimRow> rows) throws SQLException;
+    }
+
+    public interface NoAutoBoxedInsertDao extends CrudDao<IdentityRow, Long, NoAutoBoxedInsertDao> {
+        @Query("INSERT INTO gk_no_auto_boxed (name) VALUES (:name)")
+        long insertReturningPrimitiveLong(IdentityRow row) throws SQLException;
+
+        @Query(value = "INSERT INTO gk_no_auto_boxed (name) VALUES (:name)", batch = true)
+        ArrayList<Long> batchInsertAuditReturningArrayList(List<String> names) throws SQLException;
+    }
+
+    @Nested
+    class CustomInsertAndCompositeKeyBranchTests {
+
+        @Test
+        void compositeBeanKey_isDefaultIdTester_handlesNullPartialEntityIdAndFullBeanKeys() throws SQLException {
+            final DataSource ds = mock(DataSource.class);
+            final Connection conn = mock(Connection.class);
+            final java.sql.PreparedStatement ps = mock(java.sql.PreparedStatement.class);
+            final ResultSet genKeys = mock(ResultSet.class);
+            final java.sql.ResultSetMetaData keyMeta = mock(java.sql.ResultSetMetaData.class);
+            when(ds.getConnection()).thenReturn(conn);
+            when(conn.prepareStatement(anyString(), any(String[].class))).thenReturn(ps);
+            when(ps.getConnection()).thenReturn(conn);
+            when(ps.executeUpdate()).thenReturn(1);
+            when(ps.getGeneratedKeys()).thenReturn(genKeys);
+            when(genKeys.getMetaData()).thenReturn(keyMeta);
+
+            final CompBeanKeyDao dao = JdbcUtil.createDao(CompBeanKeyDao.class, ds);
+
+            // 1. Partial generated key (1 column -> EntityId with non-default partA=7)
+            when(keyMeta.getColumnCount()).thenReturn(1);
+            when(keyMeta.getColumnLabel(1)).thenReturn("part_a");
+            when(genKeys.next()).thenReturn(true, false);
+            when(genKeys.getObject(1)).thenReturn(7L);
+            when(genKeys.getLong(1)).thenReturn(7L);
+            final CompBeanRow rowPartial = new CompBeanRow();
+            rowPartial.setPartB("B1");
+            rowPartial.setLabel("partial");
+            final CompBeanKey partialResult = dao.insert(rowPartial);
+            assertEquals(7L, partialResult.getPartA());
+            assertEquals("B1", partialResult.getPartB());
+
+            // 2. Partial generated key with default value (partA=0 -> EntityId isDefault=true)
+            when(genKeys.next()).thenReturn(true, false);
+            when(genKeys.getObject(1)).thenReturn(0L);
+            when(genKeys.getLong(1)).thenReturn(0L);
+            final CompBeanRow rowPartialDefault = new CompBeanRow();
+            rowPartialDefault.setPartA(5L);
+            rowPartialDefault.setPartB("B2");
+            rowPartialDefault.setLabel("partial-default");
+            final CompBeanKey partialDefaultResult = dao.insert(rowPartialDefault);
+            assertEquals(5L, partialDefaultResult.getPartA());
+            assertEquals("B2", partialDefaultResult.getPartB());
+
+            // 3. Full generated composite key bean with all default values (partA=0, partB=null)
+            when(keyMeta.getColumnCount()).thenReturn(2);
+            when(keyMeta.getColumnLabel(1)).thenReturn("part_a");
+            when(keyMeta.getColumnLabel(2)).thenReturn("part_b");
+            when(genKeys.next()).thenReturn(true, false);
+            when(genKeys.getObject(1)).thenReturn(0L);
+            when(genKeys.getLong(1)).thenReturn(0L);
+            when(genKeys.getObject(2)).thenReturn(null);
+            when(genKeys.getString(2)).thenReturn(null);
+            final CompBeanRow rowFullDefault = new CompBeanRow();
+            rowFullDefault.setPartA(9L);
+            rowFullDefault.setPartB("B3");
+            rowFullDefault.setLabel("full-default");
+            final CompBeanKey fullDefaultResult = dao.insert(rowFullDefault);
+            assertEquals(9L, fullDefaultResult.getPartA());
+            assertEquals("B3", fullDefaultResult.getPartB());
+
+            // 4. Full generated composite key bean with non-default values
+            when(genKeys.next()).thenReturn(true, false);
+            when(genKeys.getObject(1)).thenReturn(11L);
+            when(genKeys.getLong(1)).thenReturn(11L);
+            when(genKeys.getObject(2)).thenReturn("GEN");
+            when(genKeys.getString(2)).thenReturn("GEN");
+            final CompBeanRow rowFull = new CompBeanRow();
+            rowFull.setLabel("full");
+            final CompBeanKey fullResult = dao.insert(rowFull);
+            assertEquals(11L, fullResult.getPartA());
+            assertEquals("GEN", fullResult.getPartB());
+        }
+
+        @Test
+        void customInsertValidation_rejectsThreeParamBatchAndWildcardReturnTypes_andAcceptsMayInsertVariants() {
+            final DataSource ds = mock(DataSource.class);
+
+            assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidBatchInsertThreeParamsDao.class, ds));
+            assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidOptionalWildcardInsertDao.class, ds));
+            assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidBatchWildcardInsertDao.class, ds));
+
+            final FinalEntityMarkerInsertDao finalDao = JdbcUtil.createDao(FinalEntityMarkerInsertDao.class, ds);
+            final MayInsertEntityVariantsDao variantsDao = JdbcUtil.createDao(MayInsertEntityVariantsDao.class, ds);
+            assertTrue(finalDao != null && variantsDao != null);
+        }
+
+        @Test
+        @Tag("integration")
+        void customInsert_withoutGeneratedKeys_handlesOptionalDefaultFilterNullEntityIdAndArrayListReturn() throws SQLException {
+            final JdbcDataSource ds = new JdbcDataSource();
+            ds.setURL("jdbc:h2:mem:gk_no_gen_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+            try (Connection conn = ds.getConnection();
+                 Statement st = conn.createStatement()) {
+                st.execute("CREATE TABLE gk_no_auto_prim (id BIGINT PRIMARY KEY, name VARCHAR(64))");
+                st.execute("CREATE TABLE gk_no_auto_boxed (name VARCHAR(64))");
+
+                final NoAutoPrimInsertDao primDao = JdbcUtil.createDao(NoAutoPrimInsertDao.class, ds);
+
+                // Non-default explicit ID without generated key -> Optional present
+                final NoAutoPrimRow explicit = new NoAutoPrimRow();
+                explicit.setId(42L);
+                explicit.setName("explicit");
+                assertEquals(Optional.of(42L), primDao.insertReturningOptional(explicit));
+
+                // Default (0L) ID without generated key -> Optional.empty via !isDefaultIdTester filter
+                final NoAutoPrimRow defaultZero = new NoAutoPrimRow();
+                defaultZero.setId(0L);
+                defaultZero.setName("zero");
+                assertEquals(Optional.empty(), primDao.insertReturningOptional(defaultZero));
+
+                // Batch insert declaring ArrayList<Long> when generated keys come back empty (List.of())
+                final NoAutoPrimRow batchRow = new NoAutoPrimRow();
+                batchRow.setId(100L);
+                batchRow.setName("b1");
+                final ArrayList<Long> batchIds = primDao.batchInsertReturningArrayList(List.of(batchRow));
+                assertEquals(List.of(100L), batchIds);
+
+                // Custom single insert returning primitive long when entity ID is null and no key returned -> 0L
+                final NoAutoBoxedInsertDao boxedDao = JdbcUtil.createDao(NoAutoBoxedInsertDao.class, ds);
+                final IdentityRow nullIdRow = new IdentityRow();
+                nullIdRow.setName("no-key");
+                assertEquals(0L, boxedDao.insertReturningPrimitiveLong(nullIdRow));
+
+                // Non-entity batch insert returning ArrayList<Long> when finishBatch returns List.of() -> converts to ArrayList
+                final ArrayList<Long> auditIds = boxedDao.batchInsertAuditReturningArrayList(List.of("a1"));
+                assertTrue(auditIds instanceof ArrayList);
+                assertTrue(auditIds.isEmpty());
+
+                st.execute("SHUTDOWN");
+            }
+        }
+    }
 }

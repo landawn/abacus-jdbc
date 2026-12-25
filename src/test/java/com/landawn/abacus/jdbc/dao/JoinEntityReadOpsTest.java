@@ -1423,4 +1423,76 @@ class JoinEntityReadOpsTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> dao.loadJoinEntities(parent, nineNames));
         assertThrows(IllegalArgumentException.class, () -> dao.loadJoinEntities(parent, nineNameSet));
     }
+
+    @Test
+    void loadJoinEntitiesIfAbsent_MultiPropFallsBackToAllDiscoveredNamesWhenMetadataUnavailable() throws SQLException {
+        final CheckedValAddrUserDao dao = mock(CheckedValAddrUserDao.class, CALLS_REAL_METHODS);
+        final ValAddrUser owner = new ValAddrUser(1L, 10L);
+        final List<String> propNames = List.of("orders", "address");
+        final List<String> selection = List.of("id");
+
+        doReturn(null).when(dao).targetDaoInterface();
+        doReturn(ValAddrUser.class).when(dao).targetEntityClass();
+        doReturn("val_addr_user").when(dao).targetTableName();
+        doNothing().when(dao).loadJoinEntitiesIfAbsent(same(owner), any(String.class), eq(selection));
+
+        try (MockedStatic<JoinInfo> joinInfo = Mockito.mockStatic(JoinInfo.class)) {
+            joinInfo.when(() -> JoinInfo.getJoinEntityPropNamesByType(isNull(), eq(ValAddrUser.class), eq("val_addr_user"), eq(ValOrder.class)))
+                    .thenReturn(propNames);
+
+            dao.loadJoinEntitiesIfAbsent(owner, ValOrder.class, selection);
+        }
+
+        verify(dao).loadJoinEntitiesIfAbsent(same(owner), eq("orders"), eq(selection));
+        verify(dao).loadJoinEntitiesIfAbsent(same(owner), eq("address"), eq(selection));
+
+        // When metadata is available, only absent properties are loaded
+        owner.setOrders(List.of());
+        doReturn(CheckedValAddrUserDao.class).when(dao).targetDaoInterface();
+        try (MockedStatic<JoinInfo> joinInfo = Mockito.mockStatic(JoinInfo.class)) {
+            joinInfo.when(() -> JoinInfo.getJoinEntityPropNamesByType(eq(CheckedValAddrUserDao.class), eq(ValAddrUser.class), eq("val_addr_user"),
+                    eq(ValOrder.class))).thenReturn(propNames);
+            joinInfo.when(() -> JoinInfo.getEntityJoinInfo(eq(CheckedValAddrUserDao.class), eq(ValAddrUser.class), eq("val_addr_user")))
+                    .thenReturn(Collections.emptyMap());
+
+            dao.loadJoinEntitiesIfAbsent(owner, ValOrder.class, selection);
+        }
+        verify(dao, times(1)).loadJoinEntitiesIfAbsent(same(owner), eq("orders"), eq(selection));
+        verify(dao, times(2)).loadJoinEntitiesIfAbsent(same(owner), eq("address"), eq(selection));
+    }
+
+    @Test
+    void joinLoader_HandlesEmptyInputsAndIncompleteDaoMetadataWithoutError() throws SQLException {
+        final CheckedValAddrUserDao dao = mock(CheckedValAddrUserDao.class);
+        final ValAddrUser owner = new ValAddrUser(1L, 10L);
+
+        // Null parent or empty class collections are no-ops
+        JoinLoader.load(dao, null, List.of(ValOrder.class));
+        JoinLoader.load(dao, owner, List.of());
+        JoinLoader.load(dao, owner, null);
+        JoinLoader.loadBatches(dao, List.of(), List.of(ValOrder.class), 2);
+        JoinLoader.loadBatches(dao, List.of(owner), List.of(), 2);
+        JoinLoader.loadBatches(dao, List.of(owner), null, 2);
+        verify(dao, never()).loadJoinEntities(any(ValAddrUser.class), any(Class.class));
+        verify(dao, never()).loadJoinEntities(anyCollection(), any(Class.class));
+
+        // Missing DAO metadata skips checkKeys and still delegates per-class loads
+        doReturn(null).when(dao).targetDaoInterface();
+        doReturn(ValAddrUser.class).when(dao).targetEntityClass();
+        doReturn("val_addr_user").when(dao).targetTableName();
+        JoinLoader.load(dao, owner, BOTH_VAL_CLASSES);
+
+        doReturn(CheckedValAddrUserDao.class).when(dao).targetDaoInterface();
+        doReturn(null).when(dao).targetEntityClass();
+        doReturn("val_addr_user").when(dao).targetTableName();
+        JoinLoader.load(dao, owner, BOTH_VAL_CLASSES);
+
+        doReturn(CheckedValAddrUserDao.class).when(dao).targetDaoInterface();
+        doReturn(ValAddrUser.class).when(dao).targetEntityClass();
+        doReturn(null).when(dao).targetTableName();
+        JoinLoader.load(dao, owner, BOTH_VAL_CLASSES);
+
+        verify(dao, times(3)).loadJoinEntities(same(owner), eq(ValOrder.class));
+        verify(dao, times(3)).loadJoinEntities(same(owner), eq(ValAddress.class));
+    }
 }

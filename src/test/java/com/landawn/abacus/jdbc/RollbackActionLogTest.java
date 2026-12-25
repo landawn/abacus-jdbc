@@ -2055,6 +2055,102 @@ class RollbackActionLogTest extends TestBase {
         return RollbackActionLog.captureIdValues(List.of(holders), List.of("id"), beanInfo);
     }
 
+    @Test
+    void savepointReservationAndMark_obsolescenceAndScopeMatchingCoverClearedReferences() throws Exception {
+        final Object scopeA = new Object();
+        final Object scopeB = new Object();
+
+        // 1. SavepointReservation.isObsolete() when not cancelled but scopeRef is cleared.
+        final var reservation = new RollbackActionLog.SavepointReservation(scopeA);
+        assertFalse(reservation.isObsolete());
+        final var resScopeRef = RollbackActionLog.SavepointReservation.class.getDeclaredField("scopeRef");
+        resScopeRef.setAccessible(true);
+        ((WeakReference<?>) resScopeRef.get(reservation)).clear();
+        assertTrue(reservation.isObsolete());
+
+        // 2. SavepointMark.belongsTo() branches via releaseMark():
+        //    discarded mark, unconfirmed reservation (matching vs non-matching), plain mark (no scope vs matching/non-matching).
+        final RollbackActionLog log = new RollbackActionLog();
+        final var discardedMark = log.mark(new Object(), true);
+        discardedMark.discard();
+
+        final var resA = new RollbackActionLog.SavepointReservation(scopeA);
+        final var resMark = log.mark(resA); // unconfirmed reservation mark
+
+        final Object plainSp = new Object();
+        final var plainNoScope = log.mark(plainSp, true);
+
+        final Object boundSp = new Object();
+        final var plainBound = log.mark(boundSp, true);
+        plainBound.bindToScope(new WeakReference<>(scopeA));
+
+        // Non-matching release visits discardedMark (!discarded), resMark (reservation.isFor false),
+        // plainNoScope (nestedScope == null), and plainBound (nestedScope.refersTo false).
+        log.releaseMark(scopeB);
+        assertFalse(resMark.isObsolete());
+        assertFalse(plainNoScope.isObsolete());
+        assertFalse(plainBound.isObsolete());
+
+        // Matching release discards plainBound via nestedScope.refersTo(scopeA), then resMark via reservation.isFor(scopeA).
+        log.releaseMark(scopeA);
+        assertTrue(plainBound.isObsolete());
+        assertFalse(resMark.isObsolete());
+        log.releaseMark(scopeA);
+        assertTrue(resMark.isObsolete());
+
+        // 3. SavepointMark.isBoundToNestedScope() via runNewestFirstSinceKnownMark():
+        //    (a) confirmed reservation mark defers actions, (b) active mark with cleared nestedScope runs actions immediately.
+        final RollbackActionLog deferredLog = new RollbackActionLog();
+        final List<String> ran = new ArrayList<>();
+        final var confirmedRes = new RollbackActionLog.SavepointReservation(scopeA);
+        confirmedRes.confirm();
+        deferredLog.mark(confirmedRes);
+        deferredLog.add(() -> ran.add("after-confirmed-res"));
+        assertTrue(deferredLog.runNewestFirstSinceKnownMark(scopeA, e -> fail(e)));
+        assertEquals(List.of(), ran, "confirmed reservation mark is bound to a nested scope and defers rollback");
+
+        final RollbackActionLog clearedScopeLog = new RollbackActionLog();
+        final Object liveSp = new Object();
+        final var clearedScopeMark = clearedScopeLog.mark(liveSp, true);
+        final WeakReference<Object> clearedScopeRef = new WeakReference<>(scopeB);
+        clearedScopeRef.clear();
+        clearedScopeMark.bindToScope(clearedScopeRef);
+        clearedScopeLog.add(() -> ran.add("after-cleared-scope"));
+        assertTrue(clearedScopeLog.runNewestFirstSinceKnownMark(liveSp, e -> fail(e)));
+        assertEquals(List.of("after-cleared-scope"), ran, "active mark with cleared nestedScope runs actions immediately");
+
+        // 4. SavepointMark.isObsolete() for active == true and active == false across savepointRef/nestedScope states.
+        final var markSpRef = RollbackActionLog.SavepointMark.class.getDeclaredField("savepointRef");
+        markSpRef.setAccessible(true);
+
+        // Active marks: obsolete only when savepointRef is cleared AND (nestedScope == null || nestedScope cleared).
+        final var activeNoScope = new RollbackActionLog.SavepointMark(new Object(), true);
+        assertFalse(activeNoScope.isObsolete());
+        ((WeakReference<?>) markSpRef.get(activeNoScope)).clear();
+        assertTrue(activeNoScope.isObsolete());
+
+        final var activeWithScope = new RollbackActionLog.SavepointMark(new Object(), true);
+        final WeakReference<Object> activeScopeRef = new WeakReference<>(scopeA);
+        activeWithScope.bindToScope(activeScopeRef);
+        ((WeakReference<?>) markSpRef.get(activeWithScope)).clear();
+        assertFalse(activeWithScope.isObsolete(), "live nestedScope keeps active mark alive after savepoint GC");
+        activeScopeRef.clear();
+        assertTrue(activeWithScope.isObsolete(), "active mark becomes obsolete once both savepoint and nestedScope are cleared");
+
+        // Inactive (pending) marks: obsolete when savepointRef is cleared OR (nestedScope != null && nestedScope cleared).
+        final var inactiveNoScope = new RollbackActionLog.SavepointMark(new Object(), false);
+        assertFalse(inactiveNoScope.isObsolete());
+        ((WeakReference<?>) markSpRef.get(inactiveNoScope)).clear();
+        assertTrue(inactiveNoScope.isObsolete());
+
+        final var inactiveWithScope = new RollbackActionLog.SavepointMark(new Object(), false);
+        final WeakReference<Object> inactiveScopeRef = new WeakReference<>(scopeA);
+        inactiveWithScope.bindToScope(inactiveScopeRef);
+        assertFalse(inactiveWithScope.isObsolete(), "live savepoint and live nestedScope keep pending mark alive");
+        inactiveScopeRef.clear();
+        assertTrue(inactiveWithScope.isObsolete(), "cleared nestedScope makes pending mark obsolete even with live savepoint");
+    }
+
     private static final class RestoreHolder {
         private Object id;
         private Throwable getterFailure;

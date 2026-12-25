@@ -4948,4 +4948,79 @@ public class SqlTransactionTest extends TestBase {
         verify(connection).close();
         assertFalse(JdbcUtil.isInTransaction(dataSource));
     }
+
+    @Test
+    void createdBy_pushAndPopSuspendedHandlesEmptyNestedAndOutOfOrderPops() throws SQLException {
+        final SqlTransaction.CreatedBy registry = SqlTransaction.CreatedBy.JDBC_UTIL;
+        final TransactionContext ctx1 = new TransactionContext(dataSource, connection, IsolationLevel.DEFAULT, registry, false, false);
+        final TransactionContext ctx2 = new TransactionContext(dataSource, connection, IsolationLevel.DEFAULT, registry, false, false);
+        final TransactionContext ctx3 = new TransactionContext(dataSource, connection, IsolationLevel.DEFAULT, registry, false, false);
+
+        try {
+            // Pop when suspendedChains ThreadLocal is empty/null.
+            assertDoesNotThrow(() -> registry.popSuspended(ctx1));
+
+            // Push two suspended chains (hits stack == null then stack != null).
+            registry.pushSuspended(ctx1);
+            registry.pushSuspended(ctx2);
+
+            // Pop a context not present in stack (walks full loop without matching; stack stays non-empty).
+            registry.popSuspended(ctx3);
+
+            // Pop ctx1 (below top), leaving ctx2; then pop ctx2 to clear ThreadLocal.
+            registry.popSuspended(ctx1);
+            registry.popSuspended(ctx2);
+        } finally {
+            registry.popSuspended(ctx2);
+            registry.popSuspended(ctx1);
+        }
+    }
+
+    @Test
+    void createdBy_usesHolderThroughAnotherSourceChecksMultipleContextsAndUnwrappedTargets() throws SQLException {
+        final SqlTransaction.CreatedBy registry = SqlTransaction.CreatedBy.JDBC_UTIL;
+        final DataSource dsA = Mockito.mock(DataSource.class);
+        final DataSource dsB = Mockito.mock(DataSource.class);
+        final DataSource targetC = Mockito.mock(DataSource.class);
+        final org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy proxyC = new org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy(
+                targetC);
+
+        final Object holderA = new org.springframework.jdbc.datasource.ConnectionHolder(connection);
+        final Object holderB = new org.springframework.jdbc.datasource.ConnectionHolder(connection);
+        final Object holderC = new org.springframework.jdbc.datasource.ConnectionHolder(connection);
+
+        final JdbcUtil.SpringBinding bindingA = new JdbcUtil.SpringBinding(dsA, dsA, holderA);
+        final JdbcUtil.SpringBinding bindingB = new JdbcUtil.SpringBinding(dsB, dsB, holderB);
+
+        final TransactionContext ctxA = new TransactionContext(dsA, connection, IsolationLevel.DEFAULT, registry, false, false, bindingA);
+        final TransactionContext ctxB = new TransactionContext(dsB, connection, IsolationLevel.DEFAULT, registry, false, false, bindingB);
+        ctxA.enterScope(IsolationLevel.DEFAULT);
+        ctxB.enterScope(IsolationLevel.DEFAULT);
+
+        org.springframework.transaction.support.TransactionSynchronizationManager.bindResource(dsA, holderA);
+        org.springframework.transaction.support.TransactionSynchronizationManager.bindResource(dsB, holderB);
+        try {
+            TransactionContext.putTransaction(ctxA);
+            TransactionContext.putTransaction(ctxB);
+
+            // 1. Neither directBound nor unwrappedBound is present for proxyC -> returns false immediately.
+            assertFalse(registry.usesHolderThroughAnotherSource(proxyC));
+
+            // 2. Bind holderC to targetC (so for proxyC: directBound == null, unwrappedBound == holderC).
+            //    Checks both ctxA (resolved=false->true, does not share) and ctxB (resolved=true, does not share), returning false.
+            org.springframework.transaction.support.TransactionSynchronizationManager.bindResource(targetC, holderC);
+            assertFalse(registry.usesHolderThroughAnotherSource(proxyC));
+
+            // 3. Rebind targetC to holderB -> matches ctxB and returns true.
+            org.springframework.transaction.support.TransactionSynchronizationManager.unbindResource(targetC);
+            org.springframework.transaction.support.TransactionSynchronizationManager.bindResource(targetC, holderB);
+            assertTrue(registry.usesHolderThroughAnotherSource(proxyC));
+        } finally {
+            registry.replace(dsA, null);
+            registry.replace(dsB, null);
+            org.springframework.transaction.support.TransactionSynchronizationManager.unbindResourceIfPossible(targetC);
+            org.springframework.transaction.support.TransactionSynchronizationManager.unbindResourceIfPossible(dsA);
+            org.springframework.transaction.support.TransactionSynchronizationManager.unbindResourceIfPossible(dsB);
+        }
+    }
 }

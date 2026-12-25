@@ -569,6 +569,58 @@ class JoinInfoBatchAndLifecycleTest extends TestBase {
 
             assertTrue(joinInfo.isManyToManyJoin());
         }
+
+        @Test
+        void defaultPackageManyToManyResolvesMiddleEntityWithoutPackagePrefix(@TempDir final Path defaultPkgDir) throws Exception {
+            final Path srcDir = Files.createDirectories(defaultPkgDir.resolve("src"));
+            final Path classesDir = Files.createDirectories(defaultPkgDir.resolve("classes"));
+            final Map<String, String> defaultPkgSources = Map.of("DefaultPkgOwner", """
+                    import com.landawn.abacus.annotation.JoinedBy;
+
+                    public class DefaultPkgOwner {
+                        private long ownerId;
+                        @JoinedBy("ownerId = DefaultPkgLink.ownerId, DefaultPkgLink.targetId = targetId")
+                        private DefaultPkgTarget target;
+
+                        public long getOwnerId() { return ownerId; }
+                        public void setOwnerId(long ownerId) { this.ownerId = ownerId; }
+                        public DefaultPkgTarget getTarget() { return target; }
+                        public void setTarget(DefaultPkgTarget target) { this.target = target; }
+                    }
+                    """, "DefaultPkgTarget", """
+                    public class DefaultPkgTarget {
+                        private long targetId;
+                        public long getTargetId() { return targetId; }
+                        public void setTargetId(long targetId) { this.targetId = targetId; }
+                    }
+                    """, "DefaultPkgLink", """
+                    public class DefaultPkgLink {
+                        private long ownerId;
+                        private long targetId;
+                        public long getOwnerId() { return ownerId; }
+                        public void setOwnerId(long ownerId) { this.ownerId = ownerId; }
+                        public long getTargetId() { return targetId; }
+                        public void setTargetId(long targetId) { this.targetId = targetId; }
+                    }
+                    """);
+            final List<String> args = new ArrayList<>(
+                    List.of("-encoding", "UTF-8", "-proc:none", "-classpath", System.getProperty("java.class.path"), "-d", classesDir.toString()));
+            for (final Map.Entry<String, String> entry : defaultPkgSources.entrySet()) {
+                final Path file = srcDir.resolve(entry.getKey() + ".java");
+                Files.writeString(file, entry.getValue());
+                args.add(file.toString());
+            }
+            final ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
+            final int exitCode = TestJavaCompiler.run(diagnostics, args.toArray(new String[0]));
+            assertEquals(0, exitCode, () -> diagnostics.toString(StandardCharsets.UTF_8));
+
+            try (URLClassLoader loader = new URLClassLoader(new URL[] { classesDir.toUri().toURL() }, JoinInfoBatchAndLifecycleTest.class.getClassLoader())) {
+                final Class<?> defaultOwner = Class.forName("DefaultPkgOwner", true, loader);
+                final JoinInfo joinInfo = new JoinInfo(defaultOwner, "default_pkg_owner", "target", false);
+                assertTrue(joinInfo.isManyToManyJoin());
+                assertEquals(List.of("ownerId"), joinInfo.sourcePropNames());
+            }
+        }
     }
 
     // ---- Constructor guards & SQL plan validation ----
@@ -723,6 +775,201 @@ class JoinInfoBatchAndLifecycleTest extends TestBase {
         final String presentKeySql = join.selectSqlPlan(PSC)._1.apply(List.of("ownerId", "label", "label"));
         assertEquals("SELECT owner_id AS \"ownerId\", label AS \"label\", label AS \"label\" FROM scalar_child WHERE owner_id = ?", missingKeySql);
         assertEquals("SELECT owner_id AS \"ownerId\", label AS \"label\", label AS \"label\" FROM scalar_child WHERE owner_id = ?", presentKeySql);
+
+        // Two source columns joined to the same referenced column add that referenced column only once in withMissingProps.
+        final JoinInfo sharedRefJoin = new JoinInfo(DuplicateTargetKeyOwner.class, "dup_target_owner", "children", false);
+        final String dedupedKeySql = sharedRefJoin.selectSqlPlan(PSC)._1.apply(List.of("label"));
+        assertEquals("SELECT owner_id AS \"ownerId\", label AS \"label\" FROM scalar_child WHERE (owner_id = ?) AND (owner_id = ?)", dedupedKeySql);
+    }
+
+    @Test
+    void constructorGuardsConcreteMapMissingRightDotAndMissingDirectReferencedProps() {
+        // Concrete Map subclass with 0 generic parameters hits paramTypes.size() < 2 -> referencedEntityType == null.
+        final IllegalArgumentException concreteMapEx = assertThrows(IllegalArgumentException.class,
+                () -> new JoinInfo(ExtraGuardOwner.class, "extra_owner", "concreteMap", false));
+        assertTrue(concreteMapEx.getMessage().contains("not an entity type"), concreteMapEx.getMessage());
+
+        // M2M with right[0] missing dot (dotIndexInRight0 < 0).
+        final IllegalArgumentException noDotRightEx = assertThrows(IllegalArgumentException.class,
+                () -> new JoinInfo(ExtraGuardOwner.class, "extra_owner", "noDotInRight0", false));
+        assertTrue(noDotRightEx.getMessage().contains("many-many join"), noDotRightEx.getMessage());
+
+        // Direct join missing referenced property in both shorthand (1-token) and explicit (2-token) forms.
+        final IllegalArgumentException missingShort = assertThrows(IllegalArgumentException.class,
+                () -> new JoinInfo(ExtraGuardOwner.class, "extra_owner", "missingRefShorthand", false));
+        assertTrue(missingShort.getMessage().contains("onlyInOwner"), missingShort.getMessage());
+        final IllegalArgumentException missingExplicit = assertThrows(IllegalArgumentException.class,
+                () -> new JoinInfo(ExtraGuardOwner.class, "extra_owner", "missingRefExplicit", false));
+        assertTrue(missingExplicit.getMessage().contains("noSuchRefProp"), missingExplicit.getMessage());
+    }
+
+    @Test
+    void manyToManyAndDirectPlanTemplatesValidateAllMalformedClausesAndCatchBranches() {
+        final JoinInfo m2m = new JoinInfo(TeamOwner.class, "team_owner", "users", false);
+
+        // 1. leftSelectSql missing WHERE (L486)
+        assertThrows(IllegalStateException.class, () -> {
+            final Dsl dsl = mock(Dsl.class, delegatesTo(PSC));
+            final SqlBuilder leftSelect = mock(SqlBuilder.class, RETURNS_SELF);
+            doReturn(leftSelect).when(dsl).selectFrom(ReservedUser.class);
+            when(leftSelect.build()).thenReturn(new SP("SELECT id FROM user", ImmutableList.empty()));
+            m2m.selectSqlPlan(dsl);
+        });
+
+        // 2. middleSelectSql malformed variations: missing SELECT prop, missing WHERE prop, missing FROM, WHERE before FROM, empty FROM table (L509, L513)
+        for (final String badMiddle : List.of("SELECT", "SELECT userId FROM team_link WHERE", "SELECT userId WHERE teamId = ?",
+                "SELECT userId WHERE teamId = ? FROM team_link", "SELECT userId FROM   WHERE teamId = ?")) {
+            assertThrows(IllegalStateException.class, () -> {
+                final Dsl dsl = mock(Dsl.class, delegatesTo(PSC));
+                final SqlBuilder middle = mock(SqlBuilder.class, RETURNS_SELF);
+                doReturn(middle).when(dsl).select(List.of("userId"));
+                when(middle.build()).thenReturn(new SP(badMiddle, ImmutableList.empty()));
+                m2m.selectSqlPlan(dsl);
+            }, badMiddle);
+        }
+
+        // 3. leftSelectSql malformed FROM variations: missing FROM, WHERE before FROM, empty FROM table (L519, L525)
+        for (final String badLeft : List.of("SELECT id WHERE id IN (?, ?, ?)", "SELECT id WHERE id IN (?, ?, ?) FROM user",
+                "SELECT id FROM   WHERE id IN (?, ?, ?)")) {
+            assertThrows(IllegalStateException.class, () -> {
+                final Dsl dsl = mock(Dsl.class, delegatesTo(PSC));
+                final SqlBuilder left = mock(SqlBuilder.class, RETURNS_SELF);
+                doReturn(left).when(dsl).selectFrom(ReservedUser.class);
+                when(left.build()).thenReturn(new SP(badLeft, ImmutableList.empty()));
+                m2m.selectSqlPlan(dsl);
+            }, badLeft);
+        }
+
+        // 4. leftSelectSqlForBatch missing FROM (L583)
+        assertThrows(IllegalStateException.class, () -> {
+            final Dsl dsl = mock(Dsl.class, delegatesTo(PSC));
+            final SqlBuilder batchLeft = mock(SqlBuilder.class, RETURNS_SELF);
+            doReturn(batchLeft).when(dsl).select(JdbcUtil.getSelectPropNames(ReservedUser.class));
+            when(batchLeft.build()).thenReturn(new SP("SELECT id", ImmutableList.empty()));
+            m2m.selectSqlPlan(dsl);
+        });
+
+        // 5. Rethrow IllegalArgumentException from batch alias rendering when message is null, unrelated, or leftQualifierFromCond != null (L542-543)
+        for (final IllegalArgumentException injected : List.of(new IllegalArgumentException(), new IllegalArgumentException("unrelated failure"))) {
+            final IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, () -> {
+                final Dsl dsl = mock(Dsl.class, delegatesTo(PSC));
+                final SqlBuilder batchLeft = mock(SqlBuilder.class, RETURNS_SELF);
+                doReturn(batchLeft).when(dsl).select(JdbcUtil.getSelectPropNames(ReservedUser.class));
+                when(batchLeft.from(any(Class.class), any(String.class))).thenThrow(injected);
+                m2m.selectSqlPlan(dsl);
+            });
+            assertSame(injected, thrown);
+        }
+        final JoinInfo aliasedM2m = new JoinInfo(ProjectionOwner.class, "proj_owner", "linked", false);
+        final IllegalArgumentException aliasedFailure = new IllegalArgumentException("Table alias for 't' rejected");
+        final IllegalArgumentException rethrownAliased = assertThrows(IllegalArgumentException.class, () -> {
+            final Dsl dsl = mock(Dsl.class, delegatesTo(PSC));
+            final SqlBuilder batchLeft = mock(SqlBuilder.class, RETURNS_SELF);
+            doReturn(batchLeft).when(dsl).select(JdbcUtil.getSelectPropNames(ProjectionTarget.class));
+            when(batchLeft.from(any(Class.class), any(String.class))).thenThrow(aliasedFailure);
+            aliasedM2m.selectSqlPlan(dsl);
+        });
+        assertSame(aliasedFailure, rethrownAliased);
+
+        // 6. Composite direct join missing WHERE in SELECT or DELETE, or truncated DELETE WHERE (L704-705)
+        final JoinInfo composite = new JoinInfo(CompositeOwner.class, "owner", "targets", false);
+        for (final String[] pair : new String[][] { { "SELECT a, b FROM target", "DELETE FROM target WHERE a = ? AND b = ?" },
+                { "SELECT a, b FROM target WHERE a = ? AND b = ?", "DELETE FROM target" },
+                { "SELECT a, b FROM target WHERE a = ? AND b = ?", "DELETE FROM target WHERE" } }) {
+            assertThrows(IllegalStateException.class, () -> {
+                final Dsl dsl = mock(Dsl.class, delegatesTo(PSC));
+                final SqlBuilder select = mock(SqlBuilder.class, RETURNS_SELF);
+                final SqlBuilder delete = mock(SqlBuilder.class, RETURNS_SELF);
+                doReturn(select).when(dsl).selectFrom(CompositeTarget.class);
+                doReturn(delete).when(dsl).deleteFrom(CompositeTarget.class);
+                when(select.build()).thenReturn(new SP(pair[0], ImmutableList.empty()));
+                when(delete.build()).thenReturn(new SP(pair[1], ImmutableList.empty()));
+                composite.selectSqlPlan(dsl);
+            }, pair[0] + " / " + pair[1]);
+        }
+
+        // 7. Single-key direct join aroundPlaceholder without '?' (L2098)
+        final JoinInfo singleDirect = new JoinInfo(ScalarOwner.class, "scalar_owner", "firstChild", false);
+        assertThrows(IllegalStateException.class, () -> {
+            final Dsl dsl = mock(Dsl.class, delegatesTo(PSC));
+            final SqlBuilder select = mock(SqlBuilder.class, RETURNS_SELF);
+            doReturn(select).when(dsl).selectFrom(ScalarChild.class);
+            when(select.build()).thenReturn(new SP("SELECT owner_id, label FROM scalar_child WHERE owner_id = 1", ImmutableList.empty()));
+            singleDirect.selectSqlPlan(dsl);
+        });
+    }
+
+    @Test
+    void compositeSplitPredicateAndSuffixHandlesParensUnmatchedCloseAndTruncatedPredicates() {
+        final JoinInfo composite = new JoinInfo(CompositeOwner.class, "owner", "targets", false);
+
+        // Double parentheses, stray leading ')', unclosed '(' with trailing suffix, unclosed '(' at EOF, and fewer placeholders.
+        for (final String[] spec : new String[][] {
+                { "SELECT a, b FROM target WHERE ((a = ? AND b = ?)) FOR UPDATE",
+                        "SELECT a, b FROM target WHERE ((((a = ? AND b = ?))) OR (((a = ? AND b = ?)))) FOR UPDATE" },
+                { "SELECT a, b FROM target WHERE ) a = ? AND b = ? FOR UPDATE",
+                        "SELECT a, b FROM target WHERE (() a = ? AND b = ?) OR () a = ? AND b = ?)) FOR UPDATE" },
+                { "SELECT a, b FROM target WHERE (a = ? AND b = ? \u3000 FOR UPDATE",
+                        "SELECT a, b FROM target WHERE (((a = ? AND b = ?) OR ((a = ? AND b = ?)) \u3000 FOR UPDATE" },
+                { "SELECT a, b FROM target WHERE (a = ? AND b = ?", "SELECT a, b FROM target WHERE (((a = ? AND b = ?) OR ((a = ? AND b = ?))" },
+                { "SELECT a, b FROM target WHERE a = ?", "SELECT a, b FROM target WHERE ((a = ?) OR (a = ?))" } }) {
+            final JoinInfo freshComposite = new JoinInfo(CompositeOwner.class, "owner", "targets", false);
+            final Dsl dsl = mock(Dsl.class, delegatesTo(PSC));
+            final SqlBuilder select = mock(SqlBuilder.class, RETURNS_SELF);
+            final SqlBuilder delete = mock(SqlBuilder.class, RETURNS_SELF);
+            doReturn(select).when(dsl).selectFrom(CompositeTarget.class);
+            doReturn(delete).when(dsl).deleteFrom(CompositeTarget.class);
+            when(select.build()).thenReturn(new SP(spec[0], ImmutableList.empty()));
+            when(delete.build()).thenReturn(new SP("DELETE FROM target WHERE a = ? AND b = ?", ImmutableList.empty()));
+
+            assertEquals(spec[1], freshComposite.batchSelectSqlPlan(dsl)._1.apply(null, 2), spec[0]);
+        }
+    }
+
+    @Test
+    void syntheticTargetAliasAvoidsCollisionsWithMiddleAndLeftTableQualifiers() {
+        final JoinInfo middleCollision = new JoinInfo(AliasCollisionOwner.class, "alias_owner", "viaJoinTargetLink", false);
+        final String middleBatch = middleCollision.batchSelectSqlPlan(PSC)._1.apply(null, 2);
+        assertTrue(middleBatch.contains("join_target_1"), middleBatch);
+
+        final JoinInfo leftCollision = new JoinInfo(AliasCollisionOwner.class, "alias_owner", "viaJoinTargetLeft", false);
+        final String leftBatch = leftCollision.batchSelectSqlPlan(PSC)._1.apply(null, 2);
+        assertTrue(leftBatch.contains("join_target_1"), leftBatch);
+    }
+
+    @Test
+    void tokenAndDelimiterHelpersCoverBacktickBracketUnclosedAndTrailingDotReferences() {
+        final JoinInfo m2m = new JoinInfo(TeamOwner.class, "team_owner", "users", false);
+
+        // Backtick-quoted and bracket-quoted dotted references, trailing '.' and Unicode blank token in FROM table, and WHERE ending with token or Unicode blank token.
+        for (final String middleSql : List.of("SELECT `link`.`user.id` FROM `link` WHERE `link`.`team.id` = ?",
+                "SELECT [link].[user.id] FROM [link] WHERE [link].[team.id] = ?", "SELECT userId FROM team_link \u3000 . WHERE teamId = ?",
+                "SELECT userId FROM team_link WHERE teamId", "SELECT userId FROM team_link WHERE teamId \u3000")) {
+            final JoinInfo freshM2m = new JoinInfo(TeamOwner.class, "team_owner", "users", false);
+            final Dsl dsl = mock(Dsl.class, delegatesTo(PSC));
+            final SqlBuilder middle = mock(SqlBuilder.class, RETURNS_SELF);
+            final SqlBuilder delete = mock(SqlBuilder.class, RETURNS_SELF);
+            doReturn(middle).when(dsl).select(List.of("userId"));
+            doReturn(delete).when(dsl).deleteFrom(ReservedUser.class);
+            when(middle.build()).thenReturn(new SP(middleSql, ImmutableList.empty()));
+            when(delete.build()).thenReturn(new SP("DELETE FROM user WHERE id IN (?, ?, ?)", ImmutableList.empty()));
+
+            if (middleSql.endsWith("= ?")) {
+                assertNotNull(freshM2m.batchSelectSqlPlan(dsl)._1.apply(null, 2), middleSql);
+            } else {
+                // Templates without "= ?" reach nextNonBlankToken EOF paths before failing on DELETE check.
+                assertThrows(IllegalStateException.class, () -> freshM2m.batchSelectSqlPlan(dsl), middleSql);
+            }
+        }
+
+        // Unclosed quote delimiter in generated WHERE reference throws IllegalStateException in lastQualifierSeparator (L2202).
+        final JoinInfo unclosedM2m = new JoinInfo(TeamOwner.class, "team_owner", "users", false);
+        final Dsl unclosedDsl = mock(Dsl.class, delegatesTo(PSC));
+        final SqlBuilder unclosedMiddle = mock(SqlBuilder.class, RETURNS_SELF);
+        doReturn(unclosedMiddle).when(unclosedDsl).select(List.of("userId"));
+        when(unclosedMiddle.build()).thenReturn(new SP("SELECT userId FROM team_link WHERE a.[b", ImmutableList.empty()));
+        final IllegalStateException unclosedEx = assertThrows(IllegalStateException.class, () -> unclosedM2m.selectSqlPlan(unclosedDsl));
+        assertTrue(unclosedEx.getMessage().contains("Unclosed delimiter"), unclosedEx.getMessage());
     }
 
     // ---- Batch SQL templates ----
@@ -2064,6 +2311,64 @@ class JoinInfoBatchAndLifecycleTest extends TestBase {
         public CapOwner(final long id) {
             this.id = id;
         }
+    }
+
+    public static class ConcreteScalarMap extends LinkedHashMap<Long, ScalarChild> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    @Data
+    public static class ExtraGuardOwner {
+        private Long id;
+        private Long onlyInOwner;
+        @JoinedBy("id = ownerId")
+        private ConcreteScalarMap concreteMap;
+        @JoinedBy("id = JoinInfoBatchAndLifecycleTest$InvalidLink.ownerId, targetId = ownerId")
+        private List<ScalarChild> noDotInRight0;
+        @JoinedBy("onlyInOwner")
+        private List<ScalarChild> missingRefShorthand;
+        @JoinedBy("id = noSuchRefProp")
+        private List<ScalarChild> missingRefExplicit;
+    }
+
+    @Data
+    public static class DuplicateTargetKeyOwner {
+        private Long a;
+        private Long b;
+        @JoinedBy("a = ownerId, b = ownerId")
+        private List<ScalarChild> children;
+    }
+
+    @Data
+    @Table("join_target")
+    public static class JoinTargetLink {
+        private Long teamId;
+        private Long userId;
+    }
+
+    @Data
+    @Table("1join_target")
+    public static class DigitJoinTargetEntity {
+        @Id
+        private Long id;
+        private String name;
+    }
+
+    @Data
+    @Table("normal_target_link")
+    public static class NormalTargetLink {
+        private Long teamId;
+        private Long userId;
+    }
+
+    @Data
+    public static class AliasCollisionOwner {
+        @Id
+        private Long id;
+        @JoinedBy("id = JoinInfoBatchAndLifecycleTest$JoinTargetLink.teamId, JoinInfoBatchAndLifecycleTest$JoinTargetLink.userId = id")
+        private List<ReservedUser> viaJoinTargetLink;
+        @JoinedBy("id = JoinInfoBatchAndLifecycleTest$NormalTargetLink.teamId, JoinInfoBatchAndLifecycleTest$NormalTargetLink.userId = id")
+        private List<DigitJoinTargetEntity> viaJoinTargetLeft;
     }
 }
 

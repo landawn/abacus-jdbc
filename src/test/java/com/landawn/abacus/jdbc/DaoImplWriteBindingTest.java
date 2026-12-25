@@ -1467,4 +1467,156 @@ class DaoImplWriteBindingTest extends DaoImplAnnotatedQueryTestSupport {
             verify(mockCs).executeUpdate();
         }
     }
+
+    // ---- Routed update, QueryInfo.timeParametersFor, and custom write/procedure validation branch coverage ----
+
+    private static final ThreadLocal<DataSource> WRITE_ROUTED_DS = new ThreadLocal<>();
+
+    public interface RoutedUpdateRecordDao extends CrudDao<Record, Long, RoutedUpdateRecordDao> {
+        @Override
+        default DataSource dataSource() {
+            return WRITE_ROUTED_DS.get();
+        }
+    }
+
+    public record CompRecordId(long partA, String partB) {
+    }
+
+    @Table("wb_comp_rec")
+    public static class CompRecordEntity {
+        @Id
+        private long partA;
+        @Id
+        private String partB;
+        private String name;
+
+        public long getPartA() {
+            return partA;
+        }
+
+        public void setPartA(final long partA) {
+            this.partA = partA;
+        }
+
+        public String getPartB() {
+            return partB;
+        }
+
+        public void setPartB(final String partB) {
+            this.partB = partB;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    public interface CompRecordIdCrudDao extends CrudDao<CompRecordEntity, CompRecordId, CompRecordIdCrudDao> {
+    }
+
+    public interface TimeParamAndWriteVariantsDao extends CrudDao<Record, Long, TimeParamAndWriteVariantsDao> {
+        @Query(value = "UPDATE coverage_record SET name = :name, last_editor = {frag} WHERE id = :id", injectCurrentTimeParameters = true, fragmentsContainNamedParameters = true)
+        int updateWithNamedFragmentTime(@Bind("name") String name, @com.landawn.abacus.jdbc.annotation.SqlFragment("{frag}") String frag, @Bind("id") long id)
+                throws SQLException;
+
+        @Query(value = "UPDATE coverage_record SET name = :name, last_editor = :now WHERE id = :id {frag}", injectCurrentTimeParameters = true)
+        int updateWithNonNamedFragmentTime(@Bind("name") String name, @Bind("id") long id,
+                @com.landawn.abacus.jdbc.annotation.SqlFragment("{frag}") String frag) throws SQLException;
+
+        @Query(value = "UPDATE coverage_record SET name = :name, last_editor = :now WHERE id = :id {frag}", batch = true, injectCurrentTimeParameters = true)
+        int batchUpdateWithFragmentTime(List<Record> rows, @com.landawn.abacus.jdbc.annotation.SqlFragment("{frag}") String frag) throws SQLException;
+
+        @Query(value = "UPDATE coverage_record SET name = ? WHERE id = ?", injectCurrentTimeParameters = true)
+        int updatePositionalWithInjectTime(String name, long id) throws SQLException;
+
+        @Query(value = "UPDATE coverage_record SET name = :name WHERE id = :id", op = QueryOperation.update)
+        long updateLongWithExplicitUpdateOp(@Bind("name") String name, @Bind("id") long id) throws SQLException;
+
+        @Query(value = "UPDATE coverage_record SET name = :name WHERE id = :id", op = QueryOperation.largeUpdate)
+        long updateLongWithLargeUpdateOp(@Bind("name") String name, @Bind("id") long id) throws SQLException;
+
+        @Query(value = "INSERT INTO coverage_record (name) VALUES (:name)", collectionAsSingleParameter = true)
+        void insertSingleParamEntity(Record row) throws SQLException;
+
+        @Query("INSERT INTO coverage_record (name) VALUES (:r)")
+        void insertNamedBindEntity(@Bind("r") Record row) throws SQLException;
+
+        @Query("INSERT INTO coverage_record (name, last_editor) VALUES (:a, :b)")
+        void insertTwoNamedParams(@Bind("a") String a, @Bind("b") String b) throws SQLException;
+
+        @Query(value = "{call proc_scalar(:flag)}", procedure = true)
+        void callNamedProcedureWithScalarAccessor(java.util.concurrent.atomic.AtomicBoolean flag) throws SQLException;
+    }
+
+    public interface InvalidSingleParamBatchNonIntSecondArgDao extends CrudDao<Record, Long, InvalidSingleParamBatchNonIntSecondArgDao> {
+        @Query(value = "UPDATE coverage_record SET name = ?", batch = true, collectionAsSingleParameter = true)
+        int badBatch(List<String> names, String notBatchSize) throws SQLException;
+    }
+
+    public interface InvalidUpdateNonUpdateReturnDao extends CrudDao<Record, Long, InvalidUpdateNonUpdateReturnDao> {
+        @Query("UPDATE coverage_record SET name = ? WHERE id = ?")
+        String badUpdateReturn(String name, long id) throws SQLException;
+    }
+
+    public interface InvalidPositionalRecordProcDao extends CrudDao<Record, Long, InvalidPositionalRecordProcDao> {
+        @Query(value = "{call proc_rec(?)}", procedure = true)
+        void badPositionalRecord(CompRecordId rec) throws SQLException;
+    }
+
+    public interface InvalidNamedRecordProcDao extends CrudDao<Record, Long, InvalidNamedRecordProcDao> {
+        @Query(value = "{call proc_rec(:partA, :partB)}", procedure = true)
+        void badNamedRecord(CompRecordId rec) throws SQLException;
+    }
+
+    @Test
+    void routedUpdate_discoversDialectAndPinsRouteForNamedUpdate() throws SQLException {
+        final java.sql.DatabaseMetaData dbmd = mock(java.sql.DatabaseMetaData.class);
+        when(connection.getMetaData()).thenReturn(dbmd);
+        when(dbmd.getDatabaseProductName()).thenReturn("H2");
+        when(dbmd.getDatabaseProductVersion()).thenReturn("2");
+        when(statement.executeUpdate()).thenReturn(1);
+
+        WRITE_ROUTED_DS.set(source);
+        try {
+            final RoutedUpdateRecordDao dao = JdbcUtil.createDao(RoutedUpdateRecordDao.class, source);
+            final Record entity = new Record();
+            entity.setId(7L);
+            entity.setName("routed");
+            // Raw expression containing a literal triggers dialect discovery and pins route.value()
+            assertEquals(1, dao.update(entity, List.of("name", "score = score + 1")));
+            verify(statement).executeUpdate();
+        } finally {
+            WRITE_ROUTED_DS.remove();
+        }
+    }
+
+    @Test
+    void timeParametersFor_andWriteValidationVariants_coverAllBranches() throws SQLException {
+        final CompRecordIdCrudDao recDao = JdbcUtil.createDao(CompRecordIdCrudDao.class, source);
+        assertTrue(recDao != null);
+
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidSingleParamBatchNonIntSecondArgDao.class, source));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidUpdateNonUpdateReturnDao.class, source));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidPositionalRecordProcDao.class, source));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidNamedRecordProcDao.class, source));
+
+        when(statement.executeUpdate()).thenReturn(1);
+        when(statement.executeLargeUpdate()).thenReturn(2L);
+        when(statement.executeBatch()).thenReturn(new int[] { 1 });
+
+        final TimeParamAndWriteVariantsDao dao = JdbcUtil.createDao(TimeParamAndWriteVariantsDao.class, source);
+        assertEquals(1, dao.updateWithNamedFragmentTime("n1", ":sysTime", 1L));
+        assertEquals(1, dao.updateWithNonNamedFragmentTime("n2", 2L, "AND 1 = 1"));
+        final Record rec = new Record();
+        rec.setId(3L);
+        rec.setName("n3");
+        assertEquals(1, dao.batchUpdateWithFragmentTime(List.of(rec), "AND 1 = 1"));
+        assertEquals(1, dao.updatePositionalWithInjectTime("n4", 4L));
+        assertEquals(1L, dao.updateLongWithExplicitUpdateOp("n5", 5L));
+        assertEquals(2L, dao.updateLongWithLargeUpdateOp("n6", 6L));
+    }
 }

@@ -2924,4 +2924,66 @@ public class DaoCacheJsonContainerSerializationTest extends TestBase {
             assertEquals(List.of(1, 2, 3), new ArrayList<>(copy));
         }
     }
+
+    @Nested
+    @TestInstance(Lifecycle.PER_CLASS)
+    class EmptyAndImmutableElementInference {
+        private final Map<String, List<Object>> results = new LinkedHashMap<>();
+        private UntypedElementDao dao;
+
+        public static class Value {
+            @Id
+            public long id;
+        }
+
+        public interface UntypedElementDao extends NonUpdateCrudDao<Value, Long, UntypedElementDao> {
+            @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+            default List<Object> objects(final String key) {
+                return CURRENT_ELEMENTS.get().get(key);
+            }
+        }
+
+        private static final ThreadLocal<Map<String, List<Object>>> CURRENT_ELEMENTS = new ThreadLocal<>();
+
+        @BeforeAll
+        void setUp() {
+            final DataSource ds = mock(DataSource.class);
+            dao = JdbcUtil.createDao(UntypedElementDao.class, ds);
+        }
+
+        @Test
+        void emptyStandardAndImmutableElementsAreHandledCleanlyInUntypedLists() {
+            results.put("emptyList", List.of(Collections.emptyList()));
+            results.put("emptySet", List.of(Collections.emptySet()));
+            results.put("emptySortedSet", List.of(Collections.emptySortedSet()));
+            results.put("emptyNavigableSet", List.of(Collections.emptyNavigableSet()));
+            results.put("emptyMap", List.of(Collections.emptyMap()));
+            results.put("emptySortedMap", List.of(Collections.emptySortedMap()));
+            results.put("emptyNavigableMap", List.of(Collections.emptyNavigableMap()));
+            results.put("immutableList", List.of(ImmutableList.of("a")));
+            results.put("immutableSet", List.of(ImmutableSet.of("b")));
+            results.put("immutableMap", List.of(ImmutableMap.of("k", "v")));
+            results.put("immutableBiMap", List.of(ImmutableBiMap.of("k", "v")));
+
+            CURRENT_ELEMENTS.set(results);
+            try {
+                for (final String key : results.keySet()) {
+                    final List<Object> first = dao.objects(key);
+                    final List<Object> second = dao.objects(key);
+                    assertNotSame(first, second);
+                    assertEquals(1, second.size());
+                }
+                assertInstanceOf(ImmutableList.class, dao.objects("immutableList").getFirst());
+                assertInstanceOf(ImmutableSet.class, dao.objects("immutableSet").getFirst());
+                assertInstanceOf(ImmutableMap.class, dao.objects("immutableMap").getFirst());
+                assertInstanceOf(ImmutableBiMap.class, dao.objects("immutableBiMap").getFirst());
+                assertTrue(((Collection<?>) dao.objects("emptySortedSet").getFirst()).isEmpty());
+                assertTrue(((Collection<?>) dao.objects("emptyNavigableSet").getFirst()).isEmpty());
+                assertTrue(((Map<?, ?>) dao.objects("emptySortedMap").getFirst()).isEmpty());
+                assertTrue(((Map<?, ?>) dao.objects("emptyNavigableMap").getFirst()).isEmpty());
+            } finally {
+                CURRENT_ELEMENTS.remove();
+            }
+        }
+    }
 }

@@ -181,4 +181,237 @@ class JdbcUtilResolutionTest {
         final ClassValue<?> cache = (ClassValue<?>) field.get(null);
         return (Map<?, ?>) cache.get(entityClass);
     }
+
+    public static class JoinedBeforeRegularEntity {
+        @com.landawn.abacus.annotation.JoinedBy("id = parentId")
+        private List<Child> joinedFirst;
+        private Long id;
+        private String keepMe;
+        private String excludeMe;
+
+        public List<Child> getJoinedFirst() {
+            return joinedFirst;
+        }
+
+        public void setJoinedFirst(final List<Child> joinedFirst) {
+            this.joinedFirst = joinedFirst;
+        }
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getKeepMe() {
+            return keepMe;
+        }
+
+        public void setKeepMe(final String keepMe) {
+            this.keepMe = keepMe;
+        }
+
+        public String getExcludeMe() {
+            return excludeMe;
+        }
+
+        public void setExcludeMe(final String excludeMe) {
+            this.excludeMe = excludeMe;
+        }
+    }
+
+    @Test
+    void getUpdatePropNames_excludesJoinedByPropertyAppearingBeforeRegularProperties() {
+        final java.util.Collection<String> names = JdbcUtil.getUpdatePropNames(JoinedBeforeRegularEntity.class, java.util.Set.of("excludeMe"));
+
+        assertTrue(names.contains("keepMe"));
+        assertFalse(names.contains("joinedFirst"));
+        assertFalse(names.contains("excludeMe"));
+    }
+
+    public static class CompositeKeyBean {
+        private long tenantId;
+        private long entityId;
+
+        public long getTenantId() {
+            return tenantId;
+        }
+
+        public void setTenantId(final long tenantId) {
+            this.tenantId = tenantId;
+        }
+
+        public long getEntityId() {
+            return entityId;
+        }
+
+        public void setEntityId(final long entityId) {
+            this.entityId = entityId;
+        }
+    }
+
+    public static class JavaxGeneratedCompositeEntity {
+        @com.landawn.abacus.annotation.Id
+        private long tenantId;
+        @com.landawn.abacus.annotation.Id
+        @javax.persistence.GeneratedValue
+        private long entityId;
+
+        public long getTenantId() {
+            return tenantId;
+        }
+
+        public void setTenantId(final long tenantId) {
+            this.tenantId = tenantId;
+        }
+
+        public long getEntityId() {
+            return entityId;
+        }
+
+        public void setEntityId(final long entityId) {
+            this.entityId = entityId;
+        }
+    }
+
+    public static class DuplicateAndThreeWayCollisionEntity {
+        @com.landawn.abacus.annotation.Id
+        @com.landawn.abacus.annotation.Column("SAME_COL")
+        private Long id;
+        @com.landawn.abacus.annotation.Column("SAME_COL")
+        private Long duplicateCol;
+        @com.landawn.abacus.annotation.Column("MIX_COL")
+        private String mixUpper;
+        @com.landawn.abacus.annotation.Column("mix_col")
+        private String mixLower;
+        @com.landawn.abacus.annotation.Column("Mix_Col")
+        private String mixTitle;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public Long getDuplicateCol() {
+            return duplicateCol;
+        }
+
+        public void setDuplicateCol(final Long duplicateCol) {
+            this.duplicateCol = duplicateCol;
+        }
+
+        public String getMixUpper() {
+            return mixUpper;
+        }
+
+        public void setMixUpper(final String mixUpper) {
+            this.mixUpper = mixUpper;
+        }
+
+        public String getMixLower() {
+            return mixLower;
+        }
+
+        public void setMixLower(final String mixLower) {
+            this.mixLower = mixLower;
+        }
+
+        public String getMixTitle() {
+            return mixTitle;
+        }
+
+        public void setMixTitle(final String mixTitle) {
+            this.mixTitle = mixTitle;
+        }
+    }
+
+    public static class MappedSingleIdWithNonIdPropEntity {
+        @com.landawn.abacus.annotation.Id
+        @com.landawn.abacus.annotation.Column("user_id")
+        private Long id;
+        @com.landawn.abacus.annotation.Column("full_name")
+        private String name;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    interface ResolutionTestDao
+            extends com.landawn.abacus.jdbc.dao.CrudDao<JavaxGeneratedCompositeEntity, com.landawn.abacus.util.EntityId, ResolutionTestDao> {
+    }
+
+    @Test
+    void idAccessors_compositeIdValidationAndSetterFallbackBranches() {
+        assertThrows(IllegalArgumentException.class, () -> JdbcUtil.getIdGeneratorGetterSetter(ResolutionTestDao.class, JavaxGeneratedCompositeEntity.class,
+                com.landawn.abacus.util.NamingPolicy.SNAKE_CASE, null));
+
+        final var entityIdAccessors = JdbcUtil.getIdGeneratorGetterSetter(ResolutionTestDao.class, JavaxGeneratedCompositeEntity.class,
+                com.landawn.abacus.util.NamingPolicy.SNAKE_CASE, com.landawn.abacus.util.EntityId.class);
+        final JavaxGeneratedCompositeEntity target1 = new JavaxGeneratedCompositeEntity();
+        final CompositeKeyBean beanKey = new CompositeKeyBean();
+        beanKey.setTenantId(10L);
+        beanKey.setEntityId(20L);
+        // isEntityId == true: passing a bean is logged and ignored instead of using the bean branch.
+        entityIdAccessors._3.accept(beanKey, target1);
+        assertEquals(0L, target1.getTenantId());
+        assertEquals(0L, target1.getEntityId());
+
+        // Single unlabeled generated key resolves to the @javax.persistence.GeneratedValue ID property.
+        entityIdAccessors._3.accept(com.landawn.abacus.util.Seid.of("JavaxGeneratedCompositeEntity").set("GENERATED_KEY", 77L), target1);
+        assertEquals(0L, target1.getTenantId());
+        assertEquals(77L, target1.getEntityId());
+
+        final var beanIdAccessors = JdbcUtil.getIdGeneratorGetterSetter(ResolutionTestDao.class, JavaxGeneratedCompositeEntity.class,
+                com.landawn.abacus.util.NamingPolicy.SNAKE_CASE, CompositeKeyBean.class);
+        final JavaxGeneratedCompositeEntity target2 = new JavaxGeneratedCompositeEntity();
+        // !isEntityId: null and non-bean inputs are logged and ignored.
+        beanIdAccessors._3.accept(null, target2);
+        beanIdAccessors._3.accept("not-a-bean", target2);
+        assertEquals(0L, target2.getTenantId());
+        assertEquals(0L, target2.getEntityId());
+
+        beanIdAccessors._3.accept(beanKey, target2);
+        assertEquals(10L, target2.getTenantId());
+        assertEquals(20L, target2.getEntityId());
+    }
+
+    @Test
+    void idAccessors_handlesDuplicateColumnsThreeWayCaseCollisionsAndSingleIdLabelBranches() throws Exception {
+        final var collisionAccessors = JdbcUtil.getIdGeneratorGetterSetter(ResolutionTestDao.class, DuplicateAndThreeWayCollisionEntity.class,
+                com.landawn.abacus.util.NamingPolicy.SNAKE_CASE, Long.class);
+        final java.sql.ResultSet rs = mock(java.sql.ResultSet.class);
+        when(rs.getObject(1)).thenReturn(11L);
+        when(rs.getObject(2)).thenReturn(22L);
+        assertEquals(11L, collisionAccessors._1.apply(rs, List.of("SAME_COL")));
+
+        final var mappedAccessors = JdbcUtil.getIdGeneratorGetterSetter(ResolutionTestDao.class, MappedSingleIdWithNonIdPropEntity.class,
+                com.landawn.abacus.util.NamingPolicy.SNAKE_CASE, Long.class);
+        // Duplicate property-name labels keep the first position (propertyIndex != 0 on second "id").
+        assertEquals(11L, mappedAccessors._1.apply(rs, List.of("id", "id")));
+        // Empty label and non-ID property name before mapped column.
+        assertEquals(22L, mappedAccessors._1.apply(rs, List.of("", "user_id")));
+        assertEquals(22L, mappedAccessors._1.apply(rs, List.of("name", "user_id")));
+        // Single empty label falls back to column 1; single non-ID property name ("name") returns null.
+        assertEquals(11L, mappedAccessors._1.apply(rs, List.of("")));
+        assertNull(mappedAccessors._1.apply(rs, List.of("name")));
+        assertEquals(11L, mappedAccessors._1.apply(rs, List.of("GENERATED_KEY")));
+    }
 }

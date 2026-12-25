@@ -211,9 +211,27 @@ public class BatchUpsertTest extends TestBase {
         assertTrue(list.isUnmodified());
 
         final BatchUpsert.ValidatedBatchList<Integer> empty = BatchUpsert.ValidatedBatchList.copyAndValidate(List.of());
+        assertFalse(empty.removeAll(List.of(1)));
         assertFalse(empty.retainAll(List.of(1)));
         assertFalse(empty.removeIf(x -> true));
         assertTrue(empty.isUnmodified());
+
+        final Collection<Integer> concurrentlyEmptied = new AbstractCollection<>() {
+            @Override
+            public Iterator<Integer> iterator() {
+                return Collections.emptyIterator();
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+        final Iterator<Integer> iterator = list.iterator();
+        assertFalse(list.addAll(1, concurrentlyEmptied));
+        assertFalse(list.isUnmodified());
+        assertEquals(1, iterator.next());
+        assertEquals(List.of(1, 2, 3), list);
     }
 
     @Test
@@ -2044,5 +2062,63 @@ public class BatchUpsertTest extends TestBase {
     }
 
     public interface UncheckedDeqNidDao extends UncheckedCrudDao<DeqNid, Long, UncheckedDeqNidDao> {
+    }
+
+    @Test
+    public void batchUpsert_concurrentlyEmptiedNonListCollectionReturnsEmptyAfterValidatingMatchProps() throws SQLException {
+        when(dao.targetEntityClass()).thenReturn(Item.class);
+        final Collection<Item> concurrentlyEmptied = new AbstractCollection<>() {
+            @Override
+            public Iterator<Item> iterator() {
+                return Collections.emptyIterator();
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+
+        assertTrue(BatchUpsert.execute(dao, concurrentlyEmptied, match, 2).isEmpty());
+        verify(dao, never()).list(any(Condition.class));
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @Table("idless_item")
+    public static class IdlessItem {
+        private String code;
+        private String label;
+    }
+
+    public interface IdlessItemDao extends CrudDao<IdlessItem, String, IdlessItemDao> {
+    }
+
+    @Test
+    public void batchUpsert_idlessEntityAcrossMultipleBatchesDeduplicatesRepeatedRowWithoutRowId() throws SQLException {
+        final IdlessItemDao idlessDao = mock(IdlessItemDao.class);
+        final DataSource source = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        when(idlessDao.dataSource()).thenReturn(source);
+        when(idlessDao.targetEntityClass()).thenReturn(IdlessItem.class);
+        when(source.getConnection()).thenReturn(conn);
+        when(conn.getAutoCommit()).thenReturn(true);
+
+        final IdlessItem stored = new IdlessItem("abc", "old");
+        final IdlessItem firstInput = new IdlessItem("abc", "first");
+        final IdlessItem secondInput = new IdlessItem("ABC", "second");
+        // Batch 1 ("abc") and Batch 2 ("ABC") both return the same case-insensitive row "abc"
+        when(idlessDao.list(any(Condition.class))).thenReturn(List.of(stored), List.of(new IdlessItem("abc", "old")));
+        when(idlessDao.findOnlyOne(any(Condition.class))).thenReturn(Optional.of(stored));
+
+        final List<IdlessItem> result = BatchUpsert.execute(idlessDao, List.of(firstInput, secondInput), List.of("code"), 1);
+
+        assertEquals(2, result.size());
+        assertSame(stored, result.get(0));
+        assertSame(stored, result.get(1));
+        assertEquals("second", stored.getLabel());
+        verify(idlessDao).batchUpdate(List.of(stored), 1);
+        verify(conn).commit();
     }
 }

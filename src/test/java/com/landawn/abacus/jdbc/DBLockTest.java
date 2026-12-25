@@ -907,6 +907,73 @@ public class DBLockTest extends TestBase {
                 events::toString);
     }
 
+    @Test
+    void refreshLocks_respectsDisabledDebugAndWarnLogLevels() throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1);
+        assertNotNull(fixture.lock.tryLock("quiet-refresh", 60_000L, 50L));
+        clearInvocations(fixture.preparedStatement);
+        when(fixture.preparedStatement.executeUpdate()).thenReturn(1);
+
+        final org.apache.logging.log4j.core.Logger dbLockLogger = (org.apache.logging.log4j.core.Logger) org.apache.logging.log4j.LogManager
+                .getLogger(DBLock.class);
+        final org.apache.logging.log4j.Level originalLevel = dbLockLogger.getLevel();
+        try {
+            dbLockLogger.setLevel(org.apache.logging.log4j.Level.ERROR);
+            // Hits logger.isDebugEnabled() == false after a successful refresh.
+            assertDoesNotThrow(fixture.lock::refreshLocks);
+            verify(fixture.preparedStatement, times(1)).executeUpdate();
+
+            // Trigger an Exception in the outer try block of refreshLocks() with WARN disabled (logger.isWarnEnabled() == false).
+            final Map<String, Object> failingPool = new LinkedHashMap<>() {
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                public boolean isEmpty() {
+                    return false;
+                }
+
+                @Override
+                public java.util.Set<Map.Entry<String, Object>> entrySet() {
+                    throw new IllegalStateException("pool iteration failed");
+                }
+            };
+            setField(fixture.lock, "targetCodePool", failingPool);
+            assertDoesNotThrow(fixture.lock::refreshLocks);
+        } finally {
+            dbLockLogger.setLevel(originalLevel);
+        }
+    }
+
+    @Test
+    void refreshLocks_negativeUpdatedRowsDoesNotOverwriteRenewalTime() throws Exception {
+        final LockFixture fixture = newLockFixture(0, 1);
+        assertNotNull(fixture.lock.tryLock("neg-count", 60_000L, 50L));
+        final Object info = targetCodePool(fixture.lock).get("neg-count");
+        final var updatedAtField = info.getClass().getDeclaredField("updatedAt");
+        updatedAtField.setAccessible(true);
+        final long beforeUpdatedAt = updatedAtField.getLong(info);
+
+        clearInvocations(fixture.preparedStatement);
+        when(fixture.preparedStatement.executeUpdate()).thenReturn(-1);
+
+        fixture.lock.refreshLocks();
+
+        verify(fixture.preparedStatement, times(1)).executeUpdate();
+        assertEquals(beforeUpdatedAt, updatedAtField.getLong(info), "negative update count must not overwrite updatedAt");
+        assertTrue(targetCodePool(fixture.lock).containsKey("neg-count"));
+    }
+
+    @Test
+    void tryLock_errorDuringAcquisitionPropagatesImmediatelyWithoutRetry() throws Exception {
+        final LockFixture fixture = newLockFixture();
+        final AssertionError driverError = new AssertionError("fatal driver error");
+        when(fixture.dataSource.getConnection()).thenThrow(driverError);
+
+        final AssertionError thrown = assertThrows(AssertionError.class, () -> fixture.lock.tryLock("err-target", 60_000L, 5_000L));
+        assertSame(driverError, thrown);
+        verify(fixture.dataSource, times(1)).getConnection();
+    }
+
     @Tag("integration")
     @Test
     void refreshLocks_warningError_doesNotSkipTheNextRow() throws Exception {

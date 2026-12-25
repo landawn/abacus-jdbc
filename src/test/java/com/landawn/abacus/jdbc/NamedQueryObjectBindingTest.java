@@ -1030,4 +1030,38 @@ class NamedQueryObjectBindingTest extends NamedQueryBindingTestSupport {
             super(id, name);
         }
     }
+
+    public static class RawValueBean {
+        private Object val;
+
+        public RawValueBean() {
+        }
+
+        RawValueBean(final Object val) {
+            this.val = val;
+        }
+
+        public Object getVal() {
+            return val;
+        }
+
+        public void setVal(final Object val) {
+            this.val = val;
+        }
+    }
+
+    @Test
+    void setParametersBeanWithRepeatedRawUnwrappedParameterReplaysExactInstance() throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final ParsedSql parsedSql = ParsedSql.parse("SELECT * FROM t WHERE a = :val AND b = :val");
+        final Jdbc.UnwrappedParameter raw = new Jdbc.UnwrappedParameter("raw-value", Type.of(String.class));
+        final RawValueBean bean = new RawValueBean(raw);
+
+        try (NamedQuery nq = new NamedQuery(stmt, parsedSql)) {
+            assertSame(nq, nq.setParameters(bean));
+        }
+
+        verify(stmt).setObject(1, raw);
+        verify(stmt).setObject(2, raw);
+    }
 }

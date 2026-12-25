@@ -10347,4 +10347,1039 @@ public class DaoImplTest extends TestBase {
             }
         }
     }
+
+    // ---- Comprehensive C1b branch coverage: proxy setup, annotations, pool eviction, JSON & Kryo cache copying ----
+
+    @Table("c1b_item")
+    public static class C1bItem {
+        @Id
+        private Long id;
+        private String name;
+        private String code;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public String getCode() {
+            return code;
+        }
+
+        public void setCode(final String code) {
+            this.code = code;
+        }
+    }
+
+    private static C1bItem c1bItem(final Long id, final String name, final String code) {
+        final C1bItem item = new C1bItem();
+        item.setId(id);
+        item.setName(name);
+        item.setCode(code);
+        return item;
+    }
+
+    public interface CovariantBridgeParent<R> {
+        R fetchCovariant() throws SQLException;
+    }
+
+    public interface CovariantBridgeDao extends Dao<C1bItem, CovariantBridgeDao>, CovariantBridgeParent<String> {
+        @Override
+        @Query("SELECT 'ok'")
+        String fetchCovariant() throws SQLException;
+
+        @Query("SELECT 1")
+        int anotherMethod() throws SQLException;
+    }
+
+    @Cache(capacity = 16)
+    public interface SuperCachedDao extends ReadOnlyDao<C1bItem, SuperCachedDao> {
+    }
+
+    @Cache(capacity = 32)
+    public interface SubCachedDao extends SuperCachedDao {
+        @CacheResult
+        @Query("SELECT id, name FROM c1b_item")
+        List<C1bItem> findAllCached() throws SQLException;
+    }
+
+    @RefreshCache
+    public interface NonCacheableRefreshOnlyDao extends Dao<C1bItem, NonCacheableRefreshOnlyDao> {
+    }
+
+    @Cache(capacity = 8)
+    public interface NonCacheableCacheOnlyDao extends Dao<C1bItem, NonCacheableCacheOnlyDao> {
+    }
+
+    public interface AbstractReDeclaredUncheckedDao extends UncheckedCrudDao<C1bItem, Long, AbstractReDeclaredUncheckedDao> {
+        @Override
+        PreparedQuery prepareQuery(String sql);
+    }
+
+    public interface SingleQueryDefaultMethodsDao extends Dao<C1bItem, SingleQueryDefaultMethodsDao> {
+        @Query("SELECT 1")
+        default int zeroArgDefaultWithQuery() {
+            return 1;
+        }
+
+        @Query("SELECT 1")
+        default int nonStringArrayDefaultWithQuery(final int x) {
+            return x + 1;
+        }
+    }
+
+    public interface BuiltInNameOverloadsDao extends CrudDao<C1bItem, Long, BuiltInNameOverloadsDao> {
+        @Query("SELECT 1")
+        int executor(int x) throws SQLException;
+
+        @Query("SELECT 1")
+        int targetEntityClass(int x) throws SQLException;
+
+        @Query("SELECT 1")
+        int targetTableName(int x) throws SQLException;
+
+        @Query("SELECT 1")
+        int targetDaoInterface(int x) throws SQLException;
+
+        @Query("SELECT 1")
+        int dataSource(int x) throws SQLException;
+
+        @Query("SELECT 1")
+        int dsl(int x) throws SQLException;
+
+        @Query("SELECT 1")
+        int sqlMapper(int x) throws SQLException;
+
+        @Query("SELECT 'tbl'")
+        String targetTableName();
+    }
+
+    public interface UnannotatedPrepareQueryNameMismatchDao extends Dao<C1bItem, UnannotatedPrepareQueryNameMismatchDao> {
+        PreparedQuery customPrepare(Collection<String> cols, Condition cond) throws SQLException;
+    }
+
+    public interface UnannotatedPrepareNamedQueryNameMismatchDao extends Dao<C1bItem, UnannotatedPrepareNamedQueryNameMismatchDao> {
+        NamedQuery customPrepareNamed(Collection<String> cols, Condition cond) throws SQLException;
+    }
+
+    public interface NonDbAbstractAndAnnotationDao extends Dao<C1bItem, NonDbAbstractAndAnnotationDao> {
+        @NonDBOperation
+        @Query("SELECT 1")
+        int abstractNonDbNoThrows();
+
+        @NonDBOperation
+        @RefreshCache(enabled = false)
+        default String nonDbWithDisabledRefresh() {
+            return "ok";
+        }
+    }
+
+    public interface InvalidNonDbRepeatableHandlersDao extends Dao<C1bItem, InvalidNonDbRepeatableHandlersDao> {
+        Jdbc.Handler<InvalidNonDbRepeatableHandlersDao> H1 = new Jdbc.Handler<>() {
+        };
+        Jdbc.Handler<InvalidNonDbRepeatableHandlersDao> H2 = new Jdbc.Handler<>() {
+        };
+
+        @NonDBOperation
+        @Handler(qualifier = "H1")
+        @Handler(qualifier = "H2")
+        default String nonDbWithTwoHandlers() {
+            return "bad";
+        }
+    }
+
+    public interface RepeatableMethodHandlersOnlyDao extends Dao<C1bItem, RepeatableMethodHandlersOnlyDao> {
+        AtomicInteger COUNT = new AtomicInteger();
+        Jdbc.Handler<RepeatableMethodHandlersOnlyDao> H1 = new Jdbc.Handler<>() {
+            @Override
+            public void beforeInvoke(final RepeatableMethodHandlersOnlyDao targetDao, final Object[] args,
+                    final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> methodSignature) {
+                COUNT.incrementAndGet();
+            }
+        };
+        Jdbc.Handler<RepeatableMethodHandlersOnlyDao> H2 = new Jdbc.Handler<>() {
+            @Override
+            public void beforeInvoke(final RepeatableMethodHandlersOnlyDao targetDao, final Object[] args,
+                    final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> methodSignature) {
+                COUNT.incrementAndGet();
+            }
+        };
+
+        @Handler(qualifier = "H1")
+        @Handler(qualifier = "H2")
+        default String runHandled() {
+            return "handled";
+        }
+    }
+
+    public interface TransactionalReturnTypeVariantsDao extends Dao<C1bItem, TransactionalReturnTypeVariantsDao> {
+        @Transactional
+        default u.Optional<String> txAbacusOptional() {
+            return u.Optional.of("a");
+        }
+
+        @Transactional
+        default u.Nullable<String> txAbacusNullable() {
+            return u.Nullable.of("b");
+        }
+
+        @Transactional
+        default java.util.Optional<String> txJdkOptional() {
+            return java.util.Optional.of("c");
+        }
+
+        @Transactional
+        default String txFinalString() {
+            return "d";
+        }
+    }
+
+    public interface GenericRefreshSuper<E> {
+        boolean refresh(E entity) throws SQLException;
+    }
+
+    public interface OverriddenCrudRefreshDao extends CrudDao<C1bItem, Long, OverriddenCrudRefreshDao> {
+        @Override
+        default boolean refresh(final C1bItem entity) throws SQLException {
+            return CrudDao.super.refresh(entity);
+        }
+    }
+
+    public interface NonCrudRefreshVariantsDao extends Dao<C1bItem, NonCrudRefreshVariantsDao>, GenericRefreshSuper<C1bItem> {
+        @Query("SELECT 1")
+        boolean refresh() throws SQLException;
+
+        @Override
+        @Query("SELECT 1 FROM c1b_item WHERE id = :id")
+        boolean refresh(C1bItem entity) throws SQLException;
+    }
+
+    public interface NullDataSourceRoutedCacheDao extends ReadOnlyDao<C1bItem, NullDataSourceRoutedCacheDao> {
+        @Override
+        default DataSource dataSource() {
+            return null;
+        }
+
+        @CacheResult
+        default String cachedWithNullDataSource(final String key) {
+            return "val:" + key;
+        }
+
+        @Query("SELECT 1")
+        int dataSource(int x) throws SQLException;
+    }
+
+    public interface CustomProjectionSetCacheDao extends ReadOnlyDao<C1bItem, CustomProjectionSetCacheDao> {
+        AtomicInteger CALLS = new AtomicInteger();
+
+        @Override
+        @CacheResult
+        default List<C1bItem> list(final Collection<String> selectPropNames, final Condition cond) throws SQLException {
+            CALLS.incrementAndGet();
+            return List.of();
+        }
+    }
+
+    // ---- JSON & Kryo cache serialization fixtures ----
+
+    public static class CustomPublicList<E> extends ArrayList<E> {
+        public CustomPublicList() {
+        }
+
+        public CustomPublicList(final Collection<? extends E> c) {
+            super(c);
+        }
+    }
+
+    public static class StringKeyMap<V> extends HashMap<String, V> {
+        public StringKeyMap() {
+        }
+    }
+
+    public interface TaggedMapInterface<V> {
+        V tagValue();
+    }
+
+    public static class TaggedHashMap<V> extends HashMap<String, V> implements TaggedMapInterface<V> {
+        public TaggedHashMap() {
+        }
+
+        @Override
+        public V tagValue() {
+            return get("k");
+        }
+    }
+
+    public static class GenericBox<V> {
+        private V value;
+
+        public GenericBox() {
+        }
+
+        public GenericBox(final V value) {
+            this.value = value;
+        }
+
+        public V getValue() {
+            return value;
+        }
+
+        public void setValue(final V value) {
+            this.value = value;
+        }
+    }
+
+    public abstract static class AbstractBox<V> {
+        private V value;
+
+        public V getValue() {
+            return value;
+        }
+
+        public void setValue(final V value) {
+            this.value = value;
+        }
+    }
+
+    public static class ConcreteSubBox<V> extends AbstractBox<V> {
+        public ConcreteSubBox() {
+        }
+
+        public ConcreteSubBox(final V value) {
+            setValue(value);
+        }
+    }
+
+    public interface BoxBeanInterface<V> {
+        V getValue();
+
+        void setValue(V value);
+    }
+
+    public static class BoxBeanImpl<V> implements BoxBeanInterface<V> {
+        private V value;
+
+        public BoxBeanImpl() {
+        }
+
+        public BoxBeanImpl(final V value) {
+            this.value = value;
+        }
+
+        @Override
+        public V getValue() {
+            return value;
+        }
+
+        @Override
+        public void setValue(final V value) {
+            this.value = value;
+        }
+    }
+
+    public static class ComparableLongHolder implements Comparable<Long> {
+        private long value;
+
+        public ComparableLongHolder() {
+        }
+
+        public ComparableLongHolder(final long value) {
+            this.value = value;
+        }
+
+        public long getValue() {
+            return value;
+        }
+
+        public void setValue(final long value) {
+            this.value = value;
+        }
+
+        @Override
+        public int compareTo(final Long o) {
+            return Long.compare(value, o);
+        }
+    }
+
+    public static class CustomSqlDateSubclass extends java.util.Date {
+        public CustomSqlDateSubclass(final long time) {
+            super(time);
+        }
+    }
+
+    public static class CustomNonJavaTimeTemporal implements java.time.temporal.TemporalAccessor {
+        private int marker = 7;
+
+        public int getMarker() {
+            return marker;
+        }
+
+        public void setMarker(final int marker) {
+            this.marker = marker;
+        }
+
+        @Override
+        public boolean isSupported(final java.time.temporal.TemporalField field) {
+            return false;
+        }
+
+        @Override
+        public long getLong(final java.time.temporal.TemporalField field) {
+            throw new java.time.temporal.UnsupportedTemporalTypeException("unsupported");
+        }
+    }
+
+    public static class CustomPriorityQueue<E> extends java.util.PriorityQueue<E> {
+        public CustomPriorityQueue() {
+            super();
+        }
+
+        public CustomPriorityQueue(final java.util.Comparator<? super E> comparator) {
+            super(4, comparator);
+        }
+    }
+
+    public static class CustomPriorityBlockingQueue<E> extends java.util.concurrent.PriorityBlockingQueue<E> {
+        public CustomPriorityBlockingQueue() {
+            super();
+        }
+
+        public CustomPriorityBlockingQueue(final java.util.Comparator<? super E> comparator) {
+            super(4, comparator);
+        }
+    }
+
+    public static class NonConstructibleBean {
+        private final String label;
+
+        private NonConstructibleBean(final String label) {
+            this.label = label;
+        }
+
+        public static NonConstructibleBean of(final String label) {
+            return new NonConstructibleBean(label);
+        }
+
+        public String getLabel() {
+            return label;
+        }
+    }
+
+    public static class AllPrimitivesContainer {
+        private boolean flag;
+        private byte bVal;
+        private char cVal;
+        private short sVal;
+        private int iVal;
+        private long lVal;
+        private float fVal;
+        private double weight;
+
+        public AllPrimitivesContainer() {
+        }
+
+        public void setPrimitives(final boolean flag, final byte b, final char c, final short s, final int i, final long l, final float f, final double d) {
+            this.flag = flag;
+            this.bVal = b;
+            this.cVal = c;
+            this.sVal = s;
+            this.iVal = i;
+            this.lVal = l;
+            this.fVal = f;
+            this.weight = d;
+        }
+    }
+
+    public record KryoEmptyContainerRecord(String nullable, List<String> emptyList, Map<String, String> emptyMap) {
+    }
+
+    public interface BoundContainerSuperDao<C> {
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default C getBoundContainer() {
+            return null;
+        }
+    }
+
+    public interface JsonCacheBranchDao extends ReadOnlyDao<C1bItem, JsonCacheBranchDao>, BoundContainerSuperDao<List<String>> {
+        @Override
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default List<String> getBoundContainer() {
+            return new ArrayList<>(List.of("x", "y"));
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default Iterable<C1bItem> getIterableItems() {
+            return List.of(c1bItem(1L, "it", "C"));
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default StringKeyMap<C1bItem> getSingleParamMap() {
+            final StringKeyMap<C1bItem> m = new StringKeyMap<>();
+            m.put("a", c1bItem(1L, "m1", "C"));
+            return m;
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default TaggedMapInterface<C1bItem> getTaggedMap() {
+            final TaggedHashMap<C1bItem> m = new TaggedHashMap<>();
+            m.put("k", c1bItem(2L, "m2", "C"));
+            return m;
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default GenericBox<String> getConcreteBox() {
+            return new GenericBox<>("hello");
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default AbstractBox<String> getAbstractBox() {
+            return new ConcreteSubBox<>("abs");
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default BoxBeanInterface<String> getInterfaceBox() {
+            return new BoxBeanImpl<>("itf");
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default Comparable<Long> getComparableBox() {
+            return new ComparableLongHolder(99L);
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default com.landawn.abacus.util.ImmutableCollection<String> getImmutableCollectionDeque() {
+            return com.landawn.abacus.util.ImmutableCollection.wrap(new ArrayDeque<>(List.of("d1", "d2")));
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default com.landawn.abacus.util.ImmutableSet<String> getImmutableSet() {
+            return com.landawn.abacus.util.ImmutableSet.of("s1", "s2");
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default CustomPublicList<String> getPublicCustomList() {
+            return new CustomPublicList<>(List.of("p1"));
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default Set<String> getConcurrentKeySetView() {
+            final ConcurrentHashMap<String, Boolean> map = new ConcurrentHashMap<>();
+            map.put("k1", Boolean.TRUE);
+            return map.keySet();
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default java.util.PriorityQueue<String> getPriorityQueue(final boolean withComp) {
+            final java.util.PriorityQueue<String> pq = withComp ? new java.util.PriorityQueue<>(java.util.Comparator.reverseOrder())
+                    : new java.util.PriorityQueue<>();
+            pq.add("b");
+            pq.add("a");
+            return pq;
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default java.util.concurrent.PriorityBlockingQueue<String> getPriorityBlockingQueue(final boolean withComp) {
+            final java.util.concurrent.PriorityBlockingQueue<String> pbq = withComp
+                    ? new java.util.concurrent.PriorityBlockingQueue<>(4, java.util.Comparator.reverseOrder())
+                    : new java.util.concurrent.PriorityBlockingQueue<>();
+            pbq.add("b");
+            pbq.add("a");
+            return pbq;
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default java.util.Queue<String> getCustomPqAsQueue() {
+            final CustomPriorityQueue<String> pq = new CustomPriorityQueue<>(java.util.Comparator.reverseOrder());
+            pq.add("a");
+            pq.add("b");
+            return pq;
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default java.util.Queue<String> getCustomPbqAsQueue() {
+            final CustomPriorityBlockingQueue<String> pq = new CustomPriorityBlockingQueue<>(java.util.Comparator.reverseOrder());
+            pq.add("a");
+            pq.add("b");
+            return pq;
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default List<Object> getMixedRuntimeObjects() {
+            final C1bItem anon = new C1bItem() {
+            };
+            anon.setName("anon");
+            return new ArrayList<>(List.of(c1bItem(1L, "real", "C"), anon, TimeUnit.SECONDS, new StringBuilder("sb")));
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default List<Object> getNestedUntypedArrayWithTimestamp() {
+            return new ArrayList<>(Collections.singletonList((Object) new Object[] { new Timestamp(1234L), c1bItem(1L, "a", "C") }));
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default List<Object[]> getNestedTypedArrayWithTimestamp() {
+            final List<Object[]> list = new ArrayList<>();
+            list.add(new Object[] { new Timestamp(1234L), "x" });
+            return list;
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default Object getRootObjectHoldingArray() {
+            return new Object[] { c1bItem(1L, "r", "C"), "plain" };
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default Object[] getRootMixedArrayWithTimestamp() {
+            return new Object[] { new Timestamp(1234L), "x" };
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default Timestamp[] getRootHomogeneousTimestampArray() {
+            return new Timestamp[] { new Timestamp(1234L) };
+        }
+
+        @SuppressWarnings("rawtypes")
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default u.Optional getRawOptionalList() {
+            return u.Optional.of(new ArrayList<>(List.of("a")));
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default u.Optional<Object[]> getOptionalHoldingArray(final boolean withBean) {
+            return u.Optional.of(withBean ? new Object[] { c1bItem(1L, "b", "C"), "s" } : new Object[] { "plain" });
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default Map<String, u.Optional<String>> getMapWithNullKeyAndNullOptionalValue() {
+            final Map<String, u.Optional<String>> map = new LinkedHashMap<>();
+            map.put(null, null);
+            map.put("k", u.Optional.of("v"));
+            return map;
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default com.landawn.abacus.util.ImmutableSortedSet<String> getImmutableSortedSet() {
+            final java.util.TreeSet<String> ts = new java.util.TreeSet<>(java.util.Comparator.reverseOrder());
+            ts.add("a");
+            ts.add("b");
+            return com.landawn.abacus.util.ImmutableSortedSet.wrap(ts);
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default java.util.Queue<String> getCheckedStringQueue() {
+            final java.util.Queue<String> q = Collections.checkedQueue(new ArrayDeque<>(), String.class);
+            q.add("q1");
+            return q;
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default java.util.Queue<Object> getCheckedObjectQueue() {
+            final java.util.Queue<Object> q = Collections.checkedQueue(new ArrayDeque<>(), Object.class);
+            q.add("q2");
+            return q;
+        }
+
+        @SuppressWarnings("rawtypes")
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default java.util.Queue getRawCheckedQueue() {
+            final java.util.Queue<String> q = Collections.checkedQueue(new ArrayDeque<>(), String.class);
+            q.add("q3");
+            return q;
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default java.util.Queue<String> getLifoAsQueue() {
+            final java.util.Queue<String> q = Collections.asLifoQueue(new ArrayDeque<>());
+            q.add("a");
+            q.add("b");
+            return q;
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default Collection<String> getLifoAsCollection() {
+            final java.util.Queue<String> q = Collections.asLifoQueue(new ArrayDeque<>());
+            q.add("a");
+            q.add("b");
+            return q;
+        }
+
+        @SuppressWarnings("rawtypes")
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default Map getRawMapWithNullKey() {
+            final Map<Object, Object> m = new LinkedHashMap<>();
+            m.put(null, "v");
+            return m;
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default StringKeyMap<String> getSingleParamMapWithNullKey() {
+            final StringKeyMap<String> m = new StringKeyMap<>();
+            m.put(null, "v");
+            return m;
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default Map<CharSequence, Object> getCharSequenceKeyMap() {
+            final Map<CharSequence, Object> m = new LinkedHashMap<>();
+            m.put("cs", new Timestamp(1234L));
+            return m;
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default Map<java.util.Date, String> getDateKeysMap() {
+            final Map<java.util.Date, String> m = new LinkedHashMap<>();
+            m.put(new java.sql.Date(1000L), "sqlDate");
+            m.put(new java.util.Date(1234L), "utilDate");
+            m.put(new CustomSqlDateSubclass(5678L), "customDate");
+            return m;
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default List<Object> getDateTimeVariants() {
+            final java.util.Calendar cal = java.util.Calendar.getInstance();
+            return new ArrayList<>(List.of(new java.util.Date(1000L), new java.sql.Date(2000L), new java.sql.Time(3000L), new Timestamp(4000L),
+                    new CustomSqlDateSubclass(5000L), cal, java.time.LocalDate.of(2025, 1, 2), java.time.Duration.ofSeconds(5), java.time.ZoneId.of("UTC"),
+                    new CustomNonJavaTimeTemporal()));
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default u.Optional<Object> getOptionalNonConstructibleBean() {
+            return u.Optional.of(NonConstructibleBean.of("nc"));
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default u.Optional<Collection<String>> getOptionalLinkedSet() {
+            return u.Optional.of(new java.util.LinkedHashSet<>(List.of("a", "b")));
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default u.Optional<Map<String, Integer>> getOptionalLinkedMap() {
+            final Map<String, Integer> m = new LinkedHashMap<>();
+            m.put("a", 1);
+            return u.Optional.of(m);
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default u.Optional<StringKeyMap<Integer>> getOptionalSingleParamMap() {
+            final StringKeyMap<Integer> m = new StringKeyMap<>();
+            m.put("a", 1);
+            return u.Optional.of(m);
+        }
+
+        @SuppressWarnings("rawtypes")
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default java.util.EnumMap getRawEnumMap() {
+            final java.util.EnumMap<TimeUnit, String> m = new java.util.EnumMap<>(TimeUnit.class);
+            m.put(TimeUnit.SECONDS, "s");
+            return m;
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default Map<TimeUnit, String> getTypedEnumMap() {
+            final java.util.EnumMap<TimeUnit, String> m = new java.util.EnumMap<>(TimeUnit.class);
+            m.put(TimeUnit.MILLISECONDS, "ms");
+            return m;
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default Object getObjectEnumMap() {
+            final java.util.EnumMap<TimeUnit, String> m = new java.util.EnumMap<>(TimeUnit.class);
+            m.put(TimeUnit.MINUTES, "m");
+            return m;
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default String cachedByEnumOrNullArg(final Object arg) {
+            return "arg:" + arg;
+        }
+
+        @CacheResult(serialization = CacheSerialization.JSON)
+        default Jdbc.OutParamResult getJsonOutParamResult() {
+            final List<Jdbc.OutParam> params = List.of(new Jdbc.OutParam(1, "m", Types.OTHER, null, 0), new Jdbc.OutParam(2, "arr", Types.OTHER, null, 0),
+                    new Jdbc.OutParam(3, "opt", Types.OTHER, null, 0));
+            final Map<Object, Object> outVals = new LinkedHashMap<>();
+            outVals.put(1, new LinkedHashMap<>(Map.of("k", "v")));
+            outVals.put("m", outVals.get(1));
+            outVals.put(2, new Object[] { "e1", "e2" });
+            outVals.put("arr", outVals.get(2));
+            outVals.put(3, u.Optional.of("held"));
+            outVals.put("opt", outVals.get(3));
+            return new Jdbc.OutParamResult(params, outVals);
+        }
+    }
+
+    public interface KryoCacheBranchDao extends ReadOnlyDao<C1bItem, KryoCacheBranchDao> {
+        @CacheResult(serialization = CacheSerialization.KRYO)
+        default String keyWithMultimap(final Object arg) {
+            return "mm:" + arg;
+        }
+
+        @CacheResult(serialization = CacheSerialization.KRYO)
+        default KryoEmptyContainerRecord getEmptyContainerRecord() {
+            return new KryoEmptyContainerRecord(null, Collections.emptyList(), Collections.emptyMap());
+        }
+
+        @CacheResult(serialization = CacheSerialization.KRYO)
+        default List<List<String>> getTwoSubLists() {
+            final List<String> base = new ArrayList<>(List.of("a", "b", "c"));
+            return List.of(base.subList(0, 1), base.subList(1, 3));
+        }
+    }
+
+    @Nested
+    class C1bBranchCoverageTests {
+
+        @Test
+        void getOrCreateDao_coversBridgesCacheAnnotationsOverloadsNonDbHandlersAndObjectProxyMethods() throws Throwable {
+            final DataSource ds = mock(DataSource.class);
+
+            // L10061: covariant bridge on interface with multiple methods
+            assertNotNull(JdbcUtil.createDao(CovariantBridgeDao.class, ds));
+
+            // L10335: @Cache on both subinterface and superinterface
+            assertNotNull(JdbcUtil.createDao(SubCachedDao.class, ds));
+
+            // L10376: non-cacheable DAO with @RefreshCache alone and @Cache alone
+            assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(NonCacheableRefreshOnlyDao.class, ds));
+            assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(NonCacheableCacheOnlyDao.class, ds));
+
+            // L10461: abstract re-declaration with multiple built-in aliases
+            assertNotNull(JdbcUtil.createDao(AbstractReDeclaredUncheckedDao.class, ds));
+
+            // L10520: default methods with single @Query and 0 params / non-String[] last param
+            final SingleQueryDefaultMethodsDao singleDefaultDao = JdbcUtil.createDao(SingleQueryDefaultMethodsDao.class, ds);
+            assertEquals(1, singleDefaultDao.zeroArgDefaultWithQuery());
+            assertEquals(6, singleDefaultDao.nonStringArrayDefaultWithQuery(5));
+
+            // L10638-10654 & L13024: built-in method name overloads + abstract @Query targetTableName without @NonDBOperation
+            assertNotNull(JdbcUtil.createDao(BuiltInNameOverloadsDao.class, ds));
+            assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(UnannotatedPrepareQueryNameMismatchDao.class, ds));
+            assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(UnannotatedPrepareNamedQueryNameMismatchDao.class, ds));
+
+            // L12182, L12952, L12956: @NonDBOperation abstract without throws, @RefreshCache(enabled=false), repeatable @Handlers
+            final NonDbAbstractAndAnnotationDao nonDbDao = JdbcUtil.createDao(NonDbAbstractAndAnnotationDao.class, ds);
+            assertEquals("ok", nonDbDao.nonDbWithDisabledRefresh());
+            assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidNonDbRepeatableHandlersDao.class, ds));
+
+            // L13687: repeatable @Handlers on method with no class-level @Handler
+            RepeatableMethodHandlersOnlyDao.COUNT.set(0);
+            final RepeatableMethodHandlersOnlyDao repeatableDao = JdbcUtil.createDao(RepeatableMethodHandlersOnlyDao.class, ds);
+            assertEquals("handled", repeatableDao.runHandled());
+            assertEquals(2, RepeatableMethodHandlersOnlyDao.COUNT.get());
+
+            // L12993: @Transactional default methods returning u.Optional, u.Nullable, java.util.Optional, String
+            final JdbcDataSource txDs = new JdbcDataSource();
+            txDs.setURL("jdbc:h2:mem:c1b_tx_ret_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+            try (Connection conn = txDs.getConnection();
+                 Statement st = conn.createStatement()) {
+                final TransactionalReturnTypeVariantsDao txDao = JdbcUtil.createDao(TransactionalReturnTypeVariantsDao.class, txDs);
+                assertEquals(u.Optional.of("a"), txDao.txAbacusOptional());
+                assertEquals(u.Nullable.of("b"), txDao.txAbacusNullable());
+                assertEquals(java.util.Optional.of("c"), txDao.txJdkOptional());
+                assertEquals("d", txDao.txFinalString());
+                st.execute("SHUTDOWN");
+            }
+
+            // L13033-13034: overridden CrudDao.refresh, non-CRUD refresh(), and generic bridge refresh(CsItem)
+            assertNotNull(JdbcUtil.createDao(OverriddenCrudRefreshDao.class, ds));
+            assertNotNull(JdbcUtil.createDao(NonCrudRefreshVariantsDao.class, ds));
+
+            // L13154: dataSource-overriding DAO with configured H2 dialect (limits.syntax() != null)
+            final SqlDialect h2Dialect = PSC.sqlDialect().toBuilder().productInfo(SqlDialect.ProductInfo.of("H2", "2")).build();
+            assertNotNull(JdbcUtil.createDao(NullDataSourceRoutedCacheDao.class, ds, h2Dialect));
+
+            // L13461, L13501, L13765: dataSource() returning null with @CacheResult + custom dataSource(int)
+            final NullDataSourceRoutedCacheDao nullDsDao = JdbcUtil.createDao(NullDataSourceRoutedCacheDao.class, ds);
+            assertEquals("val:k1", nullDsDao.cachedWithNullDataSource("k1"));
+            assertEquals("val:k1", nullDsDao.cachedWithNullDataSource("k1"));
+            final Connection mockConn = mock(Connection.class);
+            final PreparedStatement mockPs = mock(PreparedStatement.class);
+            final ResultSet mockRs = mock(ResultSet.class);
+            when(ds.getConnection()).thenReturn(mockConn);
+            when(mockConn.prepareStatement(ArgumentMatchers.anyString())).thenReturn(mockPs);
+            when(mockPs.getConnection()).thenReturn(mockConn);
+            when(mockPs.executeQuery()).thenReturn(mockRs);
+            when(mockRs.next()).thenReturn(true, false);
+            when(mockRs.getInt(1)).thenReturn(7);
+            // custom dataSource(int) invokes proxy InvocationHandler with parameterCount != 0 (L13765)
+            // Note: its workDataSource is null because dataSource() returns null, so it fails inside prepareQuery after passing L13765
+            assertThrows(IllegalArgumentException.class, () -> nullDsDao.dataSource(1));
+
+            // L13618: customProjection list(Collection, Condition) called with non-List Set
+            CustomProjectionSetCacheDao.CALLS.set(0);
+            final CustomProjectionSetCacheDao projDao = JdbcUtil.createDao(CustomProjectionSetCacheDao.class, ds);
+            final Set<String> setProjection = new java.util.LinkedHashSet<>(List.of("id", "name"));
+            assertEquals(List.of(), projDao.list(setProjection, Filters.alwaysTrue()));
+            assertEquals(List.of(), projDao.list(setProjection, Filters.alwaysTrue()));
+            assertEquals(1, CustomProjectionSetCacheDao.CALLS.get());
+
+            // L13748-13749: Object.equals with null/empty args and unsupported Object.getClass via InvocationHandler
+            final InvocationHandler ih = Proxy.getInvocationHandler(singleDefaultDao);
+            final Method equalsMethod = Object.class.getMethod("equals", Object.class);
+            assertEquals(Boolean.FALSE, ih.invoke(singleDefaultDao, equalsMethod, null));
+            assertEquals(Boolean.FALSE, ih.invoke(singleDefaultDao, equalsMethod, new Object[0]));
+            assertEquals(Boolean.TRUE, ih.invoke(singleDefaultDao, equalsMethod, new Object[] { singleDefaultDao }));
+            assertEquals(Boolean.FALSE, ih.invoke(singleDefaultDao, equalsMethod, new Object[] { "other" }));
+            assertThrows(UnsupportedOperationException.class, () -> ih.invoke(singleDefaultDao, Object.class.getMethod("getClass"), null));
+        }
+
+        @Test
+        void daoPoolEviction_coversSecondChancesExhaustionMultiEvictionAndDebugLogging() {
+            final org.apache.logging.log4j.core.Logger logger = (org.apache.logging.log4j.core.Logger) org.apache.logging.log4j.LogManager
+                    .getLogger(SingleQueryDefaultMethodsDao.class);
+            final org.apache.logging.log4j.Level prevLevel = logger.getLevel();
+            final int prevCap = DaoImpl.setDaoPoolCapacity(2);
+            logger.setLevel(org.apache.logging.log4j.Level.DEBUG);
+            try {
+                final DataSource ds1 = mock(DataSource.class);
+                final DataSource ds2 = mock(DataSource.class);
+                final DataSource ds3 = mock(DataSource.class);
+                final DataSource ds4 = mock(DataSource.class);
+
+                // Create 2 proxies and touch both so recentlyUsed = true on both
+                final SingleQueryDefaultMethodsDao p1 = JdbcUtil.createDao(SingleQueryDefaultMethodsDao.class, ds1);
+                final SingleQueryDefaultMethodsDao p2 = JdbcUtil.createDao(SingleQueryDefaultMethodsDao.class, ds2);
+                assertSame(p1, JdbcUtil.createDao(SingleQueryDefaultMethodsDao.class, ds1));
+                assertSame(p2, JdbcUtil.createDao(SingleQueryDefaultMethodsDao.class, ds2));
+
+                // Creating p3 triggers eviction scan where all queued entries have recentlyUsed=true (exhausts secondChances)
+                assertNotNull(JdbcUtil.createDao(SingleQueryDefaultMethodsDao.class, ds3));
+
+                // Drop capacity to 0 so creating p4 evicts multiple entries in one pass (evicted != null on 2nd)
+                DaoImpl.setDaoPoolCapacity(0);
+                assertNotNull(JdbcUtil.createDao(SingleQueryDefaultMethodsDao.class, ds4));
+            } finally {
+                DaoImpl.setDaoPoolCapacity(prevCap);
+                logger.setLevel(prevLevel);
+            }
+        }
+
+        @Test
+        void jsonCacheSerialization_coversContainerTreeDatesArraysHoldersAndProcedureBranches() {
+            final DataSource ds = mock(DataSource.class);
+            final JsonCacheBranchDao dao = JdbcUtil.createDao(JsonCacheBranchDao.class, ds);
+
+            // Call every method twice: 1st populates cache (clone on store), 2nd reads cache (clone on hit)
+            for (int round = 0; round < 2; round++) {
+                assertEquals(List.of("x", "y"), dao.getBoundContainer());
+                assertEquals(1, ((Collection<?>) dao.getIterableItems()).size());
+                assertEquals(1, dao.getSingleParamMap().size());
+                assertEquals("m2", dao.getTaggedMap().tagValue().getName());
+                assertEquals("hello", dao.getConcreteBox().getValue());
+                assertEquals("abs", dao.getAbstractBox().getValue());
+                assertEquals("itf", dao.getInterfaceBox().getValue());
+                assertEquals(0, dao.getComparableBox().compareTo(99L));
+                assertEquals(List.of("d1", "d2"), new ArrayList<>(dao.getImmutableCollectionDeque()));
+                assertEquals(Set.of("s1", "s2"), dao.getImmutableSet());
+                assertEquals(List.of("p1"), dao.getPublicCustomList());
+                assertEquals(Set.of("k1"), dao.getConcurrentKeySetView());
+
+                assertEquals("b", dao.getPriorityQueue(true).peek());
+                assertEquals("a", dao.getPriorityQueue(false).peek());
+                assertEquals("b", dao.getPriorityBlockingQueue(true).peek());
+                assertEquals("a", dao.getPriorityBlockingQueue(false).peek());
+                assertEquals("b", dao.getCustomPqAsQueue().peek());
+                assertEquals("b", dao.getCustomPbqAsQueue().peek());
+
+                assertEquals(4, dao.getMixedRuntimeObjects().size());
+                assertEquals(1, dao.getNestedUntypedArrayWithTimestamp().size());
+                assertEquals(1, dao.getNestedTypedArrayWithTimestamp().size());
+                assertEquals(2, ((Object[]) dao.getRootObjectHoldingArray()).length);
+                assertEquals(2, dao.getRootMixedArrayWithTimestamp().length);
+                assertEquals(1, dao.getRootHomogeneousTimestampArray().length);
+
+                assertEquals(List.of("a"), dao.getRawOptionalList().get());
+                assertEquals(2, dao.getOptionalHoldingArray(true).get().length);
+                assertEquals(1, dao.getOptionalHoldingArray(false).get().length);
+
+                final Map<String, u.Optional<String>> optMap = dao.getMapWithNullKeyAndNullOptionalValue();
+                assertTrue(optMap.containsKey(null));
+                assertEquals(u.Optional.of("v"), optMap.get("k"));
+
+                assertEquals(List.of("b", "a"), new ArrayList<>(dao.getImmutableSortedSet()));
+                assertEquals("q1", dao.getCheckedStringQueue().peek());
+                assertEquals("q2", dao.getCheckedObjectQueue().peek());
+                assertEquals("q3", dao.getRawCheckedQueue().peek());
+                assertEquals("b", dao.getLifoAsQueue().peek());
+                assertEquals(2, dao.getLifoAsCollection().size());
+
+                assertEquals("v", dao.getRawMapWithNullKey().get(null));
+                assertEquals("v", dao.getSingleParamMapWithNullKey().get(null));
+                assertTrue(dao.getCharSequenceKeyMap().get("cs") instanceof Timestamp);
+                assertEquals(3, dao.getDateKeysMap().size());
+                assertEquals(10, dao.getDateTimeVariants().size());
+
+                assertTrue(dao.getOptionalNonConstructibleBean().isPresent());
+                assertEquals(List.of("a", "b"), new ArrayList<>(dao.getOptionalLinkedSet().get()));
+                assertEquals(1, dao.getOptionalLinkedMap().get().get("a"));
+                assertEquals(1, dao.getOptionalSingleParamMap().get().get("a"));
+
+                assertEquals("s", dao.getRawEnumMap().get(TimeUnit.SECONDS));
+                assertEquals("ms", dao.getTypedEnumMap().get(TimeUnit.MILLISECONDS));
+                assertTrue(dao.getObjectEnumMap() instanceof java.util.EnumMap);
+
+                assertEquals("arg:SECONDS", dao.cachedByEnumOrNullArg(TimeUnit.SECONDS));
+                assertEquals("arg:null", dao.cachedByEnumOrNullArg(null));
+
+                final Jdbc.OutParamResult outRes = dao.getJsonOutParamResult();
+                assertEquals("v", ((Map<?, ?>) outRes.getOutParamValue("m")).get("k"));
+                assertEquals(2, ((Object[]) outRes.getOutParamValue("arr")).length);
+                assertEquals(u.Optional.of("held"), outRes.getOutParamValue("opt"));
+            }
+        }
+
+        @Test
+        void kryoCacheSerialization_coversMultimapEmptyContainersMultiSubListAndDoublePrimitiveField() throws Exception {
+            final DataSource ds = mock(DataSource.class);
+            final KryoCacheBranchDao dao = JdbcUtil.createDao(KryoCacheBranchDao.class, ds);
+
+            final com.landawn.abacus.util.ListMultimap<String, String> stdMm = com.landawn.abacus.util.N.newListMultimap();
+            stdMm.put("k", "v");
+
+            for (int round = 0; round < 2; round++) {
+                assertTrue(dao.keyWithMultimap(stdMm).startsWith("mm:"));
+
+                final KryoEmptyContainerRecord rec = dao.getEmptyContainerRecord();
+                assertNull(rec.nullable());
+                assertTrue(rec.emptyList().isEmpty());
+                assertTrue(rec.emptyMap().isEmpty());
+
+                final List<List<String>> subLists = dao.getTwoSubLists();
+                assertEquals(List.of("a"), subLists.get(0));
+                assertEquals(List.of("b", "c"), subLists.get(1));
+            }
+
+            // Directly exercise ContainerCopyLayout / CopiedContainerField across all 8 primitive types including double (L16159)
+            final Class<?> layoutClass = Class.forName(DaoImpl.class.getName() + "$ContainerCopyLayout");
+            final Constructor<?> ctor = layoutClass.getDeclaredConstructor(Class.class);
+            ctor.setAccessible(true);
+            final Object layout = ctor.newInstance(AllPrimitivesContainer.class);
+            final Method copy = layoutClass.getDeclaredMethod("copy", Kryo.class, Object.class);
+            copy.setAccessible(true);
+
+            final AllPrimitivesContainer original = new AllPrimitivesContainer();
+            original.setPrimitives(true, (byte) 2, 'c', (short) 4, 5, 6L, 7.5f, 8.25d);
+            final AllPrimitivesContainer copied = (AllPrimitivesContainer) copy.invoke(layout, new Kryo(), original);
+            assertNotSame(original, copied);
+            assertTrue(copied.flag);
+            assertEquals((byte) 2, copied.bVal);
+            assertEquals('c', copied.cVal);
+            assertEquals((short) 4, copied.sVal);
+            assertEquals(5, copied.iVal);
+            assertEquals(6L, copied.lVal);
+            assertEquals(7.5f, copied.fVal, 1e-6f);
+            assertEquals(8.25d, copied.weight, 1e-9d);
+        }
+    }
 }

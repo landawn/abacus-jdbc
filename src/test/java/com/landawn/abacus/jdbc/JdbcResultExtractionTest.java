@@ -1500,4 +1500,78 @@ class JdbcResultExtractionTest extends JdbcTestSupport {
             assertDept(byId.get(3L), 3L, "d3");
         }
     }
+
+    @Test
+    void skippableRowAndBiResultExtractorsCollectAndSkipRows() throws SQLException {
+        // ResultExtractor.toList(RowFilter, RowMapper) with SkippableMapper (non-owned) exercises L712 & L2908
+        final ResultSet rs1 = mock(ResultSet.class);
+        final ResultSetMetaData md1 = mock(ResultSetMetaData.class);
+        when(rs1.getMetaData()).thenReturn(md1);
+        when(md1.getColumnCount()).thenReturn(1);
+        when(rs1.next()).thenReturn(true, false);
+        when(rs1.getObject(1)).thenReturn("v1");
+
+        final ResultExtractor<List<com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray>> rowExtractor = ResultExtractor
+                .toList(Jdbc.RowFilter.ALWAYS_TRUE, Jdbc.RowMapper.toDisposableObjArray());
+        final List<com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray> collectedRows = rowExtractor.apply(rs1);
+        assertEquals(1, collectedRows.size());
+        assertEquals("v1", collectedRows.get(0).get(0));
+
+        // BiResultExtractor.toList(BiRowFilter, BiRowMapper) with SkippableMapper (bean mapper) exercises L3903-3904 & L3912
+        final BiResultExtractor<List<ChildBean>> biExtractor = BiResultExtractor.toList(Jdbc.BiRowFilter.ALWAYS_TRUE, Jdbc.BiRowMapper.to(ChildBean.class));
+        final ResultSet rsNonEmpty = mock(ResultSet.class);
+        when(rsNonEmpty.next()).thenReturn(true, false);
+        when(rsNonEmpty.getObject(1)).thenReturn(7L);
+        when(rsNonEmpty.getLong(1)).thenReturn(7L);
+        when(rsNonEmpty.getString(2)).thenReturn("ada");
+        final List<ChildBean> beans = biExtractor.apply(rsNonEmpty, List.of("id", "name"));
+        assertEquals(1, beans.size());
+        assertEquals(7L, beans.get(0).getId());
+        assertEquals("ada", beans.get(0).getName());
+
+        final ResultSet rsEmpty = mock(ResultSet.class);
+        when(rsEmpty.next()).thenReturn(false);
+        assertTrue(biExtractor.apply(rsEmpty, List.of("id", "name")).isEmpty());
+
+        // BiResultExtractor.toList(Class) skipped via QueryIterator.count() exercises L3952 skip=true
+        final ResultSet skippedRs = mock(ResultSet.class);
+        final ResultSetMetaData skippedMd = mock(ResultSetMetaData.class);
+        when(skippedRs.getMetaData()).thenReturn(skippedMd);
+        when(skippedMd.getColumnCount()).thenReturn(2);
+        when(skippedMd.getColumnLabel(1)).thenReturn("id");
+        when(skippedMd.getColumnLabel(2)).thenReturn("name");
+        when(skippedRs.next()).thenReturn(true, false);
+
+        assertEquals(1L, AbstractQuery.extractResults(Stream.of(skippedRs), BiResultExtractor.toList(ChildBean.class)).count());
+        verify(skippedRs, never()).getLong(anyInt());
+        verify(skippedRs, never()).getString(anyInt());
+    }
+
+    @Test
+    void toDatasetWithOwnedRowExtractorWrapsAsOwnedDatasetExtractor() throws SQLException {
+        final Jdbc.OwnedRowExtractor ownedExtractor = (rs, out) -> out[0] = rs.getObject(1);
+        final ResultExtractor<Dataset> unfiltered = ResultExtractor.toDataset(ownedExtractor);
+        final ResultExtractor<Dataset> filtered = ResultExtractor.toDataset(Jdbc.RowFilter.ALWAYS_TRUE, ownedExtractor);
+
+        assertTrue(unfiltered instanceof Jdbc.OwnedDatasetExtractor);
+        assertTrue(filtered instanceof Jdbc.OwnedDatasetExtractor);
+
+        final ResultSet rs1 = mock(ResultSet.class);
+        final ResultSetMetaData md1 = mock(ResultSetMetaData.class);
+        when(rs1.getMetaData()).thenReturn(md1);
+        when(md1.getColumnCount()).thenReturn(1);
+        when(md1.getColumnLabel(1)).thenReturn("val");
+        when(rs1.next()).thenReturn(true, false);
+        when(rs1.getObject(1)).thenReturn("a");
+        assertEquals(1, unfiltered.apply(rs1).size());
+
+        final ResultSet rs2 = mock(ResultSet.class);
+        final ResultSetMetaData md2 = mock(ResultSetMetaData.class);
+        when(rs2.getMetaData()).thenReturn(md2);
+        when(md2.getColumnCount()).thenReturn(1);
+        when(md2.getColumnLabel(1)).thenReturn("val");
+        when(rs2.next()).thenReturn(true, false);
+        when(rs2.getObject(1)).thenReturn("b");
+        assertEquals(1, filtered.apply(rs2).size());
+    }
 }

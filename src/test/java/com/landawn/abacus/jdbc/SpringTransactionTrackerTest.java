@@ -215,6 +215,35 @@ class SpringTransactionTrackerTest extends TestBase {
         assertDoesNotThrow(() -> tracker.afterBegin(statusWithoutTx, null));
         assertNull(SpringTransactionOwners.ofTransaction(statusWithoutTx));
 
+        // 2b. afterBegin with a non-DefaultTransactionStatus TransactionExecution reporting isNewTransaction() == true.
+        final TransactionExecution customExecution = new TransactionExecution() {
+            @Override
+            public String getTransactionName() {
+                return "custom-tx";
+            }
+
+            @Override
+            public boolean isNewTransaction() {
+                return true;
+            }
+
+            @Override
+            public void setRollbackOnly() {
+            }
+
+            @Override
+            public boolean isRollbackOnly() {
+                return false;
+            }
+
+            @Override
+            public boolean isCompleted() {
+                return false;
+            }
+        };
+        assertDoesNotThrow(() -> tracker.afterBegin(customExecution, null));
+        assertNull(SpringTransactionOwners.ofTransaction(customExecution));
+
         // 3. register(tm1, tm2) installs the same singleton INSTANCE first on both managers and replaces prior trackers.
         final DataSource ds = mock(DataSource.class);
         final DataSourceTransactionManager tm1 = new DataSourceTransactionManager(ds);

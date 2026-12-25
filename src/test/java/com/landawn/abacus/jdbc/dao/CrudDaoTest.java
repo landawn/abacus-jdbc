@@ -461,6 +461,25 @@ public class CrudDaoTest extends TestBase {
     }
 
     @Test
+    public void testBatchUpsert_ConcurrentlyEmptiedNonListCollectionReturnsEmpty() throws SQLException {
+        final IdAnnotatedCrudDao dao = Mockito.mock(IdAnnotatedCrudDao.class, Mockito.CALLS_REAL_METHODS);
+        final Collection<IdAnnotatedEntity> concurrentlyEmptied = new java.util.AbstractCollection<>() {
+            @Override
+            public java.util.Iterator<IdAnnotatedEntity> iterator() {
+                return java.util.Collections.emptyIterator();
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+
+        assertTrue(dao.batchUpsert(concurrentlyEmptied, 2).isEmpty());
+        verify(dao, Mockito.never()).batchUpsert(ArgumentMatchers.anyCollection(), ArgumentMatchers.anyCollection(), ArgumentMatchers.anyInt());
+    }
+
+    @Test
     public void testBatchUpsert_NonEmptyEntities_DelegatesToFullSignature() throws SQLException {
         final IdAnnotatedCrudDao dao = Mockito.mock(IdAnnotatedCrudDao.class, Mockito.CALLS_REAL_METHODS);
         final List<IdAnnotatedEntity> entities = List.of(new IdAnnotatedEntity());

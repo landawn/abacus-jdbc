@@ -1019,6 +1019,136 @@ class MappedSelectTest {
         assertTrue(sp.query().contains("FROM h2_array_row"));
     }
 
+    @Test
+    void mixedHandlesNullSqlDialectFromDsl() {
+        final Dsl nullDialectDsl = Mockito.mock(Dsl.class, org.mockito.AdditionalAnswers.delegatesTo(PSC));
+        when(nullDialectDsl.sqlDialect()).thenReturn(null);
+        final String mapped = stripSelectFrom(MappedSelect.column(PSC, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(), " FROM items");
+
+        final SP result = MappedSelect.build(nullDialectDsl, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                SqlBuilder::build);
+
+        assertEquals("SELECT COUNT(*), " + mapped + " FROM items", result.query());
+    }
+
+    @Test
+    void mixedVerifiesDirectColumnAndLabelUniquenessAndBoundaries() {
+        final String mapped = stripSelectFrom(MappedSelect.column(PSC, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(), " FROM items");
+
+        // Direct expression containing '$' repeated earlier in a CTE or later in WHERE must trigger full verification.
+        final String directExpr = "col$a";
+        final AtomicInteger cteCalls = new AtomicInteger();
+        final SP cteResult = MappedSelect.build(PSC, ITEM_BEAN, List.of(directExpr, "OWNERCODE"), sb -> {
+            cteCalls.incrementAndGet();
+            return sb.from("items", SampleItem.class);
+        }, sb -> new SP("WITH c AS (SELECT col$a FROM items) " + sb.build().query(), ImmutableList.empty()));
+        assertEquals("WITH c AS (SELECT col$a FROM items) SELECT col$a, " + mapped + " FROM items", cteResult.query());
+        assertEquals(4, cteCalls.get());
+
+        final AtomicInteger trailingCalls = new AtomicInteger();
+        final SP trailingResult = MappedSelect.build(PSC, ITEM_BEAN, List.of(directExpr, "OWNERCODE"), sb -> {
+            trailingCalls.incrementAndGet();
+            return sb.from("items", SampleItem.class);
+        }, sb -> new SP(sb.build().query() + " WHERE col$a = 1", ImmutableList.empty()));
+        assertEquals("SELECT col$a, " + mapped + " FROM items WHERE col$a = 1", trailingResult.query());
+        assertEquals(4, trailingCalls.get());
+
+        // Short backtick-quoted alias avoids re-rendering when unique; short label exercises matchesKeyword length bound.
+        final AtomicInteger backtickCalls = new AtomicInteger();
+        final SP backtickResult = MappedSelect.build(PSC, ITEM_BEAN, List.of("a$b", "OWNERCODE"), sb -> {
+            backtickCalls.incrementAndGet();
+            return sb.from("items", SampleItem.class);
+        }, sb -> new SP("SELECT a$b AS `a$b` FROM items", ImmutableList.empty()));
+        assertEquals("SELECT a$b AS `a$b`, " + mapped + " FROM items", backtickResult.query());
+        assertEquals(3, backtickCalls.get());
+
+        // Non-breaking space (U+00A0: isSpaceChar=true, isWhitespace=false) is stripped when matching the builder label.
+        final String nbspExpr = "\u00A0JSON_EXTRACT(doc, '$.b')\u00A0";
+        final String renderedNbsp = stripSelectFrom(PSC.select(nbspExpr).from("items", SampleItem.class).build().query(), " FROM items");
+        final SP nbspResult = MappedSelect.build(PSC, ITEM_BEAN, List.of(nbspExpr, "OWNERCODE"), sb -> sb.from("items", SampleItem.class), SqlBuilder::build);
+        assertEquals("SELECT " + renderedNbsp + ", " + mapped + " FROM items", nbspResult.query());
+
+        // Stripped label repeated in a CTE and later subquery forces full verification.
+        final String paddedExpr = "  JSON_EXTRACT(doc, '$.a')  ";
+        final String renderedPadded = stripSelectFrom(PSC.select(paddedExpr).from("items", SampleItem.class).build().query(), " FROM items");
+        final AtomicInteger paddedCalls = new AtomicInteger();
+        final SP paddedCteResult = MappedSelect.build(PSC, ITEM_BEAN, List.of(paddedExpr, "OWNERCODE"), sb -> {
+            paddedCalls.incrementAndGet();
+            return sb.from("items", SampleItem.class);
+        }, sb -> new SP("WITH c AS (SELECT " + renderedPadded + " FROM items) " + sb.build().query(), ImmutableList.empty()));
+        assertEquals("WITH c AS (SELECT " + renderedPadded + " FROM items) SELECT " + renderedPadded + ", " + mapped + " FROM items", paddedCteResult.query());
+        assertEquals(4, paddedCalls.get());
+
+        // Identical alias occurring later in a subquery also forces full verification.
+        final String expr = "JSON_EXTRACT(doc, '$.a')";
+        final String renderedExpr = stripSelectFrom(PSC.select(expr).from("items", SampleItem.class).build().query(), " FROM items");
+        final String trailingSubquery = " WHERE EXISTS (SELECT " + renderedExpr + " FROM items)";
+        final AtomicInteger laterLabelCalls = new AtomicInteger();
+        final SP laterLabelResult = MappedSelect.build(PSC, ITEM_BEAN, List.of(expr, "OWNERCODE"), sb -> {
+            laterLabelCalls.incrementAndGet();
+            return sb.from("items", SampleItem.class);
+        }, sb -> new SP(sb.build().query() + trailingSubquery, ImmutableList.empty()));
+        assertEquals("SELECT " + renderedExpr + ", " + mapped + " FROM items" + trailingSubquery, laterLabelResult.query());
+        assertEquals(4, laterLabelCalls.get());
+
+        // Overlong firstName against a short finished SQL exercises start <= 0 in endsWithFirstColumn and endsWithLabel.
+        assertThrows(IllegalStateException.class, () -> MappedSelect.build(PSC, ITEM_BEAN, List.of("very_long_expression_with_$x", "OWNERCODE"),
+                sb -> sb.from("items", SampleItem.class), sb -> new SP("SELECT \"a\" FROM items", ImmutableList.empty())));
+
+        // Empty rendered first column exercises length <= 0 in followsProjection.
+        final SqlBuilder emptyFirst = Mockito.mock(SqlBuilder.class);
+        when(emptyFirst.build()).thenReturn(new SP("SELECT 1 FROM items", ImmutableList.empty()),
+                new SP("SELECT " + mapped + " FROM items", ImmutableList.empty()), new SP("SELECT  FROM items", ImmutableList.empty()));
+        assertThrows(IllegalStateException.class, () -> MappedSelect.build(PSC, ITEM_BEAN, List.of("a$b", "OWNERCODE"), sb -> emptyFirst,
+                sb -> new SP("SELECT 1 FROM items", ImmutableList.empty())));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "DISTINCTROW JSON_EXTRACT(doc, '$.a')", "ALL JSON_EXTRACT(doc, '$.a')" })
+    void leadingQuantifiersDistinctRowAndAllRequireFullVerification(final String expression) {
+        final String mapped = stripSelectFrom(MappedSelect.column(PSC, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(), " FROM items");
+        final AtomicInteger fromCalls = new AtomicInteger();
+        final SP result = MappedSelect.build(PSC, ITEM_BEAN, List.of(expression, "OWNERCODE"), sb -> {
+            fromCalls.incrementAndGet();
+            return sb.from("items", SampleItem.class);
+        }, SqlBuilder::build);
+
+        assertEquals(PSC.select(expression).from("items", SampleItem.class).build().query().replace(" FROM items", ", " + mapped + " FROM items"),
+                result.query());
+        assertEquals(4, fromCalls.get());
+    }
+
+    @Test
+    void mixedHandlesLowercaseOracleQQuoteWithoutBracketsAndScannerEdgeCases() {
+        final String mapped = stripSelectFrom(MappedSelect.column(PSC, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(), " FROM items");
+
+        // Oracle q'!...!' has no '[', '$', or backslash escapes, so it specifically hits expression.contains("q'").
+        final String qBangExpr = "q'!a' FROM items 'b!' AS note";
+        final SP qBangResult = MappedSelect.build(PSC, ITEM_BEAN, List.of(qBangExpr, "OWNERCODE"), sb -> sb.from("items", SampleItem.class), SqlBuilder::build);
+        assertEquals("SELECT " + qBangExpr + ", " + mapped + " FROM items", qBangResult.query());
+
+        // "NOT DISTINCT" without a preceding "IS", and a single-token "DISTINCT" (secondLastToken == -1), are not IS [NOT] DISTINCT FROM comparisons.
+        final SP notDistinctResult = MappedSelect.build(PSC, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                sb -> new SP("SELECT x NOT DISTINCT FROM items", ImmutableList.empty()));
+        assertEquals("SELECT x NOT DISTINCT, " + mapped + " FROM items", notDistinctResult.query());
+
+        final SP bareDistinctResult = MappedSelect.build(PSC, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                sb -> new SP("SELECT DISTINCT FROM items", ImmutableList.empty()));
+        assertEquals("SELECT DISTINCT, " + mapped + " FROM items", bareDistinctResult.query());
+
+        // Unmatched ')' at depth 0 does not underflow parenthesis depth.
+        final SP extraCloseParen = MappedSelect.build(PSC, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                sb -> new SP("SELECT 1) FROM items", ImmutableList.empty()));
+        assertEquals("SELECT 1), " + mapped + " FROM items", extraCloseParen.query());
+
+        // SELECT inside a top-level array bracket after WITH (depth == 0, arrayDepth > 0) is not treated as the outer SELECT.
+        final Dsl pg = dslFor("PostgreSQL", "16");
+        final String pgMapped = stripSelectFrom(MappedSelect.column(pg, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(), " FROM items");
+        final SP arrayAfterWith = MappedSelect.build(pg, ITEM_BEAN, List.of("COUNT(*)", "OWNERCODE"), sb -> sb.from("items", SampleItem.class),
+                sb -> new SP("WITH [SELECT] SELECT COUNT(*) FROM items", ImmutableList.empty()));
+        assertEquals("WITH [SELECT] SELECT COUNT(*), " + pgMapped + " FROM items", arrayAfterWith.query());
+    }
+
     private static void assertMixedWithPredicate(final Dsl dsl, final String expression, final String rendered) {
         final String mapped = stripSelectFrom(MappedSelect.column(dsl, ITEM_BEAN, "OWNERCODE").from("items", SampleItem.class).build().query(), " FROM items");
         final String predicate = " WHERE note = ' FROM items '";

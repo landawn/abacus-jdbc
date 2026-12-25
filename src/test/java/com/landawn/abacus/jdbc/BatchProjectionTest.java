@@ -21,9 +21,13 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.io.Reader;
 import java.sql.Blob;
 import java.sql.Clob;
@@ -39,8 +43,10 @@ import java.sql.Types;
 import java.time.Month;
 import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -53,6 +59,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import javax.sql.DataSource;
+import javax.sql.RowSet;
 
 import org.h2.jdbcx.JdbcDataSource;
 import org.h2.tools.SimpleResultSet;
@@ -1557,6 +1564,307 @@ public class BatchProjectionTest extends TestBase {
         assertTrue(dao.refresh(target, DIRECT_LABELS));
         assertSame(shared, target.payload);
         verify(shared, never()).free();
+    }
+
+    // ---- Additional coverage for containsRows, handle ownership, pendingDelivery, deliverBatch, resolve, rawJson & Row edges ----
+
+    public static final class RowSetHolderBean {
+        @Id
+        public Long id;
+        public RowSet rowSet;
+    }
+
+    public static final class NonHandleCollectionWithBlobDbTypeBean {
+        @Id
+        public Long id;
+        @Type(name = "Blob", scope = Scope.PERSISTENCE)
+        public List<String> names;
+        @Type(name = "Blob", scope = Scope.PERSISTENCE)
+        public String[] tags;
+    }
+
+    public static final class OptionalBlobBean {
+        @Id
+        public Long id;
+        public Optional<Blob> optionalBlob;
+    }
+
+    public static final class NonRawJsonXmlIdBean {
+        @Id
+        @JsonXmlField(isJsonRawValue = false)
+        public String id;
+    }
+
+    public static final class MethodOnlyIdBean {
+        private String backing;
+
+        public String getVirtualId() {
+            return backing;
+        }
+
+        public void setVirtualId(final String virtualId) {
+            backing = virtualId;
+        }
+    }
+
+    public record TwoObjectIds(@Id Object first, @Id Object second) {
+    }
+
+    public static final class StringContainerAndBlobBean {
+        @Id
+        public Long id;
+        public Blob blob;
+        public List<String> labels;
+        public String[] tags;
+    }
+
+    @Test
+    void containsRowsInspectsTripleLeftMiddleAndRightComponents() {
+        final LongDocument doc = new LongDocument(1L, null);
+        try (var handles = new BatchProjection.Handles();
+             var scope = new BatchProjection(null, longDocBean, new PropInfo[0], handles)) {
+            assertTrue(BatchProjection.containsRows(Triple.of(doc, "middle", "right")));
+            assertTrue(BatchProjection.containsRows(Triple.of("left", doc, "right")));
+            assertTrue(BatchProjection.containsRows(Triple.of("left", "middle", doc)));
+            assertFalse(BatchProjection.containsRows(Triple.of("left", "middle", "right")));
+        }
+    }
+
+    @Test
+    void mayReadHandlesAndOwnsHandleCoverRowSetSubtypeNonHandleCollectionsAndBoundInputs() {
+        // ResultSet.class.isAssignableFrom(RowSet.class) is true while RowSet.class.isAssignableFrom(ResultSet.class) is false.
+        assertTrue(BatchProjection.mayReadHandles(ParserUtil.getBeanInfo(RowSetHolderBean.class)));
+
+        // Collection/array properties with Blob dbType but String element type cannot hold handles or streams.
+        final BeanInfo nonHandleColl = ParserUtil.getBeanInfo(NonHandleCollectionWithBlobDbTypeBean.class);
+        assertFalse(BatchProjection.mayReadHandles(nonHandleColl));
+        assertFalse(BatchProjection.mayReadHandles(nonHandleColl, List.of("names", "tags")));
+
+        // ownsHandle checks ownsHandles(property) when getter is null and rejects bound current inputs.
+        final PropInfo idProp = longDocBean.getPropInfo("id");
+        final Blob blob = mock(Blob.class);
+        assertFalse(BatchProjection.ownsHandle(idProp, null, blob));
+        assertTrue(BatchProjection.ownsHandle(longDocContent, null, blob));
+
+        final Object previous = DaoImpl.BoundInputs.enter(new Object[0]);
+        try {
+            DaoImpl.BoundInputs.observe(blob);
+            assertFalse(BatchProjection.ownsHandle(longDocContent, null, blob));
+            assertFalse(BatchProjection.ownsHandle(longDocContent, Jdbc.ColumnGetter.GET_BLOB, blob));
+        } finally {
+            DaoImpl.BoundInputs.restore(previous);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void pendingDeliveryAndDeliverBatchHandleMixedListsSingleRowsEmptyResultsAndBorrowedHandles() throws Exception {
+        final Blob ownedA = mock(Blob.class);
+        final Blob ownedB = mock(Blob.class);
+        final Blob borrowed = mock(Blob.class);
+        final LongDocument docWithHandle = new LongDocument(1L, ownedA);
+        final LongDocument docWithoutHandle = new LongDocument(2L, null);
+
+        // 1. pendingDelivery with active scope: mixed list (with and without handle), single row with handle, and single row without handle.
+        try (var handles = new BatchProjection.Handles();
+             var scope = new BatchProjection(null, longDocBean, new PropInfo[0], handles)) {
+            final BatchProjection.Row row = BatchProjection.beginRow(longDocBean, new PropInfo[] { longDocContent }, null);
+            row.read(0, ownedA);
+            row.finish(docWithHandle);
+
+            assertNull(BatchProjection.pendingDelivery(docWithoutHandle));
+            assertNull(BatchProjection.pendingDelivery(List.of(docWithoutHandle)));
+            assertNotNull(BatchProjection.pendingDelivery(docWithHandle));
+
+            final Runnable mixedCleanup = BatchProjection.pendingDelivery(List.of(docWithoutHandle, docWithHandle));
+            assertNotNull(mixedCleanup);
+            mixedCleanup.run();
+        }
+        verify(ownedA, times(1)).free();
+
+        // 2. deliverBatch when cleanup == null, when rows is empty, and when rows has owned or borrowed handles.
+        try (var handles = new BatchProjection.Handles()) {
+            final List<LongDocument> untouched = List.of(docWithoutHandle);
+            assertSame(untouched, handles.deliverBatch(untouched));
+        }
+
+        final Blob discardedInEmptyDeliver = mock(Blob.class);
+        final LongDocument dropped = new LongDocument(3L, discardedInEmptyDeliver);
+        try (var handles = new BatchProjection.Handles();
+             var scope = new BatchProjection(null, longDocBean, new PropInfo[0], handles)) {
+            final BatchProjection.Row row = BatchProjection.beginRow(longDocBean, new PropInfo[] { longDocContent }, null);
+            row.read(0, discardedInEmptyDeliver);
+            row.finish(dropped);
+            handles.capture(scope, List.of(dropped));
+            final List<LongDocument> empty = List.of();
+            assertSame(empty, handles.deliverBatch(empty));
+        }
+        verify(discardedInEmptyDeliver, times(1)).free();
+
+        // 3. deliverBatch returning HandleRows with owned handles -> pendingDelivery releases them on failure.
+        final List<LongDocument> deliveredOwned;
+        try (var handles = new BatchProjection.Handles();
+             var scope = new BatchProjection(null, longDocBean, new PropInfo[0], handles)) {
+            final BatchProjection.Row row = BatchProjection.beginRow(longDocBean, new PropInfo[] { longDocContent }, null);
+            row.read(0, ownedB);
+            row.finish(new LongDocument(4L, ownedB));
+            handles.capture(scope, List.of(new LongDocument(4L, ownedB)));
+            // Capture the exact mapped row identity so HandleRows records ownedB.
+            final LongDocument mapped = new LongDocument(4L, ownedB);
+            final BatchProjection.Row row2 = BatchProjection.beginRow(longDocBean, new PropInfo[] { longDocContent }, null);
+            row2.read(0, ownedB);
+            row2.finish(mapped);
+            handles.capture(scope, List.of(mapped));
+            deliveredOwned = handles.deliverBatch(List.of(mapped));
+        }
+        final Runnable handleRowsCleanup = BatchProjection.pendingDelivery(deliveredOwned);
+        assertNotNull(handleRowsCleanup);
+        handleRowsCleanup.run();
+        verify(ownedB, times(1)).free();
+
+        // 4. deliverBatch with only borrowed handles produces HandleRows whose owned list is empty -> pendingDelivery returns null.
+        final List<LongDocument> deliveredBorrowed;
+        final LongDocument borrowedDoc = new LongDocument(5L, borrowed);
+        try (var handles = new BatchProjection.Handles();
+             var scope = new BatchProjection(null, longDocBean, new PropInfo[0], handles)) {
+            final BatchProjection.Row row = BatchProjection.beginRow(longDocBean, new PropInfo[] { longDocContent }, null);
+            row.handle(longDocContent, borrowed, false);
+            row.finish(borrowedDoc);
+            handles.capture(scope, List.of(borrowedDoc));
+            deliveredBorrowed = handles.deliverBatch(List.of(borrowedDoc));
+        }
+        assertNull(BatchProjection.pendingDelivery(deliveredBorrowed));
+        verify(borrowed, never()).free();
+
+        // 5. Deserialized HandleRows has transient owned == null -> pendingDelivery safely returns null.
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (ObjectOutputStream oos = new ObjectOutputStream(baos)) {
+            oos.writeObject(new BatchProjection.HandleRows<>(List.of("x")));
+        }
+        final Object deserialized;
+        try (ObjectInputStream ois = new ObjectInputStream(new ByteArrayInputStream(baos.toByteArray()))) {
+            deserialized = ois.readObject();
+        }
+        assertNull(BatchProjection.pendingDelivery(deserialized));
+    }
+
+    @Test
+    void deliverHandlesNullRowAndNonHandleCollectionsOnBean() throws SQLException {
+        final BeanInfo info = ParserUtil.getBeanInfo(StringContainerAndBlobBean.class);
+        final PropInfo blobProp = info.getPropInfo("blob");
+        final Blob discarded = mock(Blob.class);
+        final StringContainerAndBlobBean row = new StringContainerAndBlobBean();
+        row.id = 1L;
+        row.blob = discarded;
+        row.labels = List.of("a");
+        row.tags = new String[] { "b" };
+
+        try (var handles = new BatchProjection.Handles();
+             var scope = new BatchProjection(null, info, new PropInfo[0], handles)) {
+            final BatchProjection.Row r = BatchProjection.beginRow(info, new PropInfo[] { blobProp }, null);
+            r.read(0, discarded);
+            r.finish(row);
+            handles.capture(scope, List.of(row));
+            handles.deliver(Arrays.asList((StringContainerAndBlobBean) null), true);
+        }
+        verify(discarded, times(1)).free();
+    }
+
+    @Test
+    void beginRowResolveAndRowFinishCoverNestedScopeMismatchNestedPathsStreamFallbackAndRowEdges() throws SQLException {
+        final BeanInfo streamBean = ParserUtil.getBeanInfo(PlainStreamAndMaterializedClobBean.class);
+        final PropInfo readerProp = streamBean.getPropInfo("reader");
+        final BeanInfo optBlobBean = ParserUtil.getBeanInfo(OptionalBlobBean.class);
+        final PropInfo optBlobProp = optBlobBean.getPropInfo("optionalBlob");
+        final Blob blob1 = mock(Blob.class);
+        final Blob blob2 = mock(Blob.class);
+
+        try (var outerHandles = new BatchProjection.Handles();
+             var innerHandles = new BatchProjection.Handles();
+             var outer = new BatchProjection(dao, bean, ids, outerHandles);
+             var outerDoc = new BatchProjection(null, longDocBean, new PropInfo[0], outerHandles);
+             var innerStream = new BatchProjection(null, streamBean, new PropInfo[0], innerHandles)) {
+            // beginRow skips scopes whose bean != target bean (innerStream & outerDoc -> outer).
+            // nestedPaths != null with null entries matches top-level ID columns.
+            final BatchProjection.Row idRow = BatchProjection.beginRow(bean, new PropInfo[] { key, line }, new String[] { null, null });
+            assertNotNull(idRow);
+
+            // Fallback resolve with null property, nested path skipping handle property, non-null nestedPaths with null slot, and Reader stream fallback.
+            assertNull(BatchProjection.beginRow(streamBean, new PropInfo[] { null, readerProp }, new String[] { null, "child.reader" }));
+            assertNotNull(BatchProjection.beginRow(streamBean, new PropInfo[] { null, readerProp }, new String[] { null, null }));
+
+            // Row.finish when handles != null, activeRead == null, and scope != CURRENT.get() (outerDoc != innerStream).
+            final BatchProjection.Row docRow = BatchProjection.beginRow(longDocBean, new PropInfo[] { null, longDocContent }, null);
+            assertNotNull(docRow);
+            docRow.untrack(blob1); // handles == null
+            assertSame(blob1, docRow.read(0, blob1)); // mapped == null
+            assertSame(blob1, docRow.read(1, blob1));
+            docRow.untrack(blob2); // handles != null && handles.value != value
+            docRow.finish(new LongDocument(1L, blob1));
+            // Since outerDoc != CURRENT.get(), directRows is not populated on outerDoc, so captureFailure does not free blob1.
+            outerDoc.captureFailure();
+            verify(blob1, never()).free();
+        }
+
+        // Row.read with Optional<Blob> holder property and with a Blob passed to a non-Blob String property.
+        try (var handles = new BatchProjection.Handles();
+             var optScope = new BatchProjection(null, optBlobBean, new PropInfo[0], handles)) {
+            final BatchProjection.Row row = BatchProjection.beginRow(optBlobBean, new PropInfo[] { optBlobBean.getPropInfo("id"), optBlobProp }, null);
+            assertNotNull(row);
+            // Blob passed to Long id property: isResultHandle(blob) && mapped != null && !Long.class.isInstance(blob).
+            assertSame(blob2, row.read(0, blob2));
+            // Optional<Blob> holder property: Jdbc.isHolderClass(Optional.class) is true -> unwraps and tracks handle.
+            final Optional<Blob> wrapped = Optional.of(blob2);
+            assertSame(wrapped, row.read(1, wrapped));
+            row.abort();
+        }
+        verify(blob2, times(1)).free();
+    }
+
+    @Test
+    void rawJsonChecksMethodOnlyPropertyAndFalseJsonXmlFieldFlagAndCyclicMapKeyAndSecondId() {
+        // 1. Method-only property (property.field == null) returns false in isRawJsonField.
+        final BeanInfo methodBean = ParserUtil.getBeanInfo(MethodOnlyIdBean.class);
+        final PropInfo virtualId = methodBean.getPropInfo("virtualId");
+        assertNull(virtualId.field);
+        try (var scope = new BatchProjection(dao, methodBean, new PropInfo[] { virtualId }, new BatchProjection.Handles())) {
+            final BatchProjection.Row row = BatchProjection.beginRow(methodBean, new PropInfo[] { virtualId }, null);
+            final MethodOnlyIdBean entity = new MethodOnlyIdBean();
+            final Object converted = row.read(0, Month.MAY);
+            entity.setVirtualId((String) converted);
+            row.finish(entity);
+            assertEquals("MAY", converted);
+            assertArrayEquals(new Object[] { "MAY" }, scope.idOf(entity));
+        }
+
+        // 2. @JsonXmlField(isJsonRawValue = false) returns false in isRawJsonField.
+        final BeanInfo nonRawBean = ParserUtil.getBeanInfo(NonRawJsonXmlIdBean.class);
+        final PropInfo nonRawId = nonRawBean.getPropInfo("id");
+        try (var scope = new BatchProjection(dao, nonRawBean, new PropInfo[] { nonRawId }, new BatchProjection.Handles())) {
+            final BatchProjection.Row row = BatchProjection.beginRow(nonRawBean, new PropInfo[] { nonRawId }, null);
+            final NonRawJsonXmlIdBean entity = new NonRawJsonXmlIdBean();
+            final Object converted = row.read(0, Month.MAY);
+            entity.id = (String) converted;
+            row.finish(entity);
+            assertEquals("MAY", converted);
+            assertArrayEquals(new Object[] { "MAY" }, scope.idOf(entity));
+        }
+
+        // 3. Cyclic map KEY (key == CYCLIC) and subsequent ID read when values became null.
+        final BeanInfo twoIdsBean = ParserUtil.getBeanInfo(TwoObjectIds.class);
+        final PropInfo[] twoIdProps = { twoIdsBean.getPropInfo("first"), twoIdsBean.getPropInfo("second") };
+        final Map<Object, Object> cyclicKeyMap = new IdentityHashMap<>();
+        cyclicKeyMap.put(cyclicKeyMap, "value");
+        try (var scope = new BatchProjection(dao, twoIdsBean, twoIdProps, new BatchProjection.Handles())) {
+            final BatchProjection.Row row = BatchProjection.beginRow(twoIdsBean, twoIdProps, null);
+            final Object firstVal = row.read(0, cyclicKeyMap);
+            final Object secondVal = row.read(1, "second");
+            final TwoObjectIds record = new TwoObjectIds(firstVal, secondVal);
+            row.finish(record);
+            assertSame(cyclicKeyMap, record.first());
+            assertEquals("second", record.second());
+            assertNull(scope.idOf(record));
+        }
     }
 
     // ---- UncheckedDaoBase public root visibility ----

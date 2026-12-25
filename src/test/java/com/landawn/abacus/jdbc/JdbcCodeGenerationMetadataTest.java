@@ -1131,4 +1131,163 @@ public class JdbcCodeGenerationMetadataTest extends JdbcCodeGenerationUtilTestSu
         assertTrue(quotedUpperWithCaseInsensitiveQuoted.contains("    @Id\n"), quotedUpperWithCaseInsensitiveQuoted);
         verify(databaseMetaData).getPrimaryKeys(null, null, "Order_History");
     }
+
+    @Test
+    void describeFailureSameAsExecutionUncheckedCauseIsNotSelfSuppressed() throws SQLException {
+        final SQLException sharedFailure = new SQLException("same driver error");
+        when(preparedStatement.getMetaData()).thenThrow(sharedFailure);
+        when(preparedStatement.executeQuery()).thenThrow(new UncheckedSQLException(sharedFailure));
+
+        final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class,
+                () -> JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", QUERY));
+
+        assertSame(sharedFailure, thrown.getCause());
+        assertEquals(0, thrown.getSuppressed().length);
+    }
+
+    @Test
+    void namesExistingTable_skipsGetTablesWhenSchemaOrTableContainsSearchStringEscape() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        when(databaseMetaData.getSearchStringEscape()).thenReturn("\\");
+        when(databaseMetaData.supportsSchemasInTableDefinitions()).thenReturn(true);
+
+        // Schema contains the escape character, table does not -> skips getTables and queries PKs directly.
+        final ResultSet pkRs1 = mockPrimaryKeyResultSet("id");
+        when(databaseMetaData.getPrimaryKeys(null, "my\\schema", "order_history")).thenReturn(pkRs1);
+        final String withEscapedSchema = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "\"my\\schema\".order_history", QUERY,
+                EntityCodeConfig.builder().className("OrderHistory").build());
+        assertTrue(withEscapedSchema.contains("    @Id\n"), withEscapedSchema);
+        verify(databaseMetaData, never()).getTables(any(), any(), any(), any());
+
+        // Schema is non-null without escape char, table has no escape char -> calls getTables.
+        clearInvocations(databaseMetaData);
+        final ResultSet tablesRs = mock(ResultSet.class);
+        when(tablesRs.next()).thenReturn(true, false);
+        when(tablesRs.getString("TABLE_NAME")).thenReturn("order_history");
+        when(databaseMetaData.getTables(null, "plain_schema", "order_history", null)).thenReturn(tablesRs);
+        final ResultSet pkRs2 = mockPrimaryKeyResultSet("id");
+        when(databaseMetaData.getPrimaryKeys(null, "plain_schema", "order_history")).thenReturn(pkRs2);
+        final String withPlainSchema = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "\"plain_schema\".order_history", QUERY,
+                EntityCodeConfig.builder().className("OrderHistory").build());
+        assertTrue(withPlainSchema.contains("    @Id\n"), withPlainSchema);
+        verify(databaseMetaData).getTables(null, "plain_schema", "order_history", null);
+
+        // Table contains escape char, schema is null -> skips getTables.
+        clearInvocations(databaseMetaData);
+        final ResultSet pkRs3 = mockPrimaryKeyResultSet("id");
+        when(databaseMetaData.getPrimaryKeys(null, null, "my\\table")).thenReturn(pkRs3);
+        final String withEscapedTable = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "\"my\\table\"", QUERY,
+                EntityCodeConfig.builder().className("OrderHistory").build());
+        assertTrue(withEscapedTable.contains("    @Id\n"), withEscapedTable);
+        verify(databaseMetaData, never()).getTables(any(), any(), any(), any());
+
+        // Schema is null and table has no escape char -> calls getTables.
+        clearInvocations(databaseMetaData);
+        final ResultSet tablesRsNullSchema = mock(ResultSet.class);
+        when(tablesRsNullSchema.next()).thenReturn(true, false);
+        when(tablesRsNullSchema.getString("TABLE_NAME")).thenReturn("order_history");
+        when(databaseMetaData.getTables(null, null, "order_history", null)).thenReturn(tablesRsNullSchema);
+        final ResultSet pkRs4 = mockPrimaryKeyResultSet("id");
+        when(databaseMetaData.getPrimaryKeys(null, null, "order_history")).thenReturn(pkRs4);
+        final String withNullSchemaNoEscape = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", QUERY,
+                EntityCodeConfig.builder().className("OrderHistory").build());
+        assertTrue(withNullSchemaNoEscape.contains("    @Id\n"), withNullSchemaNoEscape);
+        verify(databaseMetaData).getTables(null, null, "order_history", null);
+    }
+
+    @Test
+    void projectedKeyName_rejectsCaseInsensitiveFallbackWhenExactLabelAlsoExists() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        when(resultSetMetaData.getColumnCount()).thenReturn(3);
+        when(resultSetMetaData.getColumnLabel(1)).thenReturn("id");
+        when(resultSetMetaData.getColumnLabel(2)).thenReturn("ID");
+        when(resultSetMetaData.getColumnLabel(3)).thenReturn("other");
+        when(resultSetMetaData.getColumnName(1)).thenReturn("");
+        when(resultSetMetaData.getColumnName(2)).thenReturn("");
+        when(resultSetMetaData.getColumnName(3)).thenReturn("");
+        when(resultSetMetaData.getColumnClassName(1)).thenReturn("java.lang.Long");
+        when(resultSetMetaData.getColumnClassName(2)).thenReturn("java.lang.Long");
+        when(resultSetMetaData.getColumnClassName(3)).thenReturn("java.lang.String");
+        final ResultSet pkRs = mockPrimaryKeyResultSet("ID");
+        when(databaseMetaData.getPrimaryKeys(null, null, "order_history")).thenReturn(pkRs);
+
+        final String code = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", QUERY,
+                EntityCodeConfig.builder().fieldNameConverter((t, c) -> "id".equals(c) ? "lowerId" : "ID".equals(c) ? "upperId" : c).build());
+
+        // Only the exact label "ID" (upperId) gets @Id; "id" (lowerId) must not fallback-match when "ID" is already an exact label.
+        assertEquals(1, countOccurrences(code, "    @Id\n"), code);
+        assertTrue(code.contains("    @Id\n    @Column(name = \"ID\")\n    private long upperId;"), code);
+        assertFalse(code.contains("    @Id\n    @Column(name = \"id\")"), code);
+    }
+
+    @Test
+    void projectedTables_hasAnyOriginStopsEarlyWhenLaterColumnHasTableOrigin() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        when(resultSetMetaData.getColumnCount()).thenReturn(3);
+        when(resultSetMetaData.getColumnLabel(1)).thenReturn("id");
+        when(resultSetMetaData.getColumnLabel(2)).thenReturn("created_at");
+        when(resultSetMetaData.getColumnLabel(3)).thenReturn("status");
+        when(resultSetMetaData.getColumnName(1)).thenReturn("id");
+        when(resultSetMetaData.getColumnName(2)).thenReturn("created_at");
+        when(resultSetMetaData.getColumnName(3)).thenReturn("status");
+        // Col 1 has no table origin; col 2 has an origin (terminating hasAnyOrigin() early before col 3).
+        // Use a qualified entity name so the unqualified-table pre-scan does not read col 2 before hasAnyOrigin().
+        when(databaseMetaData.supportsSchemasInTableDefinitions()).thenReturn(true);
+        when(resultSetMetaData.getTableName(1)).thenReturn("");
+        when(resultSetMetaData.getTableName(2)).thenReturn("other_table");
+        when(resultSetMetaData.getTableName(3)).thenReturn("other_table");
+        final ResultSet tablesRs = mock(ResultSet.class);
+        when(tablesRs.next()).thenReturn(true, false);
+        when(tablesRs.getString("TABLE_NAME")).thenReturn("order_history");
+        when(databaseMetaData.getTables(null, "public", "order_history", null)).thenReturn(tablesRs);
+        final ResultSet pkRs = mockPrimaryKeyResultSet("id");
+        when(databaseMetaData.getPrimaryKeys(null, "public", "order_history")).thenReturn(pkRs);
+
+        final String code = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "public.order_history", QUERY);
+
+        assertFalse(code.contains("    @Id\n"), code);
+
+        // When no column reports any table origin, hasAnyOrigin() scans all columns to completion and allows the key match.
+        when(resultSetMetaData.getTableName(1)).thenReturn("");
+        when(resultSetMetaData.getTableName(2)).thenReturn("");
+        when(resultSetMetaData.getTableName(3)).thenReturn("");
+        final ResultSet tablesRs2 = mock(ResultSet.class);
+        when(tablesRs2.next()).thenReturn(true, false);
+        when(tablesRs2.getString("TABLE_NAME")).thenReturn("order_history");
+        when(databaseMetaData.getTables(null, "public", "order_history", null)).thenReturn(tablesRs2);
+        final ResultSet pkRs2 = mockPrimaryKeyResultSet("id");
+        when(databaseMetaData.getPrimaryKeys(null, "public", "order_history")).thenReturn(pkRs2);
+        final String noOriginCode = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "public.order_history", QUERY);
+        assertTrue(noOriginCode.contains("    @Id\n"), noOriginCode);
+    }
+
+    @Test
+    void entityNameWithTrailingWhitespaceOnlyAndNullFieldSelectorsAreHandled() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        final List<String> idFieldsWithNull = java.util.Arrays.asList(null, "id");
+        final List<String> readOnlyWithNull = java.util.Arrays.asList(null, "status");
+        final EntityCodeConfig config = EntityCodeConfig.builder().idFields(idFieldsWithNull).readOnlyFields(readOnlyWithNull).build();
+
+        final String code = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history   ", QUERY, config);
+
+        assertTrue(code.contains("@Table(name = \"order_history\")"), code);
+        assertTrue(code.contains("    @Id\n    @Column(name = \"id\")"), code);
+        assertTrue(code.contains("    @ReadOnly\n    @Column(name = \"status\")"), code);
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "oracle.sql.TIMESTAMPTZ, Timestamp", "oracle.sql.TIMESTAMPLTZ, Timestamp", "com.example.Timestamp, Timestamp",
+            "com.example.DateTime, Timestamp" })
+    void getColumnClassName_normalizesOracleAndSuffixTimestampDateTimeTypes(final String driverClassName, final String expectedType) throws SQLException {
+        setupFullGenerateEntityClassMock();
+        when(resultSetMetaData.getColumnCount()).thenReturn(1);
+        when(resultSetMetaData.getColumnLabel(1)).thenReturn("event_ts");
+        when(resultSetMetaData.getColumnName(1)).thenReturn("event_ts");
+        when(resultSetMetaData.getColumnClassName(1)).thenReturn(driverClassName);
+
+        final String code = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", QUERY);
+
+        assertTrue(code.contains("import java.sql.Timestamp;") || code.contains("private java.sql.Timestamp eventTs;"), code);
+        assertTrue(code.contains(expectedType + " eventTs;"), code);
+    }
 }

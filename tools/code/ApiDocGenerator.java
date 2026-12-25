@@ -861,7 +861,8 @@ public final class ApiDocGenerator {
     private static List<String> sortedModifiers(final ModifiersTree modifiers, final TypeInfo ownerType) {
         final LinkedHashSet<String> out = new LinkedHashSet<>();
         final List<Modifier> order = List.of(Modifier.PUBLIC, Modifier.PROTECTED, Modifier.PRIVATE, Modifier.ABSTRACT, Modifier.STATIC, Modifier.FINAL,
-                Modifier.SEALED, Modifier.NON_SEALED, Modifier.TRANSIENT, Modifier.VOLATILE, Modifier.SYNCHRONIZED, Modifier.NATIVE, Modifier.STRICTFP, Modifier.DEFAULT);
+                Modifier.SEALED, Modifier.NON_SEALED, Modifier.TRANSIENT, Modifier.VOLATILE, Modifier.SYNCHRONIZED, Modifier.NATIVE, Modifier.STRICTFP,
+                Modifier.DEFAULT);
         for (final Modifier m : order) {
             if (modifiers.getFlags().contains(m)) {
                 out.add(m.toString().toLowerCase(Locale.ROOT));

@@ -121,6 +121,16 @@ public class CrudJoinEntityHelperTest extends TestBase {
     }
 
     @Test
+    public void testGetOrNull_WithJoinClass_NullResultSkipsJoinLoading() throws SQLException {
+        final TestCrudJoinDao dao = Mockito.mock(TestCrudJoinDao.class, Mockito.CALLS_REAL_METHODS);
+
+        when(dao.getOrNull(160L)).thenReturn(null);
+
+        assertNull(dao.getOrNull(160L, String.class));
+        verify(dao, never()).loadJoinEntities(ArgumentMatchers.<TestEntity> any(), eq(String.class));
+    }
+
+    @Test
     public void testGetOrNull_WithBooleanTrue_LoadsAllJoinEntities() throws SQLException {
         TestCrudJoinDao dao = Mockito.mock(TestCrudJoinDao.class, Mockito.CALLS_REAL_METHODS);
         TestEntity entity = new TestEntity();

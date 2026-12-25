@@ -66,6 +66,51 @@ import com.landawn.abacus.util.function.QuadFunction;
 
 public class JdbcCodeGenerationEntityTest extends JdbcCodeGenerationUtilTestSupport {
 
+    @Retention(RetentionPolicy.RUNTIME)
+    @Target(ElementType.FIELD)
+    public @interface LambdaConstantColumn {
+        Runnable HELPER = () -> {
+        };
+
+        String name();
+    }
+
+    @Retention(RetentionPolicy.RUNTIME)
+    @Target(ElementType.FIELD)
+    public @interface IntNameColumn {
+        int name();
+    }
+
+    @Retention(RetentionPolicy.RUNTIME)
+    @Target(ElementType.FIELD)
+    public @interface RequiredMemberId {
+        String value();
+    }
+
+    @Retention(RetentionPolicy.RUNTIME)
+    @Target(ElementType.FIELD)
+    public @interface ExtraRequiredColumn {
+        String name();
+
+        String extra();
+    }
+
+    @Retention(RetentionPolicy.RUNTIME)
+    public @interface UntargetedId {
+    }
+
+    public class NonStaticMemberClass {
+    }
+
+    private static class PrivateStaticMemberClass {
+    }
+
+    static class PackagePrivateStaticMemberClass {
+    }
+
+    public static class PublicStaticMemberClass {
+    }
+
     @Test
     void unusedImportPruningLeavesTextBlocksAndCommentsIntact() {
         final String additionalBody = "    private static final String SOURCE = \"\"\"\n" + "        import com.landawn.abacus.annotation.Type;\n"
@@ -4441,6 +4486,278 @@ public class JdbcCodeGenerationEntityTest extends JdbcCodeGenerationUtilTestSupp
                     + "import com.landawn.abacus.annotation.Column;\nimport com.landawn.abacus.annotation.Table;\n\nimport lombok.AllArgsConstructor;\n"),
                     mixedFamilyCode);
             assertEquals(1, countOccurrences(mixedFamilyCode, "import jakarta.persistence.Id;"), mixedFamilyCode);
+        }
+
+        // ---- Coverage edge cases: imports, body scanning, declarators, annotations & shadowing ----
+
+        @Test
+        void normalizeImportEntryAndEmptySrcDirAndPackageNameEdgeCases() {
+            // Exercises "static" alone, "staticpkg.*", multiple spaces after static & around '.',
+            // non-dot-adjacent internal spaces, empty srcDir, and empty/null packageName.
+            final String code1 = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .srcDir("")
+                            .packageName("")
+                            .className("OrderHistory")
+                            .classNamesToImport(List.of("static", "staticpkg.Helper", "static   com.acme . Helper", "com.acme.Foo   bar", "Table"))
+                            .build());
+            assertTrue(code1.contains("import static;"), code1);
+            assertTrue(code1.contains("import staticpkg.Helper;"), code1);
+            assertTrue(code1.contains("import static   com.acme . Helper;"), code1);
+            assertTrue(code1.contains("import com.acme.Foo   bar;"), code1);
+            assertTrue(code1.contains("import Table;"), code1);
+
+            final String code2 = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder().packageName(null).className("OrderHistory").build());
+            assertTrue(code2.contains("public class OrderHistory {"), code2);
+        }
+
+        @Test
+        void jsonXmlConfigIgnoredFieldsOnlyCommasOmitsIgnoredFieldsAttribute() {
+            final EntityCodeConfig.JsonXmlConfig jsonXml = EntityCodeConfig.JsonXmlConfig.builder().ignoredFields(" , , ").build();
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder().className("OrderHistory").jsonXmlConfig(jsonXml).build());
+
+            assertTrue(code.contains("@JsonXmlConfig()"), code);
+            assertFalse(code.contains("ignoredFields"), code);
+        }
+
+        @Test
+        void additionalBodyScanning_unicodeEscapesIgnorablesCommentsLiteralsAndMembers() {
+            // Unicode escapes: uppercase/lowercase hex, non-hex boundaries ('/', ':', 'G', 'g'), short backslash-u12, trailing backslash-u and backslash.
+            final String unicodeBody = "// \\u004A \\u004f \\u000/ \\u000: \\u000G \\u000g \\u12\nprivate int ok = 10 / 2;";
+            assertTrue(JdbcCodeGenerationUtil
+                    .generateEntityClass("order_history", resultSet,
+                            EntityCodeConfig.builder().className("OrderHistory").additionalClassBodySource(unicodeBody).build())
+                    .contains("private int ok = 10 / 2;"));
+            assertTrue(JdbcCodeGenerationUtil
+                    .generateEntityClass("order_history", resultSet,
+                            EntityCodeConfig.builder().className("OrderHistory").additionalClassBodySource("// \\u0041 \\u").build())
+                    .contains("public class OrderHistory {"));
+            assertTrue(JdbcCodeGenerationUtil
+                    .generateEntityClass("order_history", resultSet,
+                            EntityCodeConfig.builder().className("OrderHistory").additionalClassBodySource("// \\u0041 \\").build())
+                    .contains("public class OrderHistory {"));
+
+            // Identifier-ignorable char with escaped string, unterminated literals at \n, \r, and EOF.
+            final String ignorableWithLiterals = "private String s\u200B = \"a\\\"b\";\n// x\nprivate String u1 = \"unterm\nprivate String u2 = \"unterm\rprivate String u3 = \"unterm";
+            assertTrue(JdbcCodeGenerationUtil
+                    .generateEntityClass("order_history", resultSet,
+                            EntityCodeConfig.builder().className("OrderHistory").additionalClassBodySource(ignorableWithLiterals).build())
+                    .contains("public class OrderHistory {"));
+
+            // splitTopLevelJavaMembers & blankJavaStringLiterals edge cases: escaped quote & char literal in body,
+            // blank member ';', native method, malformed member, unmatched ')' and '}', trailing '\' in string, trailing '/'.
+            final String mixedMembers = ";\npublic native void ping();\n@Ann(\"a\\\"b\") void m() { String x = \"a\\\"b\"; char c = 'q'; }\n"
+                    + "void u() {}\nprivate ;\nprivate int { };\nint a = 1; ) }\nString bad = \"unterm\n;\nString bad2 = \"unterm\r;\nString bad3 = \"eof\\";
+            assertTrue(JdbcCodeGenerationUtil
+                    .generateEntityClass("order_history", resultSet,
+                            EntityCodeConfig.builder().className("OrderHistory").additionalClassBodySource(mixedMembers).build())
+                    .contains("public class OrderHistory {"));
+
+            // Trailing '/' at EOF and unclosed block comment ending with '*' at EOF.
+            assertTrue(JdbcCodeGenerationUtil
+                    .generateEntityClass("order_history", resultSet,
+                            EntityCodeConfig.builder().className("OrderHistory").additionalClassBodySource("int x = 10 /").build())
+                    .contains("public class OrderHistory {"));
+            assertTrue(JdbcCodeGenerationUtil
+                    .generateEntityClass("order_history", resultSet,
+                            EntityCodeConfig.builder().className("OrderHistory").additionalClassBodySource("/* *").build())
+                    .contains("public class OrderHistory {"));
+            assertTrue(JdbcCodeGenerationUtil
+                    .generateEntityClass("order_history", resultSet,
+                            EntityCodeConfig.builder().className("OrderHistory").additionalClassBodySource("@Ann(\"unterm").build())
+                    .contains("public class OrderHistory {"));
+        }
+
+        @Test
+        void additionalBodyScanning_annotationsParameterizedTypesAndTextBlocks() {
+            // containsUnqualifiedAnnotation: dotted non-member when memberTypes == null (@ReadOnly.Foo alone -> no ReadOnly import).
+            final String dottedReadOnlyCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder().className("OrderHistory").additionalClassBodySource("@ReadOnly.Foo\nprivate String d;").build());
+            assertFalse(dottedReadOnlyCode.contains("import com.landawn.abacus.annotation.ReadOnly;"), dottedReadOnlyCode);
+
+            // containsUnqualifiedAnnotation: whitespace after '@', '@ @', identifier suffix, and memberTypes on class Builder.
+            final String bodyAnnotations = "@ ReadOnly\nprivate String a;\n@ @ReadOnly\nprivate String b;\n@ReadOnlyExtra\nprivate String c;\nint ratio = 10 / 2;";
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder().className("OrderHistory").additionalClassBodySource(bodyAnnotations).build());
+            assertTrue(code.contains("import com.landawn.abacus.annotation.ReadOnly;"), code);
+
+            final String builderBody = "public static @interface Marker {}\n@Builder.Marker\nprivate int m;";
+            final String builderClassCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder().className("Builder").generateBuilder(false).additionalClassBodySource(builderBody).build());
+            assertFalse(builderClassCode.contains("import lombok.Builder;"), builderClassCode);
+
+            final String builderDefaultBody = "@Builder.Default\nprivate int m = 1;";
+            assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder().className("Builder").generateBuilder(false).additionalClassBodySource(builderDefaultBody).build()));
+
+            // getParameterizedTypeFirstNameSegments: whitespace around '.', '<', qualified tail, trailing '.' after identifier,
+            // and stripJavaTypeComments + skipJavaLiteral (char literal, escaped quote, unclosed literal, \r / \n / EOF line comments).
+            final String genericBody = "private java . util . Map <String, List<String>> m1;\n" + "private Outer<String>.Inner<Integer> m2;\n"
+                    + "private Map<String, Object>.Entry m3;\n" + "private List<String>.Foo. m4;\n" + "private Map<String, Integer> Bar m5;";
+            final String genericCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("OrderHistory")
+                            .classNamesToImport(List.of("com.acme.Foo // eof", "com.acme.Bar // cr\r"))
+                            .additionalClassBodySource(genericBody)
+                            .build());
+            assertTrue(genericCode.contains("import java.util.List;"), genericCode);
+            assertTrue(genericCode.contains("import java.util.Map;"), genericCode);
+
+            // getSourceCodeLines: text block closing followed by nested braces '{ { } }' on same line, unmatched '}',
+            // and stripJavaTypeComments with char literal '/' and \r line comment.
+            final String textBlockBody = "private String tb = \"\"\"\n  hello\n  \"\"\" + new Object() { int a() { return 1; } };\n}\n"
+                    + "private int a = 10 / 2;;\n" + "private Runnable r = () -> { int y = 1; };\n"
+                    + "private int arr = foo(new int[1], new Runnable() { public void run() { int z = 1; } });";
+            assertTrue(
+                    JdbcCodeGenerationUtil
+                            .generateEntityClass("order_history", resultSet,
+                                    EntityCodeConfig.builder()
+                                            .className("OrderHistory")
+                                            .additionalClassBodySource(textBlockBody)
+                                            .fieldTypeConverter((t, f, c, type) -> "status".equals(f) ? "@Ann('/') String // note\r" : type)
+                                            .build())
+                            .contains("@Ann('/') String // note\r status;"));
+        }
+
+        @Test
+        void additionalBodyScanning_malformedModifiersAnnotationsAndFieldDeclarators() {
+            // stripLeadingVisibilityModifier and parseAdditionalFields branches.
+            assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder().className("OrderHistory").additionalClassBodySource("private final ;").build()));
+            assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder().className("OrderHistory").additionalClassBodySource("private @Foo;").build()));
+            assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder().className("OrderHistory").additionalClassBodySource("private int a, String b;").build()));
+            assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder().className("OrderHistory").additionalClassBodySource("private int eq4[x = 1];").build()));
+            assertTrue(JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, EntityCodeConfig.builder()
+                    .className("OrderHistory")
+                    .additionalClassBodySource(
+                            "private @123 int x;\nprivate @123 int malformedAnn = foo();\nprivate Map<A=B> badEq;\nprivate a{x = 1} c;\nprivate a(b) c;")
+                    .build()).contains("public class OrderHistory {"));
+
+            // Non-field lines ignored by stripLeadingVisibilityModifier ('private;', 'private.x;', 'private final[] x;').
+            final String nonFields = "private;\nprivate.x;\nprivate @Ann(\"a\\\"b\") int ok;\nprivate @Ann(\"unclosed\n) int u1;\nprivate @Ann(\"unclosed\r) int u2;";
+            assertTrue(JdbcCodeGenerationUtil
+                    .generateEntityClass("order_history", resultSet,
+                            EntityCodeConfig.builder().className("OrderHistory").additionalClassBodySource(nonFields).build())
+                    .contains("public class OrderHistory {"));
+            assertTrue(JdbcCodeGenerationUtil
+                    .generateEntityClass("order_history", resultSet,
+                            EntityCodeConfig.builder().className("OrderHistory").additionalClassBodySource("private @Ann(\"eof").build())
+                    .contains("public class OrderHistory {"));
+        }
+
+        @Test
+        void additionalBodyScanning_declaratorsGenericsInitializersAndNumericDots() {
+            // Exercises splitJavaDeclarators, omitJavaAnnotationArguments, isGenericTypeArgumentStart,
+            // isNumericLiteralDot, skipTypeAnnotationsBackward, skipTypeArgumentsBackward, stripJavaInitializer.
+            final String declaratorBody = String.join("\n",
+                    "private int a = foo(1 < 2, 3 > 1), b = arr[1 < 2 ? 0 : 1], c = new int[]{ 1 < 2 ? 1 : 0, 2 > 1 ? 2 : 0 };",
+                    "private Object o1 = foo(x = 1), o2 = arr[x = 1], o3 = new Object(){ int z = 1; };",
+                    "private int s1 = foo(a; b), s2 = arr[a; b], s3 = arr[a, b];",
+                    "private java.util.Map<String, java.util.List<Integer>> m = new java.util.HashMap<String, java.util.List<Integer>>();",
+                    "private Object mGt = new java.util.HashMap<A, (1 > 0), [1 > 0], {1 > 0}>();",
+                    "private java.util.List<@Ann(\"x\") String> str = \"hello\" + 'a';", "private java.util.List<@123 String> badA = foo();",
+                    "private boolean b1 = flag ? x : < 1;", "private Object g0 = new <String> Outer<Integer>();",
+                    "private Object g1 = new Outer <String> . Inner<Integer>();", "private Object g2 = > . Mid . Inner<Integer>();",
+                    "private Object g2b = > Inner<Integer>();", "private boolean b2 = a < c;", "private boolean b3 = x < \"hi\".length();",
+                    "private boolean b4 = x < 'a';", "private Object g3 = Outer<String, Integer>.@Ann Inner::toString;", "private boolean b5 = a < b > .5;",
+                    "private boolean b6 = a < b > .;", "private boolean b7 = a < b > :;", "private int b8 = a < b > : 1;",
+                    "private Object n1 = _.<String>of();", "private Object n2 = _1.<String>of();", "private Object n3 = Type1.<String>of();",
+                    "private boolean n4 = 1. < 2;", "private Object a1 = new @pkg . Ann Foo<String>();",
+                    "private Object a2 = new Outer<List<String>>.Inner<Integer>();", "private @Ann(\"x=y\") int eq0;", "private @Ann('=') int eq1;",
+                    "private @Ann(a = { 1 }) int eq2 = 1;", "private int eq3 = arr[x = 1];");
+
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder().className("OrderHistory").generateCopyMethod(true).additionalClassBodySource(declaratorBody).build());
+
+            assertTrue(code.contains("copy.g1 = this.g1;"), code);
+            assertTrue(code.contains("copy.a2 = this.a2;"), code);
+            assertTrue(code.contains("copy.eq1 = this.eq1;"), code);
+        }
+
+        @Test
+        void checkGeneratedAnnotationClass_lambdaConstantInvalidMembersAndUntargetedAnnotation() {
+            // Lambda in constant initializer generates a private static synthetic method -> ignored.
+            final String okCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("OrderHistory")
+                            .columnAnnotationClass(LambdaConstantColumn.class)
+                            .idAnnotationClass(UntargetedId.class)
+                            .idFields(List.of("id"))
+                            .build());
+            assertTrue(okCode.contains("LambdaConstantColumn(name = \"id\")"), okCode);
+            assertTrue(okCode.contains("UntargetedId"), okCode);
+
+            // Wrong return type for supplied member 'name'.
+            assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder().className("OrderHistory").columnAnnotationClass(IntNameColumn.class).build()));
+
+            // Required member on idAnnotationClass (suppliedStringMember == null -> "no arguments").
+            final IllegalArgumentException idEx = assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClass("order_history",
+                    resultSet, EntityCodeConfig.builder().className("OrderHistory").idAnnotationClass(RequiredMemberId.class).build()));
+            assertTrue(idEx.getMessage().contains("no arguments"), idEx.getMessage());
+
+            // Extra required member on columnAnnotationClass (suppliedStringMember == "name" -> "'name'").
+            final IllegalArgumentException colEx = assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                            EntityCodeConfig.builder().className("OrderHistory").columnAnnotationClass(ExtraRequiredColumn.class).build()));
+            assertTrue(colEx.getMessage().contains("'name'"), colEx.getMessage());
+        }
+
+        @Test
+        void findShadowingImport_checksStaticAndVisibilityModifiers() {
+            final String prefix = "static " + JdbcCodeGenerationEntityTest.class.getName() + ".";
+
+            // Non-static inner class, private static inner class, and package-private static inner class from another package do NOT shadow.
+            assertTrue(
+                    JdbcCodeGenerationUtil
+                            .generateEntityClass("order_history", resultSet,
+                                    EntityCodeConfig.builder()
+                                            .packageName("com.other.pkg")
+                                            .className("NonStaticMemberClass")
+                                            .classNamesToImport(List.of(prefix + "NonStaticMemberClass"))
+                                            .build())
+                            .contains("public class NonStaticMemberClass {"));
+            assertTrue(
+                    JdbcCodeGenerationUtil
+                            .generateEntityClass("order_history", resultSet,
+                                    EntityCodeConfig.builder()
+                                            .packageName("com.other.pkg")
+                                            .className("PrivateStaticMemberClass")
+                                            .classNamesToImport(List.of(prefix + "PrivateStaticMemberClass"))
+                                            .build())
+                            .contains("public class PrivateStaticMemberClass {"));
+            assertTrue(
+                    JdbcCodeGenerationUtil
+                            .generateEntityClass("order_history", resultSet,
+                                    EntityCodeConfig.builder()
+                                            .packageName("com.other.pkg")
+                                            .className("PackagePrivateStaticMemberClass")
+                                            .classNamesToImport(List.of(prefix + "PackagePrivateStaticMemberClass"))
+                                            .build())
+                            .contains("public class PackagePrivateStaticMemberClass {"));
+
+            // Package-private static inner class in the SAME package DOES shadow and collides with the class name.
+            assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                            EntityCodeConfig.builder()
+                                    .packageName("com.landawn.abacus.jdbc")
+                                    .className("PackagePrivateStaticMemberClass")
+                                    .classNamesToImport(List.of(prefix + "PackagePrivateStaticMemberClass"))
+                                    .build()));
+
+            // Public static inner class DOES shadow in any package.
+            assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                            EntityCodeConfig.builder()
+                                    .packageName("com.other.pkg")
+                                    .className("PublicStaticMemberClass")
+                                    .classNamesToImport(List.of(prefix + "PublicStaticMemberClass"))
+                                    .build()));
         }
     }
 }

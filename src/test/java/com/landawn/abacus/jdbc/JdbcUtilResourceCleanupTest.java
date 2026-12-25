@@ -2098,5 +2098,182 @@ class JdbcUtilResourceCleanupTest extends JdbcUtilTestSupport {
             assertArrayEquals(new Throwable[] { rsFailure }, lookupFailure.getSuppressed());
             assertArrayEquals(new Throwable[] { stmtFailure }, rsFailure.getSuppressed());
         }
+
+        @Test
+        void executeQuery_closeFailureCoversNullAndNonNullResultBranches() throws Exception {
+            // 1. executeQuery(Connection, String): result == null when executeQuery fails and close throws VM error.
+            final SQLException queryFailure = new SQLException("query failed");
+            final UnknownError vmClose = new UnknownError("vm close");
+            when(mockPreparedStatement.executeQuery()).thenThrow(queryFailure);
+            doThrow(vmClose).when(mockPreparedStatement).close();
+            assertSame(vmClose, assertThrows(UnknownError.class, () -> JdbcUtil.executeQuery(mockConnection, "SELECT 1")));
+            assertArrayEquals(new Throwable[] { queryFailure }, vmClose.getSuppressed());
+
+            // 2. executeQuery(Connection, String): result != null when extractData succeeds and stmt.close throws Error.
+            final PreparedStatement stmt2 = mock(PreparedStatement.class);
+            final ResultSet rs2 = mock(ResultSet.class);
+            final java.sql.ResultSetMetaData rsmd2 = mock(java.sql.ResultSetMetaData.class);
+            final java.sql.Array arr = mock(java.sql.Array.class);
+            final AssertionError closeErr = new AssertionError("close failed after extract");
+            when(mockConnection.prepareStatement("SELECT arr FROM t")).thenReturn(stmt2);
+            when(stmt2.executeQuery()).thenReturn(rs2);
+            when(rs2.getMetaData()).thenReturn(rsmd2);
+            when(rsmd2.getColumnCount()).thenReturn(1);
+            when(rsmd2.getColumnLabel(1)).thenReturn("arr");
+            when(rs2.next()).thenReturn(true, false);
+            when(rs2.getObject(1)).thenReturn(arr);
+            doThrow(closeErr).when(stmt2).close();
+
+            assertSame(closeErr, assertThrows(AssertionError.class, () -> JdbcUtil.executeQuery(mockConnection, "SELECT arr FROM t")));
+            verify(arr).free();
+
+            // 3. executeQuery(PreparedStatement): rs == null when executeQuery fails and clearParameters throws VM error.
+            final PreparedStatement stmt3 = mock(PreparedStatement.class);
+            final SQLException execFail3 = new SQLException("exec failed");
+            final UnknownError vmClear3 = new UnknownError("vm clear");
+            when(stmt3.executeQuery()).thenThrow(execFail3);
+            doThrow(vmClear3).when(stmt3).clearParameters();
+            assertSame(vmClear3, assertThrows(UnknownError.class, () -> JdbcUtil.executeQuery(stmt3)));
+            assertArrayEquals(new Throwable[] { execFail3 }, vmClear3.getSuppressed());
+        }
+
+        @Test
+        void execute_reusableCleanupCoversStreamingStatementAndWrapFailure() throws Exception {
+            // 1. Reusable MySQL streaming statement: closeUndeliveredResults sees streamsMySqlResults(results) == true.
+            final PreparedStatement streamingStmt = mock(PreparedStatement.class);
+            final Connection conn = mock(Connection.class);
+            final java.sql.DatabaseMetaData md = mock(java.sql.DatabaseMetaData.class);
+            final ResultSet rs = mock(ResultSet.class);
+            final AssertionError clearErr = new AssertionError("clear failed");
+            when(streamingStmt.getFetchSize()).thenReturn(Integer.MIN_VALUE);
+            when(streamingStmt.getResultSetType()).thenReturn(ResultSet.TYPE_FORWARD_ONLY);
+            when(streamingStmt.getResultSetConcurrency()).thenReturn(ResultSet.CONCUR_READ_ONLY);
+            when(streamingStmt.getConnection()).thenReturn(conn);
+            when(conn.getMetaData()).thenReturn(md);
+            when(md.getDriverName()).thenReturn("MySQL Connector/J");
+            when(streamingStmt.execute()).thenReturn(true);
+            when(streamingStmt.getResultSet()).thenReturn(rs);
+            when(rs.next()).thenReturn(false);
+            when(streamingStmt.getMoreResults()).thenReturn(false);
+            when(streamingStmt.getUpdateCount()).thenReturn(-1);
+            doThrow(clearErr).when(streamingStmt).clearParameters();
+
+            assertSame(clearErr, assertThrows(AssertionError.class, () -> JdbcUtil.execute(streamingStmt, true)));
+            verify(rs).close();
+
+            // 2. executeAndDiscard: wrapStreamingCursor closes raw cursor if ResultSetProxy.wrap throws.
+            final PreparedStatement stmt2 = mock(PreparedStatement.class);
+            final ResultSet rawRs = mock(ResultSet.class);
+            final AssertionError wrapErr = new AssertionError("wrap failed");
+            when(stmt2.getFetchSize()).thenReturn(Integer.MIN_VALUE);
+            when(stmt2.getResultSetType()).thenReturn(ResultSet.TYPE_FORWARD_ONLY);
+            when(stmt2.getResultSetConcurrency()).thenReturn(ResultSet.CONCUR_READ_ONLY);
+            when(stmt2.getConnection()).thenReturn(conn);
+            when(stmt2.execute()).thenReturn(true);
+            when(stmt2.getResultSet()).thenReturn(rawRs);
+            try (org.mockito.MockedStatic<ResultSetProxy> proxyMock = org.mockito.Mockito.mockStatic(ResultSetProxy.class)) {
+                proxyMock.when(() -> ResultSetProxy.wrap(rawRs, true)).thenThrow(wrapErr);
+                assertSame(wrapErr, assertThrows(AssertionError.class, () -> JdbcUtil.executeAndDiscard(stmt2)));
+            }
+            verify(rawRs).close();
+        }
+
+        @Test
+        void iterateAllResultSetsAndDiscardRemaining_coverClosedStmtPreviousDelegateAndVmLookupError() throws Exception {
+            // 1. Unconsumed iterator whose statement is already closed does not call stmt.getResultSet().
+            final Statement closedStmt = mock(Statement.class);
+            when(closedStmt.isClosed()).thenReturn(true);
+            final var unconsumed = JdbcUtil.iterateAllResultSets(closedStmt, true);
+            unconsumed.closeResource();
+            verify(closedStmt, never()).getResultSet();
+
+            // 2. discardRemainingResults with VirtualMachineError on first lookup rethrows immediately without retry.
+            final Statement vmStmt = mock(Statement.class);
+            final UnknownError vmLookup = new UnknownError("vm lookup");
+            when(vmStmt.getMoreResults()).thenReturn(true);
+            when(vmStmt.getResultSet()).thenThrow(vmLookup);
+            assertSame(vmLookup, assertThrows(UnknownError.class, () -> JdbcUtil.discardRemainingResults(vmStmt, true, null)));
+            verify(vmStmt, org.mockito.Mockito.times(1)).getResultSet();
+
+            // 3. Streaming iterator where first result is delivered, advance gets false + getUpdateCount throws SQLException,
+            // then closeResource passes current == null and previous != null to discardRemainingResults.
+            final Statement streamStmt = mock(Statement.class);
+            final Connection conn = mock(Connection.class);
+            final java.sql.DatabaseMetaData md = mock(java.sql.DatabaseMetaData.class);
+            final ResultSet rs1 = mock(ResultSet.class);
+            when(streamStmt.getFetchSize()).thenReturn(Integer.MIN_VALUE);
+            when(streamStmt.getResultSetType()).thenReturn(ResultSet.TYPE_FORWARD_ONLY);
+            when(streamStmt.getResultSetConcurrency()).thenReturn(ResultSet.CONCUR_READ_ONLY);
+            when(streamStmt.getConnection()).thenReturn(conn);
+            when(conn.getMetaData()).thenReturn(md);
+            when(md.getDriverName()).thenReturn("MySQL Connector/J");
+            when(streamStmt.getResultSet()).thenReturn(rs1);
+            when(rs1.next()).thenReturn(false);
+            when(streamStmt.getMoreResults()).thenReturn(false);
+            when(streamStmt.getUpdateCount()).thenThrow(new SQLException("transient count")).thenReturn(-1);
+
+            final var it = JdbcUtil.iterateAllResultSets(streamStmt, true);
+            assertTrue(it.hasNext());
+            assertNotNull(it.next());
+            assertThrows(UncheckedSQLException.class, it::hasNext);
+            it.closeResource();
+            verify(rs1).close();
+        }
+
+        @Test
+        void resultCleanup_coversRemainingBranches() throws Exception {
+            final JdbcUtil.ResultCleanup cleanup = new JdbcUtil.ResultCleanup(null);
+            cleanup.setPrimaryFailure(null);
+            final SQLException primary = new SQLException("p");
+            cleanup.setPrimaryFailure(primary);
+
+            // protectResult: null, non-ArrayList collection, ArrayList with CELLS, ArrayList with ROWS.
+            cleanup.protectResult(null, Jdbc.ResultShape.ROWS);
+            cleanup.protectResult(new java.util.LinkedList<>(List.of("a")), Jdbc.ResultShape.ROWS);
+            cleanup.protectResult(new java.util.ArrayList<>(List.of("a")), Jdbc.ResultShape.CELLS);
+            cleanup.protectResult(new java.util.ArrayList<>(List.of(List.of("a"))), Jdbc.ResultShape.ROWS);
+
+            // retainIfDiscarded and forEachOwnedHandle when discarded == null.
+            final java.sql.Array h1 = mock(java.sql.Array.class);
+            final java.sql.Array h2 = mock(java.sql.Array.class);
+            final java.sql.Array borrowed = mock(java.sql.Array.class);
+            cleanup.retainIfDiscarded(h1);
+            final List<Object> seen = new java.util.ArrayList<>();
+            cleanup.forEachOwnedHandle(true, seen::add);
+            assertTrue(seen.isEmpty());
+
+            // Now populate discarded + borrowedHandles and exercise all filter combinations.
+            cleanup.discard(h1);
+            cleanup.discard(h2);
+            cleanup.discard(borrowed);
+            cleanup.retainIfDiscarded(h1);
+            cleanup.forEachOwnedHandle(false, seen::add);
+            assertEquals(3, seen.size());
+
+            seen.clear();
+            cleanup.forEachOwnedHandle(true, seen::add);
+            assertEquals(List.of(h1), seen);
+
+            cleanup.borrowHandle(borrowed);
+            seen.clear();
+            cleanup.forEachOwnedHandle(false, seen::add);
+            assertEquals(2, seen.size());
+            assertFalse(seen.contains(borrowed));
+
+            seen.clear();
+            cleanup.forEachOwnedHandle(true, seen::add);
+            assertEquals(List.of(h1), seen);
+
+            // finishRead with discarded != null inside a HandleProtection scope that has capture == null.
+            final JdbcUtil.ResultCleanup cleanup2 = new JdbcUtil.ResultCleanup(null);
+            final java.sql.Array freed = mock(java.sql.Array.class);
+            cleanup2.discard(freed);
+            final WeakIdentityConcurrentMap<Boolean> protectedHandles = new WeakIdentityConcurrentMap<>();
+            protectedHandles.put(h1, Boolean.TRUE);
+            try (var scope = JdbcUtil.HandleProtection.enter(protectedHandles)) {
+                cleanup2.finishRead(List.of("ok"), null, Jdbc.ResultShape.CELLS, null);
+            }
+            verify(freed).free();
+        }
     }
 }

@@ -3621,4 +3621,109 @@ class JdbcUtilMetadataTest extends JdbcUtilTestSupport {
             return savepoint;
         }
     }
+
+    @Test
+    void escapeMetadataPattern_escapesBackslashWhenProductNameIsNull() throws SQLException {
+        final Connection conn = mock(Connection.class);
+        final DatabaseMetaData meta = mock(DatabaseMetaData.class);
+        final ResultSet tables = mock(ResultSet.class);
+        when(conn.getMetaData()).thenReturn(meta);
+        when(conn.getSchema()).thenReturn("PUBLIC");
+        when(meta.getSearchStringEscape()).thenReturn("\\");
+        when(meta.getDatabaseProductName()).thenReturn(null);
+        when(meta.getTables(any(), any(), any(), any())).thenReturn(tables);
+        when(tables.next()).thenReturn(true, false);
+        when(tables.getString("TABLE_NAME")).thenReturn("a\\b");
+
+        assertTrue(JdbcUtil.tableExists(conn, "\"a\\b\""));
+        verify(meta).getTables(null, "PUBLIC", "a\\\\b", null);
+    }
+
+    @Test
+    void parseH2SchemaSearchPath_handlesExactPrefixAndNonWhitespaceSuffix() {
+        assertTrue(JdbcUtil.parseH2SchemaSearchPath("SET SCHEMA_SEARCH_PATH").isEmpty());
+        assertTrue(JdbcUtil.parseH2SchemaSearchPath("SET SCHEMA_SEARCH_PATH_EXTRA PUBLIC").isEmpty());
+        assertEquals(List.of("PUBLIC"), JdbcUtil.parseH2SchemaSearchPath("SET SCHEMA_SEARCH_PATH PUBLIC"));
+    }
+
+    @Test
+    void tableExists_verifiesExactCatalogEvenWhenSchemaAndTableAreNotCaseSensitive() throws SQLException {
+        final Connection conn = mock(Connection.class);
+        final DatabaseMetaData meta = mock(DatabaseMetaData.class);
+        final ResultSet tables = mock(ResultSet.class);
+        when(conn.getMetaData()).thenReturn(meta);
+        when(meta.getDatabaseProductName()).thenReturn("MySQL");
+        when(meta.getSearchStringEscape()).thenReturn("\\");
+        when(meta.getTables("MYCAT", "PUBLIC", "USERS", null)).thenReturn(tables);
+        when(tables.next()).thenReturn(true, true, false);
+        when(tables.getString("TABLE_CAT")).thenReturn("OTHERCAT", "MYCAT");
+
+        assertTrue(JdbcUtil.tableExists(conn, "\"MYCAT\".PUBLIC.USERS"));
+        verify(tables, times(2)).getString("TABLE_CAT");
+    }
+
+    @Test
+    void tableExists_withQuotingEnabledValidatesSafeAndUnsafeProbeIdentifiers() throws SQLException {
+        final Connection conn = mock(Connection.class);
+        final DatabaseMetaData meta = mock(DatabaseMetaData.class);
+        final ResultSet empty = mock(ResultSet.class);
+        final PreparedStatement ps = mock(PreparedStatement.class);
+        when(conn.getMetaData()).thenReturn(meta);
+        when(conn.getSchema()).thenReturn("PUBLIC");
+        when(meta.getDatabaseProductName()).thenReturn("H2");
+        when(meta.storesUpperCaseIdentifiers()).thenReturn(true);
+        when(meta.getIdentifierQuoteString()).thenReturn("\"");
+        when(meta.getSearchStringEscape()).thenReturn("\\");
+        when(meta.getTables(any(), any(), any(), any())).thenReturn(empty);
+        when(empty.next()).thenReturn(false);
+        when(conn.prepareStatement(anyString())).thenReturn(ps);
+        when(ps.execute()).thenReturn(false);
+
+        try (MockedStatic<SqlIdentifierUtil> policy = mockStatic(SqlIdentifierUtil.class, Mockito.CALLS_REAL_METHODS)) {
+            policy.when(SqlIdentifierUtil::isIdentifierQuotingEnabled).thenReturn(true);
+
+            // Safe unquoted identifier containing letters, digits, '_' and '$' uses the SQL probe.
+            assertTrue(JdbcUtil.tableExists(conn, "my_table$1"));
+            verify(conn).prepareStatement("SELECT 1 FROM \"MY_TABLE$1\" WHERE 1 > 2");
+
+            // Unsafe unquoted identifier containing '-' cannot be quoted for a probe, skipping prepareStatement.
+            assertFalse(JdbcUtil.tableExists(conn, "my-table"));
+            verify(conn, times(1)).prepareStatement(anyString());
+        }
+    }
+
+    @Test
+    void toQualifiedSqlIdentifierAndDropTableIfExists_coverNullMetadataLowerCaseAndAllQuotedParts() throws SQLException {
+        final Connection nullMetaConn = mock(Connection.class);
+        when(nullMetaConn.getMetaData()).thenReturn(null);
+        assertEquals("users", JdbcUtil.toQualifiedSqlIdentifier(nullMetaConn, "users", "tableName"));
+        assertThrows(UncheckedSQLException.class, () -> JdbcUtil.dropTableIfExists(nullMetaConn, "users"));
+
+        final Connection lowerConn = mock(Connection.class);
+        final DatabaseMetaData lowerMeta = mock(DatabaseMetaData.class);
+        when(lowerConn.getMetaData()).thenReturn(lowerMeta);
+        when(lowerMeta.storesLowerCaseIdentifiers()).thenReturn(true);
+        when(lowerMeta.storesUpperCaseIdentifiers()).thenReturn(false);
+        when(lowerMeta.getIdentifierQuoteString()).thenReturn(null);
+        assertEquals("users", JdbcUtil.toQualifiedSqlIdentifier(lowerConn, "USERS", "tableName"));
+
+        try (MockedStatic<SqlIdentifierUtil> policy = mockStatic(SqlIdentifierUtil.class, Mockito.CALLS_REAL_METHODS)) {
+            policy.when(SqlIdentifierUtil::isIdentifierQuotingEnabled).thenReturn(true);
+
+            // Null quote string with quoting enabled normalizes to null.
+            assertEquals("users", JdbcUtil.toQualifiedSqlIdentifier(lowerConn, "USERS", "tableName"));
+
+            // All parts explicitly quoted skips storage-case lookup in both toQualifiedSqlIdentifier and dropTableIfExists.
+            when(lowerMeta.getIdentifierQuoteString()).thenReturn("\"");
+            assertEquals("\"Users\"", JdbcUtil.toQualifiedSqlIdentifier(lowerConn, "\"Users\"", "tableName"));
+
+            final ResultSet empty = mock(ResultSet.class);
+            when(lowerConn.getSchema()).thenReturn("public");
+            when(lowerMeta.getDatabaseProductName()).thenReturn("MySQL");
+            when(lowerMeta.getSearchStringEscape()).thenReturn("\\");
+            when(lowerMeta.getTables(any(), any(), any(), any())).thenReturn(empty);
+            when(empty.next()).thenReturn(false);
+            assertFalse(JdbcUtil.dropTableIfExists(lowerConn, "\"Users\""));
+        }
+    }
 }

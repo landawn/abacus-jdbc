@@ -2107,6 +2107,32 @@ class AbstractQueryLifecycleTest extends AbstractQueryTestSupport {
         }
     }
 
+    @Test
+    void assertNotClosedAfterTransactionCompletionWhileHoldingMonitorWithoutDeferFlagClosesImmediately() throws SQLException {
+        final JdbcDataSource h2 = new JdbcDataSource();
+        h2.setURL("jdbc:h2:mem:aq_sync_tran_close_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1");
+        try {
+            final PreparedQuery pq;
+            final SqlTransaction tran = JdbcUtil.beginTransaction(h2);
+            try {
+                pq = JdbcUtil.prepareQuery(h2, "SELECT 1");
+                tran.commit();
+            } finally {
+                tran.rollbackIfNotCommitted();
+            }
+
+            synchronized (pq) {
+                assertThrows(IllegalStateException.class, pq::list);
+            }
+            assertTrue(pq.isClosed);
+        } finally {
+            try (Connection conn = h2.getConnection();
+                 Statement st = conn.createStatement()) {
+                st.execute("SHUTDOWN");
+            }
+        }
+    }
+
     private static final class TransactionalOnCloseTestQuery extends AbstractQuery<PreparedStatement, TransactionalOnCloseTestQuery> {
         private final SqlTransaction tran;
         private boolean commitAfterOuterCheck = true;

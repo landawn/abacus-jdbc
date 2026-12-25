@@ -261,6 +261,16 @@ class JdbcHandlerFactoryTest extends JdbcTestSupport {
     }
 
     @Test
+    void registerByClassReturnsFalseWhenConstructorRegistersItself() {
+        try {
+            assertFalse(Jdbc.HandlerFactory.register(RegisteringHandler.class));
+            assertSame(RegisteringHandler.WINNER, Jdbc.HandlerFactory.get(RegisteringHandler.class));
+        } finally {
+            Jdbc.HandlerFactory.unregister(RegisteringHandler.class);
+        }
+    }
+
+    @Test
     void missingConstructorLeavesTheQualifierFreeForExplicitRegistration() {
         assertThrows(IllegalArgumentException.class, () -> Jdbc.HandlerFactory.getOrCreate(ExplicitHandler.class));
         assertNull(Jdbc.HandlerFactory.get(ExplicitHandler.class));

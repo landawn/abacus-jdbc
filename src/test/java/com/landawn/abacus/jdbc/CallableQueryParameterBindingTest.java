@@ -2101,6 +2101,25 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
         verify(callableStatement).setCharacterStream("text", text);
     }
 
+    @Test
+    void setObjectByNameUnwrapsBuiltInHoldersAndObjectTypedStreams() throws SQLException {
+        final CallableStatement cs = mock(CallableStatement.class);
+        final InputStream binary = new ByteArrayInputStream("abc".getBytes(StandardCharsets.UTF_8));
+        final Reader text = new StringReader("xyz");
+        try (CallableQuery cq = new CallableQuery(cs)) {
+            assertSame(cq, cq.setObject("optStr", Optional.of("hello")));
+            assertSame(cq, cq.setObject("optEmpty", Optional.empty()));
+            assertSame(cq, cq.setObject("holderInt", Holder.of(42), Type.of("Holder<Integer>")));
+            assertSame(cq, cq.setObject("objStream", binary, Type.of(Object.class)));
+            assertSame(cq, cq.setObject("objReader", text, Type.of(Object.class)));
+        }
+        verify(cs).setString("optStr", "hello");
+        verify(cs).setObject("optEmpty", null);
+        verify(cs).setInt("holderInt", 42);
+        verify(cs).setBinaryStream("objStream", binary);
+        verify(cs).setCharacterStream("objReader", text);
+    }
+
     // ============================================================================
     // Duplicate stream selections in setParameters(bean, names)
     // ============================================================================

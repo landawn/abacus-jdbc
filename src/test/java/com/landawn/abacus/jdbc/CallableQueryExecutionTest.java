@@ -54,6 +54,18 @@ class CallableQueryExecutionTest extends CallableQueryTestSupport {
     // --- executeQuery() returns the first ResultSet (L2104) ---
 
     @Test
+    public void testStream_ProcedureWithoutResultSet_ClosesEmptyResultSetProxy() throws SQLException {
+        when(callableStatement.execute()).thenReturn(false);
+        when(callableStatement.getUpdateCount()).thenReturn(-1);
+
+        try (com.landawn.abacus.util.stream.Stream<String> stream = callableQuery.stream(rs -> rs.getString(1))) {
+            assertEquals(List.of(), stream.toList());
+        }
+
+        verify(callableStatement).close();
+    }
+
+    @Test
     public void testExecuteQuery_ReturnsFirstResultSet() throws SQLException {
         ResultSet mockRs = Mockito.mock(ResultSet.class);
         when(callableStatement.execute()).thenReturn(true);

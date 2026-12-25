@@ -1788,4 +1788,192 @@ class DaoImplJoinRoutingTest extends TestBase {
             }
         }
     }
+
+    // ---- Join property validation, join-delete observer cache invalidation, and join cache selector branch coverage ----
+
+    private static final ThreadLocal<DataSource> JOIN_OBS_ROUTED_DS = new ThreadLocal<>();
+
+    public interface JoinDeleteObserverDefaultDao
+            extends CrudDao<PinnedParent, Long, JoinDeleteObserverDefaultDao>, CrudJoinEntityHelper<PinnedParent, Long, JoinDeleteObserverDefaultDao> {
+        default int deleteViaSuperExecutor(final PinnedParent entity, final java.util.concurrent.Executor exec, final Object extraArg) throws SQLException {
+            return CrudJoinEntityHelper.super.deleteJoinEntities(entity, List.of("children"), exec);
+        }
+    }
+
+    public interface RoutedJoinDeleteObserverDefaultDao extends CrudDao<PinnedParent, Long, RoutedJoinDeleteObserverDefaultDao>,
+            CrudJoinEntityHelper<PinnedParent, Long, RoutedJoinDeleteObserverDefaultDao> {
+        @Override
+        default DataSource dataSource() {
+            return JOIN_OBS_ROUTED_DS.get();
+        }
+
+        default int deleteViaSuperExecutor(final PinnedParent entity, final java.util.concurrent.Executor exec, final Object extraArg) throws SQLException {
+            return CrudJoinEntityHelper.super.deleteJoinEntities(entity, List.of("children"), exec);
+        }
+    }
+
+    public interface CacheableReadOnlyJoinDao extends com.landawn.abacus.jdbc.dao.ReadOnlyCrudDao<PinnedParent, Long, CacheableReadOnlyJoinDao>,
+            com.landawn.abacus.jdbc.dao.ReadOnlyCrudJoinEntityHelper<PinnedParent, Long, CacheableReadOnlyJoinDao> {
+    }
+
+    @Test
+    @Tag("integration")
+    void singleEntityJoinOps_rejectUnknownJoinPropertyName() throws SQLException {
+        final JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:jr_unknown_prop_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+        try (Connection conn = ds.getConnection();
+             Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE jr_pinned_parent (id BIGINT PRIMARY KEY, name VARCHAR(64))");
+            st.execute("CREATE TABLE jr_pinned_child (id BIGINT PRIMARY KEY, parent_id BIGINT, label VARCHAR(64))");
+
+            final PinnedParentJoinDao dao = JdbcUtil.createDao(PinnedParentJoinDao.class, ds);
+            final PinnedParent parent = new PinnedParent();
+            parent.setId(1L);
+
+            assertThrows(IllegalArgumentException.class, () -> dao.loadJoinEntities(parent, "noSuchJoinProp", List.of("id")));
+            assertThrows(IllegalArgumentException.class, () -> dao.deleteJoinEntities(parent, "noSuchJoinProp"));
+
+            st.execute("SHUTDOWN");
+        }
+    }
+
+    @Test
+    @Tag("integration")
+    void defaultMethodCallingSuperExecutorDeleteJoinEntities_handlesCustomCacheRoutesUncacheableArgsAndSqlException() throws SQLException {
+        final JdbcDataSource primaryDs = new JdbcDataSource();
+        primaryDs.setURL("jdbc:h2:mem:jr_obs_pri_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+        final JdbcDataSource secondaryDs = new JdbcDataSource();
+        secondaryDs.setURL("jdbc:h2:mem:jr_obs_sec_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+
+        try (Connection c1 = primaryDs.getConnection();
+             Connection c2 = secondaryDs.getConnection();
+             Statement st1 = c1.createStatement();
+             Statement st2 = c2.createStatement()) {
+            st1.execute("CREATE TABLE jr_pinned_parent (id BIGINT PRIMARY KEY, name VARCHAR(64))");
+            st1.execute("CREATE TABLE jr_pinned_child (id BIGINT PRIMARY KEY, parent_id BIGINT, label VARCHAR(64))");
+            st2.execute("CREATE TABLE jr_pinned_parent (id BIGINT PRIMARY KEY, name VARCHAR(64))");
+            st2.execute("CREATE TABLE jr_pinned_child (id BIGINT PRIMARY KEY, parent_id BIGINT, label VARCHAR(64))");
+
+            final List<String> refreshedKeys = Collections.synchronizedList(new ArrayList<>());
+            final AtomicReference<RuntimeException> failureToThrow = new AtomicReference<>();
+
+            final Jdbc.DaoCache customCache = new Jdbc.DaoCache() {
+                @Override
+                public Object get(final String cacheKey, final Object dao, final Object[] args,
+                        final com.landawn.abacus.util.Tuple.Tuple3<java.lang.reflect.Method, com.landawn.abacus.util.ImmutableList<Class<?>>, Class<?>> methodSignature) {
+                    return null;
+                }
+
+                @Override
+                public boolean put(final String cacheKey, final Object result, final Object dao, final Object[] args,
+                        final com.landawn.abacus.util.Tuple.Tuple3<java.lang.reflect.Method, com.landawn.abacus.util.ImmutableList<Class<?>>, Class<?>> methodSignature) {
+                    return false;
+                }
+
+                @Override
+                public boolean put(final String cacheKey, final Object result, final long liveTime, final long maxIdleTime, final Object dao,
+                        final Object[] args,
+                        final com.landawn.abacus.util.Tuple.Tuple3<java.lang.reflect.Method, com.landawn.abacus.util.ImmutableList<Class<?>>, Class<?>> methodSignature) {
+                    return false;
+                }
+
+                @Override
+                public void update(final String cacheKey, final Object result, final Object dao, final Object[] args,
+                        final com.landawn.abacus.util.Tuple.Tuple3<java.lang.reflect.Method, com.landawn.abacus.util.ImmutableList<Class<?>>, Class<?>> methodSignature) {
+                    refreshedKeys.add(cacheKey);
+                    final RuntimeException ex = failureToThrow.get();
+                    if (ex != null) {
+                        throw ex;
+                    }
+                }
+
+                @Override
+                public void clear() {
+                }
+            };
+
+            final java.util.concurrent.Executor directExec = Runnable::run;
+            final PinnedParent parent = new PinnedParent();
+            parent.setId(1L);
+
+            final JoinDeleteObserverDefaultDao nonRoutedDao = JdbcUtil.createDao(JoinDeleteObserverDefaultDao.class, primaryDs);
+            final RoutedJoinDeleteObserverDefaultDao routedDao = JdbcUtil.createDao(RoutedJoinDeleteObserverDefaultDao.class, primaryDs);
+
+            try (JdbcUtil.DaoCacheScope ignored = JdbcUtil.openDaoCacheScope(customCache)) {
+                // 1. Non-routed DAO (routedCacheIds == null) + serializable extraArg
+                assertEquals(0, nonRoutedDao.deleteViaSuperExecutor(parent, directExec, "tag"));
+                assertFalse(refreshedKeys.isEmpty());
+                refreshedKeys.clear();
+
+                // 2. Routed DAO pointing to primaryDataSource (source == primaryDataSource)
+                JOIN_OBS_ROUTED_DS.set(primaryDs);
+                assertEquals(0, routedDao.deleteViaSuperExecutor(parent, directExec, "tag"));
+                assertFalse(refreshedKeys.isEmpty());
+                refreshedKeys.clear();
+
+                // 3. Routed DAO pointing to secondaryDataSource (routedCacheIds.get(source)) + uncacheable InputStream arg (key empty)
+                JOIN_OBS_ROUTED_DS.set(secondaryDs);
+                assertEquals(0, routedDao.deleteViaSuperExecutor(parent, directExec, new java.io.ByteArrayInputStream(new byte[] { 1 })));
+                assertFalse(refreshedKeys.isEmpty());
+                refreshedKeys.clear();
+
+                // 4. Custom cache remove throws UncheckedSQLException -> unwrapped and rethrown as SQLException (L13079-L13080)
+                failureToThrow.set(new UncheckedSQLException(new SQLException("cache-invalidate-sql-fail")));
+                final SQLException sqlEx = assertThrows(SQLException.class, () -> nonRoutedDao.deleteViaSuperExecutor(parent, directExec, "tag"));
+                assertEquals("cache-invalidate-sql-fail", sqlEx.getMessage());
+
+                // 5. Custom cache remove throws non-SQL RuntimeException -> rethrown directly
+                failureToThrow.set(new IllegalStateException("cache-invalidate-runtime-fail"));
+                final IllegalStateException runtimeEx = assertThrows(IllegalStateException.class,
+                        () -> nonRoutedDao.deleteViaSuperExecutor(parent, directExec, "tag"));
+                assertEquals("cache-invalidate-runtime-fail", runtimeEx.getMessage());
+            } finally {
+                failureToThrow.set(null);
+                JOIN_OBS_ROUTED_DS.remove();
+                st1.execute("SHUTDOWN");
+                st2.execute("SHUTDOWN");
+            }
+        }
+    }
+
+    @Test
+    @Tag("integration")
+    void joinCacheOperation_withNullAndFalseSelector_andDebugLoggingOnRepeatedMiss() throws SQLException {
+        final JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:jr_cache_sel_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+        try (Connection conn = ds.getConnection();
+             Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE jr_pinned_parent (id BIGINT PRIMARY KEY, name VARCHAR(64))");
+            st.execute("CREATE TABLE jr_pinned_child (id BIGINT PRIMARY KEY, parent_id BIGINT, label VARCHAR(64))");
+            st.execute("INSERT INTO jr_pinned_parent (id, name) VALUES (1, 'p1')");
+
+            final CacheableReadOnlyJoinDao roDao = JdbcUtil.createDao(CacheableReadOnlyJoinDao.class, ds);
+            // cacheableDao == true, localThreadCache == null, selected == null and selected == Boolean.FALSE
+            assertThrows(IllegalArgumentException.class, () -> roDao.get(1L, (Class<?>) null));
+            assertEquals("p1", roDao.get(1L, false).get().getName());
+            assertEquals("p1", roDao.get(1L, true).get().getName());
+
+            // Also cover JdbcUtil.logger.isDebugEnabled() branch on repeated join DAO miss with a routed candidate registered
+            final org.apache.logging.log4j.core.Logger jdbcUtilLogger = (org.apache.logging.log4j.core.Logger) LogManager.getLogger(JdbcUtil.class);
+            final Level prevLevel = jdbcUtilLogger.getLevel();
+            jdbcUtilLogger.setLevel(Level.DEBUG);
+            try {
+                final PinnedParentJoinDao parentDao = JdbcUtil.createDao(PinnedParentJoinDao.class, ds);
+                final JdbcDataSource otherDs = new JdbcDataSource();
+                otherDs.setURL("jdbc:h2:mem:jr_miss_other_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+                ROUTED_CHILD_DS_FIRST.set(otherDs);
+                ROUTED_CHILD_SWITCH.set(false);
+                JdbcUtil.createDao(RoutedPinnedChildDao.class, otherDs);
+
+                // First lookup logs WARN; second lookup with routed candidate logs DEBUG (L16395)
+                assertSame(parentDao, DaoImpl.getApplicableDaoForJoinEntity(PinnedChild.class, ds, parentDao));
+                assertSame(parentDao, DaoImpl.getApplicableDaoForJoinEntity(PinnedChild.class, ds, parentDao));
+            } finally {
+                jdbcUtilLogger.setLevel(prevLevel);
+                ROUTED_CHILD_DS_FIRST.remove();
+            }
+
+            st.execute("SHUTDOWN");
+        }
+    }
 }

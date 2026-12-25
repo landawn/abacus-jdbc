@@ -1536,4 +1536,80 @@ class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
         assertEquals(0, DataTransferUtil.exportCsvFrom(mockConnection, sql).to(new StringWriter()));
         verify(mockConnection).prepareStatement(expression + whitespace + comment, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
     }
+
+    @Test
+    void exportStripsSemicolonOnlySqlToEmptyBeforePreparingStatement() throws SQLException {
+        final SqlCapture capture = capturingConnection("H2");
+        assertSame(capture.stop(), assertThrows(SQLException.class, () -> DataTransferUtil.exportCsv(capture.conn(), " ; ", new StringWriter())));
+        assertEquals(List.of(""), capture.preparedSql());
+    }
+
+    @Test
+    void exportCsv_recycleFailureAfterNonIoPrimaryFailureIsSuppressed() throws Exception {
+        final SQLException primary = new SQLException("cursor failed");
+        final IOException recycleIo = new IOException("flush during recycle failed");
+        final Writer failingOnFlush = new Writer() {
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) throws IOException {
+                throw recycleIo;
+            }
+
+            @Override
+            public void flush() throws IOException {
+                throw recycleIo;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("col");
+        when(mockResultSet.next()).thenThrow(primary);
+
+        final SQLException thrown = assertThrows(SQLException.class, () -> DataTransferUtil.exportCsv(mockResultSet, failingOnFlush));
+        assertSame(primary, thrown);
+        assertEquals(1, thrown.getSuppressed().length);
+        final UncheckedIOException suppressed = assertInstanceOf(UncheckedIOException.class, thrown.getSuppressed()[0]);
+        assertSame(recycleIo, suppressed.getCause());
+    }
+
+    @Test
+    void exportCsv_nonIoRecycleFailureAfterIoPrimaryFailureIsSuppressed() throws Exception {
+        final IOException primaryIo = new IOException("first write failed");
+        final IllegalStateException recycleRuntime = new IllegalStateException("second flush failed");
+        final AtomicInteger calls = new AtomicInteger();
+        final Writer writer = new Writer() {
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) throws IOException {
+                if (calls.getAndIncrement() == 0) {
+                    throw primaryIo;
+                }
+                throw recycleRuntime;
+            }
+
+            @Override
+            public void flush() throws IOException {
+                if (calls.getAndIncrement() == 0) {
+                    throw primaryIo;
+                }
+                throw recycleRuntime;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("col");
+        when(mockResultSet.next()).thenReturn(true, false);
+        when(mockResultSet.getObject(1)).thenReturn("val");
+
+        final UncheckedIOException thrown = assertThrows(UncheckedIOException.class, () -> DataTransferUtil.exportCsv(mockResultSet, writer));
+        assertSame(primaryIo, thrown.getCause());
+        assertEquals(1, thrown.getSuppressed().length);
+        assertSame(recycleRuntime, thrown.getSuppressed()[0]);
+    }
 }

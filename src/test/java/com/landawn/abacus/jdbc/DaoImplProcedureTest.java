@@ -3549,4 +3549,146 @@ public class DaoImplProcedureTest extends JdbcUtilTestSupport {
         final Jdbc.OutParamResult out = enhancementDao.defaultOutParamResult();
         assertEquals(99, (Integer) out.getOutParamValue(1));
     }
+
+    // ---- Additional procedure return-type validation, input checks & batch snapshot branches ----
+
+    public interface InvalidTupleWildcardFirstListAllDao extends Dao<ReviewRow, InvalidTupleWildcardFirstListAllDao> {
+        @Query(value = "{call sp_la()}", procedure = true, op = QueryOperation.listAll)
+        Tuple2<?, Jdbc.OutParamResult> call() throws SQLException;
+    }
+
+    public interface InvalidTupleSetFirstListAllDao extends Dao<ReviewRow, InvalidTupleSetFirstListAllDao> {
+        @Query(value = "{call sp_la()}", procedure = true, op = QueryOperation.listAll)
+        Tuple2<Set<List<String>>, Jdbc.OutParamResult> call() throws SQLException;
+    }
+
+    public interface InvalidTupleWildcardInnerListAllDao extends Dao<ReviewRow, InvalidTupleWildcardInnerListAllDao> {
+        @Query(value = "{call sp_la()}", procedure = true, op = QueryOperation.listAll)
+        Tuple2<List<?>, Jdbc.OutParamResult> call() throws SQLException;
+    }
+
+    public interface InvalidTupleSetInnerListAllDao extends Dao<ReviewRow, InvalidTupleSetInnerListAllDao> {
+        @Query(value = "{call sp_la()}", procedure = true, op = QueryOperation.listAll)
+        Tuple2<List<Set<String>>, Jdbc.OutParamResult> call() throws SQLException;
+    }
+
+    public interface InvalidWildcardListAllDao extends Dao<ReviewRow, InvalidWildcardListAllDao> {
+        @Query(value = "{call sp_la()}", procedure = true, op = QueryOperation.listAll)
+        List<?> call() throws SQLException;
+    }
+
+    public interface InvalidSetInnerListAllDao extends Dao<ReviewRow, InvalidSetInnerListAllDao> {
+        @Query(value = "{call sp_la()}", procedure = true, op = QueryOperation.listAll)
+        List<Set<String>> call() throws SQLException;
+    }
+
+    public interface InvalidTupleWildcardFirstQueryAllDao extends Dao<ReviewRow, InvalidTupleWildcardFirstQueryAllDao> {
+        @Query(value = "{call sp_qa()}", procedure = true, op = QueryOperation.queryAll)
+        Tuple2<?, Jdbc.OutParamResult> call() throws SQLException;
+    }
+
+    public interface InvalidTupleSetFirstQueryAllDao extends Dao<ReviewRow, InvalidTupleSetFirstQueryAllDao> {
+        @Query(value = "{call sp_qa()}", procedure = true, op = QueryOperation.queryAll)
+        Tuple2<Set<Dataset>, Jdbc.OutParamResult> call() throws SQLException;
+    }
+
+    public interface InvalidTupleWildcardInnerQueryAllDao extends Dao<ReviewRow, InvalidTupleWildcardInnerQueryAllDao> {
+        @Query(value = "{call sp_qa()}", procedure = true, op = QueryOperation.queryAll)
+        Tuple2<List<?>, Jdbc.OutParamResult> call() throws SQLException;
+    }
+
+    public interface InvalidNonCollectionQueryAllDao extends Dao<ReviewRow, InvalidNonCollectionQueryAllDao> {
+        @Query(value = "{call sp_qa()}", procedure = true, op = QueryOperation.queryAll)
+        String call() throws SQLException;
+    }
+
+    public interface InvalidWildcardQueryAllDao extends Dao<ReviewRow, InvalidWildcardQueryAllDao> {
+        @Query(value = "{call sp_qa()}", procedure = true, op = QueryOperation.queryAll)
+        List<?> call() throws SQLException;
+    }
+
+    public interface InvalidWildcardStreamAllDao extends Dao<ReviewRow, InvalidWildcardStreamAllDao> {
+        @Query(value = "{call sp_sa()}", procedure = true, op = QueryOperation.streamAll)
+        Stream<?> call() throws SQLException;
+    }
+
+    public interface ProcedureEdgeFeaturesDao extends Dao<ReviewRow, ProcedureEdgeFeaturesDao> {
+        @Query(value = "{call sp_lu(?)}", procedure = true, op = QueryOperation.largeUpdate)
+        long callLargeUpdate(int id) throws SQLException;
+
+        @Query(value = "{call sp_map(:val, :now)}", procedure = true, injectCurrentTimeParameters = true, collectionAsSingleParameter = true)
+        int callMapAsSingleParam(Map<String, Object> val) throws SQLException;
+
+        @Query(value = "{call sp_frag(:a, :now)}", procedure = true, injectCurrentTimeParameters = true, fragmentsContainNamedParameters = true)
+        int callDynamicFlagWithoutFragments(String a) throws SQLException;
+
+        @Query(value = "{call sp_notime(:a)}", procedure = true, injectCurrentTimeParameters = true)
+        int callNamedWithoutTimeMarker(String a) throws SQLException;
+
+        @Query(value = "{call sp_out_after_now(:a, :now, :outVal)}", procedure = true, injectCurrentTimeParameters = true)
+        @OutParameter(name = "outVal", sqlType = Types.INTEGER)
+        Jdbc.OutParamResult callListWithNamedTrailingOut(List<Object> inputs) throws SQLException;
+
+        @Query(value = "{call sp_out_pos(:a, :now, :outVal)}", procedure = true, injectCurrentTimeParameters = true)
+        @OutParameter(position = 3, sqlType = Types.INTEGER)
+        Jdbc.OutParamResult callListWithPositionalTrailingOut(List<Object> inputs) throws SQLException;
+
+        @Query(value = "{call sp_batch_single(?)}", procedure = true, batch = true, collectionAsSingleParameter = true, op = QueryOperation.update)
+        int callBatchSingleParam(List<List<String>> rows) throws SQLException;
+
+        @Query(value = "{call sp_batch_mixed(?, ?)}", procedure = true, batch = true, op = QueryOperation.update)
+        int callBatchMixed(List<Object> rows) throws SQLException;
+    }
+
+    @Test
+    void procedureReturnTypeValidation_andInputCheckAndBatchSnapshotBranches() throws Exception {
+        final DataSource metaDs = mockProcedureMetaDataSource();
+
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidTupleWildcardFirstListAllDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidTupleSetFirstListAllDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidTupleWildcardInnerListAllDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidTupleSetInnerListAllDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidWildcardListAllDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidSetInnerListAllDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidTupleWildcardFirstQueryAllDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidTupleSetFirstQueryAllDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidTupleWildcardInnerQueryAllDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidNonCollectionQueryAllDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidWildcardQueryAllDao.class, metaDs));
+        assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(InvalidWildcardStreamAllDao.class, metaDs));
+
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        final CallableStatement cs = mock(CallableStatement.class);
+        when(ds.getConnection()).thenReturn(conn);
+        when(conn.prepareCall(anyString())).thenReturn(cs);
+        when(cs.getConnection()).thenReturn(conn);
+        when(cs.executeLargeUpdate()).thenReturn(42L);
+        when(cs.executeUpdate()).thenReturn(1);
+        when(cs.executeBatch()).thenReturn(new int[] { 1, 1 });
+        when(cs.getUpdateCount()).thenReturn(-1);
+        when(cs.getInt("outVal")).thenReturn(5);
+        when(cs.getInt(3)).thenReturn(6);
+
+        final ProcedureEdgeFeaturesDao dao = JdbcUtil.createDao(ProcedureEdgeFeaturesDao.class, ds);
+        assertEquals(42L, dao.callLargeUpdate(1));
+        assertEquals(1, dao.callMapAsSingleParam(Map.of("k", "v")));
+        assertEquals(1, dao.callDynamicFlagWithoutFragments("x"));
+        assertEquals(1, dao.callNamedWithoutTimeMarker("y"));
+        assertEquals(5, (Integer) dao.callListWithNamedTrailingOut(List.of("a")).getOutParamValue("outVal"));
+        assertEquals(6, (Integer) dao.callListWithPositionalTrailingOut(List.of("a")).getOutParamValue(3));
+        assertEquals(2, dao.callBatchSingleParam(List.of(List.of("a"), List.of("b"))));
+
+        // Mixed batch with pre-snapshotted row keeps snapshot == null until the mixed branch allocates it (L3344-3345)
+        final List<Object> mixedRows = List.of(1, com.landawn.abacus.jdbc.dao.DaoUtil.snapshotArguments(List.of(2, 3)));
+        assertEquals(2, dao.callBatchMixed(mixedRows));
+
+        // Direct check for defensive blank-name guard in procedureParametersSetter (L3399-3400)
+        final Class<?> queryInfoClass = Class.forName("com.landawn.abacus.jdbc.DaoImpl$QueryInfo");
+        final Method setterMethod = DaoImpl.class.getDeclaredMethod("procedureParametersSetter", queryInfoClass, String.class, int[].class, String[].class);
+        setterMethod.setAccessible(true);
+        final var ex = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                () -> setterMethod.invoke(null, null, "m", new int[] { 0 }, new String[] { "   " }));
+        assertInstanceOf(UnsupportedOperationException.class, ex.getCause());
+    }
 }

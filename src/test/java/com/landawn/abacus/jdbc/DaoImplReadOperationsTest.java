@@ -1038,4 +1038,116 @@ class DaoImplReadOperationsTest extends DaoImplReadOperationsTestSupport {
         }
         verify(undeliveredArray, times(1)).free();
     }
+
+    // ---- Additional read-operation, countCondFunc, paginate, and result-mapping branch coverage ----
+
+    private static final ThreadLocal<DataSource> READ_ROUTED_DS = new ThreadLocal<>();
+
+    public interface RoutedReadForEachDao extends CrudDao<Record, Long, RoutedReadForEachDao> {
+        @Override
+        default DataSource dataSource() {
+            return READ_ROUTED_DS.get();
+        }
+    }
+
+    public interface ResultMappingOpVariantsDao extends CrudDao<Record, Long, ResultMappingOpVariantsDao> {
+        @com.landawn.abacus.jdbc.annotation.MappedByKey("id")
+        @Query(value = "SELECT id, name FROM coverage_record", op = QueryOperation.list)
+        Map<Long, Record> listMappedByKey() throws SQLException;
+
+        @com.landawn.abacus.jdbc.annotation.MergedById("id")
+        @Query(value = "SELECT id, name FROM coverage_record", op = QueryOperation.list)
+        List<Record> listMergedById() throws SQLException;
+
+        @com.landawn.abacus.jdbc.annotation.MergedById("id")
+        @Query(value = "SELECT id, name FROM coverage_record", op = QueryOperation.findFirst)
+        Optional<Record> findFirstMergedById() throws SQLException;
+
+        @com.landawn.abacus.jdbc.annotation.MergedById("id")
+        @Query(value = "SELECT id, name FROM coverage_record", op = QueryOperation.findOnlyOne)
+        Optional<Record> findOnlyOneMergedById() throws SQLException;
+
+        @com.landawn.abacus.jdbc.annotation.PrefixFieldMapping("n = name")
+        @Query(value = "SELECT name AS n FROM coverage_record", op = QueryOperation.findFirst)
+        Optional<Record> prefixFindFirst() throws SQLException;
+
+        @com.landawn.abacus.jdbc.annotation.PrefixFieldMapping("n = name")
+        @Query(value = "SELECT name AS n FROM coverage_record", op = QueryOperation.findOnlyOne)
+        Optional<Record> prefixFindOnlyOne() throws SQLException;
+
+        @com.landawn.abacus.jdbc.annotation.PrefixFieldMapping("n = name")
+        @Query(value = "SELECT name AS n FROM coverage_record", op = QueryOperation.list)
+        List<Record> prefixList() throws SQLException;
+
+        @com.landawn.abacus.jdbc.annotation.PrefixFieldMapping("n = name")
+        @Query(value = "SELECT name AS n FROM coverage_record", op = QueryOperation.query)
+        Dataset prefixQuery() throws SQLException;
+
+        @com.landawn.abacus.jdbc.annotation.PrefixFieldMapping("n = name")
+        @Query(value = "SELECT name AS n FROM coverage_record", op = QueryOperation.stream)
+        com.landawn.abacus.util.stream.Stream<Record> prefixStream();
+
+        @Query("SELECT id, name FROM coverage_record WHERE id = :ids AND name = :tag")
+        List<Record> list(@Bind("ids") Collection<Long> ids, @Bind("tag") String tag) throws SQLException;
+    }
+
+    public interface InvalidMergedByIdListWithFindFirstDao extends CrudDao<Record, Long, InvalidMergedByIdListWithFindFirstDao> {
+        @com.landawn.abacus.jdbc.annotation.MergedById("id")
+        @Query(value = "SELECT id, name FROM coverage_record", op = QueryOperation.findFirst)
+        List<Record> invalidListFindFirst() throws SQLException;
+    }
+
+    public interface InvalidMergedByIdOptionalWithListDao extends CrudDao<Record, Long, InvalidMergedByIdOptionalWithListDao> {
+        @com.landawn.abacus.jdbc.annotation.MergedById("id")
+        @Query(value = "SELECT id, name FROM coverage_record", op = QueryOperation.list)
+        Optional<Record> invalidOptionalList() throws SQLException;
+    }
+
+    @Test
+    void count_withLiteralWhereAndNonWhereClauseAndLimit_stripsLimitKeepingOtherClauses() throws SQLException {
+        final var dao = dao(DaoStyle.MAPPED);
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getObject(1)).thenReturn(3L);
+        when(rows.getLong(1)).thenReturn(3L);
+
+        final Condition cond = com.landawn.abacus.query.condition.Criteria.builder()
+                .where(Filters.expr("id > 0"))
+                .having(Filters.expr("COUNT(*) >= 0"))
+                .limit(1)
+                .build();
+
+        assertEquals(3, dao.count(cond));
+    }
+
+    @Test
+    void paginate_withNullSelectPropNames_andRoutedForEachDiscoveringThenReusingDialect() throws SQLException {
+        final var dao = dao(DaoStyle.MAPPED);
+        when(rows.next()).thenReturn(false);
+
+        try (com.landawn.abacus.util.stream.Stream<Dataset> pages = dao.paginate((Collection<String>) null, Filters.expr("id > 0 ORDER BY id"), 5,
+                (q, prev) -> {
+                })) {
+            assertEquals(List.of(), pages.toList());
+        }
+
+        READ_ROUTED_DS.set(source);
+        try {
+            final RoutedReadForEachDao routedDao = JdbcUtil.createDao(RoutedReadForEachDao.class, source);
+            final AtomicInteger seen = new AtomicInteger();
+            routedDao.forEach(List.of("id"), Filters.expr("id > 0"), rs -> seen.incrementAndGet());
+            routedDao.forEach(List.of("id"), Filters.expr("id > 0"), rs -> seen.incrementAndGet());
+            assertEquals(0, seen.get());
+        } finally {
+            READ_ROUTED_DS.remove();
+        }
+    }
+
+    @Test
+    void resultMappingQueryOperationVariants_validateAndInitializeCorrectly() {
+        final ResultMappingOpVariantsDao dao = JdbcUtil.createDao(ResultMappingOpVariantsDao.class, source);
+        assertTrue(dao != null);
+
+        assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createDao(InvalidMergedByIdListWithFindFirstDao.class, source));
+        assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createDao(InvalidMergedByIdOptionalWithListDao.class, source));
+    }
 }

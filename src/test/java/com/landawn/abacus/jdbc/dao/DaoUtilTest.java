@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
@@ -42,6 +43,8 @@ import javax.sql.DataSource;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
+import org.mockito.ArgumentMatchers;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.springframework.jdbc.CannotGetJdbcConnectionException;
 
@@ -55,6 +58,7 @@ import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.jdbc.Jdbc;
 import com.landawn.abacus.jdbc.Jdbc.Columns.ColumnOne;
 import com.landawn.abacus.jdbc.JdbcUtil;
+import com.landawn.abacus.jdbc.JoinInfo;
 import com.landawn.abacus.jdbc.annotation.Query;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
@@ -3113,5 +3117,202 @@ public class DaoUtilTest extends TestBase {
     }
 
     interface CheckedReadOnlyParentDao extends ReadOnlyDao<JoinObserverParent, CheckedReadOnlyParentDao> {
+    }
+
+    interface BridgeListBase {
+        List<String> list(String a, String b);
+    }
+
+    interface BridgeListSubDao extends BridgeListBase {
+        @Override
+        default ArrayList<String> list(final String a, final String b) {
+            return new ArrayList<>();
+        }
+
+        default List<String> list(final Collection<String> a, final String b) {
+            return List.of();
+        }
+    }
+
+    private static final String LONG_MIXED_COLUMN = "longColumnName" + "x".repeat(120);
+    private static final String LONG_UPPER_COLUMN = "LONGCOLUMNNAME" + "X".repeat(120);
+    private static final String LONG_OTHER_MIXED_COLUMN = "lONGcOLUMNnAME" + "x".repeat(120);
+
+    public static class MixedCaseColumnBean {
+        private String longColumnNamexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx;
+
+        @com.landawn.abacus.annotation.Column("longColumnName"
+                + "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+        private String myField;
+
+        public String getLongColumnNamexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx() {
+            return longColumnNamexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx;
+        }
+
+        public void setLongColumnNamexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx(
+                final String value) {
+            this.longColumnNamexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx = value;
+        }
+
+        public String getMyField() {
+            return myField;
+        }
+
+        public void setMyField(final String myField) {
+            this.myField = myField;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test
+    public void testCheckMissingJoinKeysAndCollectAbsent_EdgeBranches() {
+        final JoinObserverParentDao dao = mock(JoinObserverParentDao.class);
+        final JoinObserverParent entity = new JoinObserverParent(null);
+        final List<String> absent = new ArrayList<>();
+
+        // Single-entity overload: null tableName with non-null daoInterface returns false
+        doReturn(JoinObserverParentDao.class).when(dao).targetDaoInterface();
+        doReturn(JoinObserverParent.class).when(dao).targetEntityClass();
+        doReturn(null).when(dao).targetTableName();
+        assertFalse(DaoUtil.checkMissingJoinKeysAndCollectAbsent(dao, List.of("ones"), entity, absent));
+
+        // Collection overload: empty entities uses dao.targetEntityClass() -> null returns false
+        doReturn(null).when(dao).targetEntityClass();
+        doReturn("join_observer_parent").when(dao).targetTableName();
+        assertFalse(DaoUtil.checkMissingJoinKeysAndCollectAbsent(dao, List.of("ones"), List.of(), absent));
+
+        // Collection overload: non-null daoInterface & entityClass with null tableName returns false
+        doReturn(JoinObserverParent.class).when(dao).targetEntityClass();
+        doReturn(null).when(dao).targetTableName();
+        assertFalse(DaoUtil.checkMissingJoinKeysAndCollectAbsent(dao, List.of("ones"), List.of(), absent));
+
+        // Single-entity overload: real entity property with null value and no @JoinedBy (join == null)
+        doReturn("join_observer_parent").when(dao).targetTableName();
+        absent.clear();
+        assertTrue(DaoUtil.checkMissingJoinKeysAndCollectAbsent(dao, List.of("id"), entity, absent));
+        assertEquals(List.of("id"), absent);
+
+        // Single-entity overload: real @JoinedBy property with null value (join != null)
+        absent.clear();
+        assertTrue(DaoUtil.checkMissingJoinKeysAndCollectAbsent(dao, List.of("ones"), new JoinObserverParent(1L), absent));
+        assertEquals(List.of("ones"), absent);
+    }
+
+    @Test
+    public void testGetRefreshSelectPropNames_BothNullReturnsEmptySet() {
+        assertTrue(DaoUtil.getRefreshSelectPropNames(null, null).isEmpty());
+    }
+
+    @Test
+    public void testHasApplicationListOverride_IgnoresBridgeAndNonConditionSecondParam() {
+        final Object proxy = Proxy.newProxyInstance(DaoUtilTest.class.getClassLoader(), new Class<?>[] { BridgeListSubDao.class },
+                (target, method, args) -> null);
+        assertFalse(DaoUtil.hasApplicationListOverride(proxy));
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test
+    public void testIncludeSourceJoinPropNames_NullAndNonBeanTargetEntityClass() {
+        final JoinObserverParentDao dao = mock(JoinObserverParentDao.class);
+        doReturn(JoinObserverParentDao.class).when(dao).targetDaoInterface();
+        doReturn("t").when(dao).targetTableName();
+
+        final JoinInfo joinInfo = mock(JoinInfo.class);
+        when(joinInfo.sourcePropNames()).thenReturn(List.of("id"));
+
+        try (MockedStatic<JoinInfo> joinInfoStatic = Mockito.mockStatic(JoinInfo.class)) {
+            joinInfoStatic.when(
+                    () -> JoinInfo.getJoinEntityPropNamesByType(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any()))
+                    .thenReturn(List.of("ones"));
+            joinInfoStatic.when(() -> JoinInfo.getEntityJoinInfo(ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any()))
+                    .thenReturn(Map.of("ones", joinInfo));
+
+            // targetEntityClass == null
+            doReturn(null).when(dao).targetEntityClass();
+            assertEquals(List.of("name", "id"), DaoUtil.includeSourceJoinPropNames(dao, List.of("name"), JoinObserverChild.class));
+            assertEquals(List.of("name", "id"), DaoUtil.includeSourceJoinPropNames(dao, List.of("name"), List.of(JoinObserverChild.class)));
+            assertEquals(List.of("name", "id"), DaoUtil.includeAllSourceJoinPropNames(dao, List.of("name")));
+
+            // non-bean targetEntityClass (String.class)
+            doReturn(String.class).when(dao).targetEntityClass();
+            assertEquals(List.of("name", "id"), DaoUtil.includeSourceJoinPropNames(dao, List.of("name"), JoinObserverChild.class));
+            assertEquals(List.of("name", "id"), DaoUtil.includeSourceJoinPropNames(dao, List.of("name"), List.of(JoinObserverChild.class)));
+            assertEquals(List.of("name", "id"), DaoUtil.includeAllSourceJoinPropNames(dao, List.of("name")));
+        }
+    }
+
+    @Test
+    public void testContainsSourcePropAndSelectedProperty_FallbackAndNullBeanInfo() {
+        final BeanInfo beanInfo = ParserUtil.getBeanInfo(MixedCaseColumnBean.class);
+        assertFalse(DaoUtil.containsSourceProp(null, List.of("other"), "myField"));
+        assertFalse(DaoUtil.containsSourceProp(beanInfo, List.of("other"), "nonExistent"));
+        assertNotNull(DaoUtil.selectedProperty(beanInfo, LONG_MIXED_COLUMN));
+        assertNull(beanInfo.getPropInfo(LONG_UPPER_COLUMN));
+        assertEquals("myField", DaoUtil.selectedProperty(beanInfo, LONG_UPPER_COLUMN).name);
+        assertNull(beanInfo.getPropInfo(LONG_OTHER_MIXED_COLUMN));
+        assertEquals("myField", DaoUtil.selectedProperty(beanInfo, LONG_OTHER_MIXED_COLUMN).name);
+        assertNull(DaoUtil.selectedProperty(beanInfo, "totally_unknown_column"));
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    public void testAwaitAll_RepeatedInterruptsCancelledFutureWithoutTasksAndDuplicateSameException() throws Exception {
+        try {
+            // Repeated InterruptedException with tasks == null
+            final Future<Void> twoInterrupts = mock(Future.class);
+            when(twoInterrupts.get()).thenThrow(new InterruptedException("first")).thenThrow(new InterruptedException("second")).thenReturn(null);
+            final UncheckedInterruptedException thrown = assertThrows(UncheckedInterruptedException.class,
+                    () -> DaoUtil.complete(List.of(ContinuableFuture.wrap(twoInterrupts))));
+            assertEquals("first", thrown.getCause().getMessage());
+            assertTrue(Thread.interrupted());
+
+            // Cancelled future with tasks == null
+            final ContinuableFuture<Void> cancelled = ContinuableFuture.run(() -> {
+            }, r -> {
+            });
+            assertTrue(cancelled.cancel(true));
+            assertThrows(CancellationException.class, () -> DaoUtil.complete(List.of(cancelled)));
+
+            // Two futures failing with the exact same SQLException instance
+            final SQLException shared = new SQLException("same-instance");
+            final ContinuableFuture<Void> f1 = ContinuableFuture.run(() -> {
+                throw shared;
+            }, Runnable::run);
+            final ContinuableFuture<Void> f2 = ContinuableFuture.run(() -> {
+                throw shared;
+            }, Runnable::run);
+            final SQLException result = assertThrows(SQLException.class, () -> DaoUtil.complete(List.of(f1, f2)));
+            assertSame(shared, result);
+            assertEquals(0, result.getSuppressed().length);
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    public void testCollectSubmittedTaskFailure_AlreadySuppressedIdentityAndCauseLessExecutionException() {
+        final RuntimeException primary = new RuntimeException("primary");
+        final SQLException sql = new SQLException("dup-sql");
+        primary.addSuppressed(new UncheckedSQLException(sql));
+
+        // secondary == identity while existing suppressed is a wrapper of identity
+        assertSame(primary, DaoUtil.collectSubmittedTaskFailure(primary, sql));
+        assertEquals(1, primary.getSuppressed().length);
+
+        // ExecutionException with null cause
+        final ExecutionException noCause = new ExecutionException("empty", null);
+        assertSame(primary, DaoUtil.collectSubmittedTaskFailure(primary, noCause));
+        assertEquals(2, primary.getSuppressed().length);
+        assertSame(noCause, primary.getSuppressed()[1]);
+
+        // Unchecked carrier wrapping IOException transfers suppressed to UncheckedIOException via targetCause
+        final IOException io = new IOException("disk");
+        final ExecutionException carrier = new ExecutionException(io);
+        final SQLException cleanup = new SQLException("cleanup");
+        carrier.addSuppressed(cleanup);
+        final UncheckedIOException converted = assertThrows(UncheckedIOException.class, () -> DaoUtil.throwUncheckedSQLException.accept(carrier));
+        assertSame(io, converted.getCause());
+        assertEquals(1, converted.getSuppressed().length);
+        assertSame(cleanup, converted.getSuppressed()[0]);
     }
 }

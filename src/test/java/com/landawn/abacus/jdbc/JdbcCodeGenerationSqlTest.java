@@ -1067,4 +1067,51 @@ class JdbcCodeGenerationSqlTest extends JdbcCodeGenerationUtilTestSupport {
         when(stmt.executeQuery()).thenThrow(new SQLException("execute failed"));
         return conn;
     }
+
+    @Test
+    void generateUpdateSql_whereClauseTrailingLineCommentEdgeCases() {
+        assertEquals("UPDATE order_history SET created_at = ?, status = ? WHERE id = ? AND (-)",
+                JdbcCodeGenerationUtil.generateUpdateSql(connection, "order_history", null, List.of("id"), "-"));
+        assertEquals("UPDATE order_history SET created_at = ?, status = ? WHERE id = ? AND (/)",
+                JdbcCodeGenerationUtil.generateUpdateSql(connection, "order_history", null, List.of("id"), "/"));
+        assertEquals("UPDATE order_history SET created_at = ?, status = ? WHERE id = ? AND (a - b / c)",
+                JdbcCodeGenerationUtil.generateUpdateSql(connection, "order_history", null, List.of("id"), "a - b / c"));
+        assertEquals("UPDATE order_history SET created_at = ?, status = ? WHERE id = ? AND (status = 'A' // comment\n)",
+                JdbcCodeGenerationUtil.generateUpdateSql(connection, "order_history", null, List.of("id"), "status = 'A' // comment"));
+        assertEquals("UPDATE order_history SET created_at = ?, status = ? WHERE id = ? AND (status = 'A' # comment\n)",
+                JdbcCodeGenerationUtil.generateUpdateSql(connection, "order_history", null, List.of("id"), "status = 'A' # comment"));
+    }
+
+    @Test
+    void namedParametersAllowDuplicateIdenticalColumnLabels() throws SQLException {
+        when(resultSetMetaData.getColumnCount()).thenReturn(3);
+        when(resultSetMetaData.getColumnLabel(1)).thenReturn("id");
+        when(resultSetMetaData.getColumnLabel(2)).thenReturn("status");
+        when(resultSetMetaData.getColumnLabel(3)).thenReturn("status");
+
+        assertEquals("INSERT INTO order_history(id, status, status) VALUES (:id, :status, :status)",
+                JdbcCodeGenerationUtil.generateNamedInsertSql(connection, "order_history"));
+    }
+
+    @Test
+    void resolveKeyColumnNames_handlesDuplicateColumnsAndMultipleCamelCaseKeys() throws SQLException {
+        // Duplicate exact column names are not ambiguous for case-insensitive or camelCase matching.
+        when(resultSetMetaData.getColumnCount()).thenReturn(4);
+        when(resultSetMetaData.getColumnLabel(1)).thenReturn("USER_ID");
+        when(resultSetMetaData.getColumnLabel(2)).thenReturn("USER_ID");
+        when(resultSetMetaData.getColumnLabel(3)).thenReturn("tenant_id");
+        when(resultSetMetaData.getColumnLabel(4)).thenReturn("status");
+
+        assertEquals("UPDATE order_history SET tenant_id = ?, status = ? WHERE USER_ID = ?",
+                JdbcCodeGenerationUtil.generateUpdateSql(connection, "order_history", "user_id"));
+
+        when(resultSetMetaData.getColumnCount()).thenReturn(4);
+        when(resultSetMetaData.getColumnLabel(1)).thenReturn("user_id");
+        when(resultSetMetaData.getColumnLabel(2)).thenReturn("user_id");
+        when(resultSetMetaData.getColumnLabel(3)).thenReturn("tenant_id");
+        when(resultSetMetaData.getColumnLabel(4)).thenReturn("status");
+
+        assertEquals("UPDATE order_history SET status = ? WHERE user_id = ? AND tenant_id = ?",
+                JdbcCodeGenerationUtil.generateUpdateSql(connection, "order_history", null, List.of("userId", "tenantId"), null));
+    }
 }

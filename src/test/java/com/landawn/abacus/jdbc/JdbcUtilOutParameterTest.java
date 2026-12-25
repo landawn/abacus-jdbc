@@ -520,4 +520,22 @@ class JdbcUtilOutParameterTest extends JdbcUtilTestSupport {
         verify(echoedRs, never()).close();
     }
 
+    @Test
+    void getOutParameters_wasNullFailureOnlyFreesResultHandleValues() throws SQLException {
+        final CallableStatement nonHandleStmt = mock(CallableStatement.class);
+        final SQLException wasNullFailure = new SQLException("wasNull failed");
+        when(nonHandleStmt.getString(1)).thenReturn("plain-value");
+        when(nonHandleStmt.wasNull()).thenThrow(wasNullFailure);
+
+        assertSame(wasNullFailure, assertThrows(SQLException.class, () -> JdbcUtil.getOutParameters(nonHandleStmt, List.of(OutParam.of(1, Types.VARCHAR)))));
+
+        final CallableStatement handleStmt = mock(CallableStatement.class);
+        final java.sql.Array arrayHandle = mock(java.sql.Array.class);
+        when(handleStmt.getArray(1)).thenReturn(arrayHandle);
+        when(handleStmt.wasNull()).thenThrow(wasNullFailure);
+
+        assertSame(wasNullFailure, assertThrows(SQLException.class, () -> JdbcUtil.getOutParameters(handleStmt, List.of(OutParam.of(1, Types.ARRAY)))));
+        verify(arrayHandle).free();
+    }
+
 }

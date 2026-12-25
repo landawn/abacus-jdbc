@@ -1572,7 +1572,108 @@ class JoinTasksTest extends TestBase {
             }
             verify(broken).close();
             assertNull(DaoUtil.pinnedDataSource(dao));
+
+            // Null parent stream skips parent.close() in try-with-resources while still releasing the pin
+            doReturn(null).when(dao).stream((Collection<String>) null, cond);
+            try (Stream<JtParent> joined = JoinTasks.streamPinned(dao, null, cond, batch -> {
+            })) {
+                assertThrows(NullPointerException.class, joined::toList);
+            }
+            assertNull(DaoUtil.pinnedDataSource(dao));
+
+            // Close failure during pipeline setup failure is attached as suppressed
+            final Stream<JtParent> brokenClose = mock(Stream.class);
+            final IllegalStateException splitErr = new IllegalStateException("split failed");
+            final RuntimeException closeErr = new RuntimeException("close failed");
+            doThrow(splitErr).when(brokenClose).split(JdbcUtil.DEFAULT_BATCH_SIZE);
+            doThrow(closeErr).when(brokenClose).close();
+            doReturn(brokenClose).when(dao).stream((Collection<String>) null, cond);
+            try (Stream<JtParent> joined = JoinTasks.streamPinned(dao, null, cond, batch -> {
+            })) {
+                final IllegalStateException thrown = assertThrows(IllegalStateException.class, joined::toList);
+                assertSame(splitErr, thrown);
+                assertEquals(List.of(closeErr), Arrays.asList(thrown.getSuppressed()));
+            }
+            assertNull(DaoUtil.pinnedDataSource(dao));
         }
+    }
+
+    @Test
+    void deleteWithNoNamesReturnsZeroWithoutInvokingExecutorOrObservers() throws SQLException {
+        final CheckedParentDao dao = mock(CheckedParentDao.class);
+        final DataSource ds = mock(DataSource.class);
+        final Executor executor = mock(Executor.class);
+        final AtomicInteger observerCalls = new AtomicInteger();
+        final JoinTasks.TransactionState txState = new JoinTasks.TransactionState(dao, ds, false);
+
+        final int deleted = DaoUtil.withJoinDeleteObserver(dao, (names, count, source) -> observerCalls.incrementAndGet(),
+                () -> JoinTasks.delete(dao, txState, List.of(), executor, name -> 1));
+
+        assertEquals(0, deleted);
+        assertEquals(0, observerCalls.get());
+        verifyNoInteractions(executor);
+    }
+
+    @Test
+    void repeatedWaitInterruptionsDuringJoinLoadRecordOnlyTheFirst() throws Exception {
+        final CheckedParentDao dao = mock(CheckedParentDao.class);
+        final DataSource ds = mock(DataSource.class);
+        when(dao.dataSource()).thenReturn(ds);
+        final Thread caller = Thread.currentThread();
+        final CountDownLatch taskStarted = new CountDownLatch(1);
+        final CountDownLatch releaseTask = new CountDownLatch(1);
+        final ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            final Future<?> interrupter = pool.submit(() -> {
+                try {
+                    awaitLatch(taskStarted);
+                    awaitWaiting(caller);
+                    caller.interrupt();
+                    awaitWaiting(caller);
+                    caller.interrupt();
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    releaseTask.countDown();
+                }
+            });
+
+            final UncheckedInterruptedException thrown = assertThrows(UncheckedInterruptedException.class,
+                    () -> JoinTasks.load(dao, List.of("orders"), pool, name -> {
+                        taskStarted.countDown();
+                        awaitLatch(releaseTask);
+                    }));
+            assertTrue(Thread.interrupted());
+            assertEquals(0, thrown.getSuppressed().length);
+            interrupter.get(10, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void isReadingParentReturnsFalseForNullDao() {
+        assertFalse(JoinTasks.isReadingParent(null));
+    }
+
+    @Test
+    void submitWithPlainSubmitterCollectsCancelledPriorFutureOnRejection() {
+        final RejectedExecutionException rejected = new RejectedExecutionException("pool full");
+        final ContinuableFuture<Void> cancelled = ContinuableFuture.run(() -> {
+        }, task -> {
+        });
+        assertTrue(cancelled.cancel(true));
+
+        final RejectedExecutionException thrown = assertThrows(RejectedExecutionException.class, () -> JoinTasks.submit(List.of("first", "second"), name -> {
+            if ("first".equals(name)) {
+                return cancelled;
+            }
+            throw rejected;
+        }));
+
+        assertSame(rejected, thrown);
+        assertEquals(1, thrown.getSuppressed().length);
+        assertTrue(thrown.getSuppressed()[0] instanceof CancellationException);
     }
 
     private static void awaitWaiting(final Thread thread) throws InterruptedException {

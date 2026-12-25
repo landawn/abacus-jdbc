@@ -134,7 +134,126 @@ class JdbcRowMappingTest extends JdbcTestSupport {
             verify(mockResultSet, never()).getObject(2);
             final Jdbc.BiRowMapper<NestedEntity> strict = Jdbc.BiRowMapper.to(NestedEntity.class, prefixes, false);
             assertThrows(IllegalArgumentException.class, () -> strict.apply(mockResultSet, labels));
+
+            // RowExtractor.forType also falls back to columnToPropNameMap -> JdbcUtil.getSubPropInfo (L1467-1468)
+            final Jdbc.RowExtractor extractor = Jdbc.RowExtractor.forType(NestedEntity.class, List.of("display"));
+            final Object[] row = new Object[1];
+            extractor.accept(mockResultSet, row);
+            assertEquals("Ada", row[0]);
         }
+    }
+
+    @Table(alias = "dup")
+    public static class DuplicateAliasChild {
+        private int id;
+
+        public int getId() {
+            return id;
+        }
+
+        public void setId(final int id) {
+            this.id = id;
+        }
+    }
+
+    public static class DeepItem {
+        private String title;
+
+        public String getTitle() {
+            return title;
+        }
+
+        public void setTitle(final String title) {
+            this.title = title;
+        }
+    }
+
+    public static class DeepDept {
+        private List<DeepItem> items;
+
+        public List<DeepItem> getItems() {
+            return items;
+        }
+
+        public void setItems(final List<DeepItem> items) {
+            this.items = items;
+        }
+    }
+
+    public static class NestedPathResolutionEntity {
+        private int id;
+        private String tag;
+        private DuplicateAliasChild firstDup;
+        private DuplicateAliasChild secondDup;
+        private DeepDept dept;
+
+        public int getId() {
+            return id;
+        }
+
+        public void setId(final int id) {
+            this.id = id;
+        }
+
+        public String getTag() {
+            return tag;
+        }
+
+        public void setTag(final String tag) {
+            this.tag = tag;
+        }
+
+        public DuplicateAliasChild getFirstDup() {
+            return firstDup;
+        }
+
+        public void setFirstDup(final DuplicateAliasChild firstDup) {
+            this.firstDup = firstDup;
+        }
+
+        public DuplicateAliasChild getSecondDup() {
+            return secondDup;
+        }
+
+        public void setSecondDup(final DuplicateAliasChild secondDup) {
+            this.secondDup = secondDup;
+        }
+
+        public DeepDept getDept() {
+            return dept;
+        }
+
+        public void setDept(final DeepDept dept) {
+            this.dept = dept;
+        }
+    }
+
+    @Test
+    void rowExtractorForTypeHandlesAmbiguousAliasesMalformedDotsPrefixesAndNestedPlurals() throws SQLException {
+        // Exercises L1396-1397 (duplicate @Table alias), L1419 (dot <= 0 & dot >= len-1),
+        // L1427 (configuredPrefixes miss & empty), L1437 (start > 0 with null & non-matching siblings),
+        // L1449 (!childType.isBean())
+        final List<String> labels = Arrays.asList(null, "id", ".leading", "dept.", "dup.id", "emptyP.id", "miss.id", "tag.sub", "dept.item.title");
+        final Map<String, String> prefixes = Map.of("emptyP", "", "alias", "dept");
+        final Jdbc.RowExtractor extractor = Jdbc.RowExtractor.forType(NestedPathResolutionEntity.class, labels, prefixes);
+
+        final ResultSet rs = mock(ResultSet.class);
+        when(rs.getObject(1)).thenReturn("n0");
+        when(rs.getInt(2)).thenReturn(42);
+        when(rs.getObject(3)).thenReturn("n2");
+        when(rs.getObject(4)).thenReturn("n3");
+        when(rs.getObject(5)).thenReturn("n4");
+        when(rs.getObject(6)).thenReturn("n5");
+        when(rs.getObject(7)).thenReturn("n6");
+        when(rs.getObject(8)).thenReturn("n7");
+        when(rs.getString(9)).thenReturn("hello");
+
+        final Object[] row = new Object[labels.size()];
+        extractor.accept(rs, row);
+
+        assertEquals(42, row[1]);
+        assertEquals("hello", row[8]);
+        verify(rs).getString(9);
     }
 
     @Test

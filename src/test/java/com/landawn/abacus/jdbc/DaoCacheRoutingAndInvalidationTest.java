@@ -1868,4 +1868,229 @@ class DaoCacheRoutingAndInvalidationTest extends TestBase {
             }
         }
     }
+
+    @Nested
+    @TestInstance(Lifecycle.PER_CLASS)
+    class KeyGenerationRoutingAndInvalidationEdgeCases {
+
+        @Table("edge_m2m_parent")
+        public static class M2mParent {
+            @Id
+            public long id;
+            public String name;
+            @JoinedBy({ "id=DaoCacheRoutingAndInvalidationTest$KeyGenerationRoutingAndInvalidationEdgeCases$M2mLink.parentId",
+                    "DaoCacheRoutingAndInvalidationTest$KeyGenerationRoutingAndInvalidationEdgeCases$M2mLink.childId=id" })
+            public List<M2mChild> children;
+            @JoinedBy("id=parentId")
+            public List<M2mOther> others;
+        }
+
+        @Table("edge_m2m_link")
+        public static class M2mLink {
+            public long parentId;
+            public long childId;
+        }
+
+        @Table("edge_m2m_child")
+        public static class M2mChild {
+            @Id
+            public long id;
+            public String label;
+        }
+
+        @Table("edge_m2m_other")
+        public static class M2mOther {
+            @Id
+            public long id;
+            public long parentId;
+        }
+
+        public interface M2mChildDao extends com.landawn.abacus.jdbc.dao.CrudDao<M2mChild, Long, M2mChildDao> {
+        }
+
+        public interface M2mLinkDao extends com.landawn.abacus.jdbc.dao.Dao<M2mLink, M2mLinkDao> {
+        }
+
+        public interface M2mOtherDao extends com.landawn.abacus.jdbc.dao.CrudDao<M2mOther, Long, M2mOtherDao> {
+        }
+
+        public interface M2mParentDao extends com.landawn.abacus.jdbc.dao.CrudDao<M2mParent, Long, M2mParentDao>,
+                com.landawn.abacus.jdbc.dao.CrudJoinEntityHelper<M2mParent, Long, M2mParentDao> {
+        }
+
+        private static final ThreadLocal<DataSource> EDGE_ROUTE = new ThreadLocal<>();
+
+        public interface RoutedEdgeDao extends com.landawn.abacus.jdbc.dao.CrudDao<M2mChild, Long, RoutedEdgeDao> {
+            @Override
+            default DataSource dataSource() {
+                return EDGE_ROUTE.get();
+            }
+
+            @com.landawn.abacus.jdbc.annotation.Query(value = "INSERT INTO edge_m2m_child ({cols}) VALUES (?, ?)", batch = true)
+            void batchInsertWithFragmentArray(@com.landawn.abacus.jdbc.annotation.SqlFragmentList("cols") String[] cols, List<Object[]> rows)
+                    throws SQLException;
+
+            @com.landawn.abacus.jdbc.annotation.Query("SELECT label FROM edge_m2m_child WHERE id IN ({ids})")
+            List<String> findLabelsByIdArray(@com.landawn.abacus.jdbc.annotation.BindList("ids") Long[] ids) throws SQLException;
+        }
+
+        @com.landawn.abacus.jdbc.annotation.RefreshCache(filter = { "batchInsert", "failingWrite" })
+        public interface CustomCacheEdgeDao extends com.landawn.abacus.jdbc.dao.NonUpdateCrudDao<M2mChild, Long, CustomCacheEdgeDao> {
+            @CacheResult(enabled = true)
+            default String zeroArgCached() {
+                return "zero";
+            }
+
+            default void failingWrite(final RuntimeException failure) {
+                throw failure;
+            }
+        }
+
+        @Test
+        void joinEntityDaoCacheKey_andCacheGenerations_andCacheUpdateKey_coverAllEqualityAndResetBranches() throws Exception {
+            final DataSource ds1 = mock(DataSource.class);
+            final DataSource ds2 = mock(DataSource.class);
+
+            final DaoImpl.JoinEntityDaoCacheKey k1 = new DaoImpl.JoinEntityDaoCacheKey(M2mChild.class, ds1, false);
+            final DaoImpl.JoinEntityDaoCacheKey k1Same = new DaoImpl.JoinEntityDaoCacheKey(M2mChild.class, ds1, false);
+            final DaoImpl.JoinEntityDaoCacheKey k1Weak = k1.weakCopy();
+            final DaoImpl.JoinEntityDaoCacheKey k1Delete = new DaoImpl.JoinEntityDaoCacheKey(M2mChild.class, ds1, true);
+            final DaoImpl.JoinEntityDaoCacheKey k2Class = new DaoImpl.JoinEntityDaoCacheKey(M2mOther.class, ds1, false);
+            final DaoImpl.JoinEntityDaoCacheKey k2Ds = new DaoImpl.JoinEntityDaoCacheKey(M2mChild.class, ds2, false);
+            final DaoImpl.JoinEntityDaoCacheKey kNullDs = new DaoImpl.JoinEntityDaoCacheKey(M2mChild.class, null, false);
+            final DaoImpl.JoinEntityDaoCacheKey kNullDsWeak = kNullDs.weakCopy();
+
+            assertEquals(k1, k1);
+            assertEquals(k1, k1Same);
+            assertEquals(k1.hashCode(), k1Same.hashCode());
+            assertEquals(k1, k1Weak);
+            assertEquals(k1Weak, k1);
+            assertEquals(k1Weak, k1Weak.weakCopy());
+            assertNotEquals(k1, "not-a-key");
+            assertNotEquals(k1, k1Delete);
+            assertNotEquals(k1, k2Class);
+            assertNotEquals(k1, k2Ds);
+            assertNotEquals(kNullDs, k1);
+            assertEquals(kNullDs, kNullDsWeak);
+
+            // Clearing the WeakTarget inside k1Weak keeps the same hash & forDelete while sameTarget returns false
+            final java.lang.reflect.Field dsField = DaoImpl.JoinEntityDaoCacheKey.class.getDeclaredField("dataSource");
+            dsField.setAccessible(true);
+            ((WeakReference<?>) dsField.get(k1Weak)).clear();
+            assertNotEquals(k1, k1Weak);
+            assertNotEquals(k1Weak, k1);
+
+            final java.lang.reflect.Field entityField = DaoImpl.JoinEntityDaoCacheKey.class.getDeclaredField("entityClass");
+            entityField.setAccessible(true);
+            ((WeakReference<?>) entityField.get(k1Weak)).clear();
+            assertNotEquals(k1, k1Weak);
+
+            // CacheGenerations null tableName & empty invalidation (L6449, L6482-6483)
+            assertEquals(0, DaoImpl.CacheGenerations.hashIgnoreCase(null));
+            final int slot = DaoImpl.CacheGenerations.slotOf("edge_table");
+            final long before = DaoImpl.CacheGenerations.current(slot);
+            DaoImpl.CacheGenerations.invalidating("");
+            assertTrue(DaoImpl.CacheGenerations.current(slot) > before);
+
+            // CacheUpdateKey equality (L6498)
+            final Jdbc.DaoCache c1 = Jdbc.DaoCache.createByMap();
+            final Jdbc.DaoCache c2 = Jdbc.DaoCache.createByMap();
+            final DaoImpl.CacheUpdateKey uk1 = new DaoImpl.CacheUpdateKey(c1, "Users");
+            final DaoImpl.CacheUpdateKey uk1Lower = new DaoImpl.CacheUpdateKey(c1, "users");
+            final DaoImpl.CacheUpdateKey ukOtherTable = new DaoImpl.CacheUpdateKey(c1, "orders");
+            final DaoImpl.CacheUpdateKey ukOtherCache = new DaoImpl.CacheUpdateKey(c2, "Users");
+            assertEquals(uk1, uk1Lower);
+            assertEquals(uk1.hashCode(), uk1Lower.hashCode());
+            assertNotEquals(uk1, "other");
+            assertNotEquals(uk1, ukOtherTable);
+            assertNotEquals(uk1, ukOtherCache);
+        }
+
+        @Test
+        @Tag("integration")
+        void routedArraySnapshotsForwardingLargeResultAndJoinDeleteTables() throws SQLException {
+            final JdbcDataSource ds = new JdbcDataSource();
+            ds.setURL("jdbc:h2:mem:routing_edge_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+            try (Connection conn = ds.getConnection();
+                 Statement st = conn.createStatement()) {
+                st.execute("CREATE TABLE edge_m2m_child (id BIGINT PRIMARY KEY, label VARCHAR(64))");
+                st.execute("CREATE TABLE edge_m2m_parent (id BIGINT PRIMARY KEY, name VARCHAR(64))");
+                st.execute("CREATE TABLE edge_m2m_link (parent_id BIGINT, child_id BIGINT)");
+                st.execute("CREATE TABLE edge_m2m_other (id BIGINT PRIMARY KEY, parent_id BIGINT)");
+            }
+
+            EDGE_ROUTE.set(ds);
+            try {
+                final RoutedEdgeDao dao = JdbcUtil.createDao(RoutedEdgeDao.class, ds);
+                dao.batchInsertWithFragmentArray(new String[] { "id", "label" }, List.of(new Object[] { 1L, "one" }, new Object[] { 2L, "two" }));
+                assertEquals(List.of("one", "two"), dao.findLabelsByIdArray(new Long[] { 1L, 2L }));
+                assertEquals(List.of(), dao.findLabelsByIdArray(null));
+
+                try (PreparedQuery pq = dao.prepareQueryForLargeResult(List.of("label"), com.landawn.abacus.query.Filters.eq("id", 1L))) {
+                    assertEquals(List.of("one"), pq.list(String.class));
+                }
+                try (NamedQuery nq = dao.prepareNamedQueryForLargeResult(List.of("label"), com.landawn.abacus.query.Filters.eq("id", 2L))) {
+                    assertEquals(List.of("two"), nq.list(String.class));
+                }
+            } finally {
+                EDGE_ROUTE.remove();
+            }
+
+            // addJoinDeleteTables (L6159-6166)
+            final M2mChildDao childDao = JdbcUtil.createDao(M2mChildDao.class, ds);
+            final M2mLinkDao linkDao = JdbcUtil.createDao(M2mLinkDao.class, ds);
+            final M2mOtherDao otherDao = JdbcUtil.createDao(M2mOtherDao.class, ds);
+            final M2mParentDao parentDao = JdbcUtil.createDao(M2mParentDao.class, ds);
+            org.junit.jupiter.api.Assertions.assertNotNull(childDao);
+            org.junit.jupiter.api.Assertions.assertNotNull(linkDao);
+            org.junit.jupiter.api.Assertions.assertNotNull(otherDao);
+
+            final M2mParent parent = new M2mParent();
+            parent.id = 10L;
+            parent.name = "p";
+            try (var scope = JdbcUtil.openDaoCacheScope()) {
+                assertEquals(0, parentDao.deleteJoinEntities(parent, List.of("others")));
+                assertThrows(IllegalArgumentException.class, () -> parentDao.deleteJoinEntities(parent, List.of("unknownJoin")));
+            }
+        }
+
+        @Test
+        @Tag("integration")
+        void customCacheZeroArgEmptyBatchWithBuiltInScopeAndSameFailureRethrow() throws SQLException {
+            final JdbcDataSource ds = new JdbcDataSource();
+            ds.setURL("jdbc:h2:mem:custom_cache_edge_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+            try (Connection conn = ds.getConnection();
+                 Statement st = conn.createStatement()) {
+                st.execute("CREATE TABLE edge_m2m_child (id BIGINT PRIMARY KEY, label VARCHAR(64))");
+            }
+
+            final Jdbc.DaoCache customCache = mock(Jdbc.DaoCache.class);
+            final CustomCacheEdgeDao dao = JdbcUtil.createDao(CustomCacheEdgeDao.class, ds, JdbcUtil.DaoCreationOptions.builder().cache(customCache).build());
+
+            // 0-arg cached method with custom DaoCache (L6126)
+            assertEquals("zero", dao.zeroArgCached());
+
+            // Empty batch write with BOTH custom DAO cache and built-in thread-local cache (L6181, L6203-6204)
+            try (var scope = JdbcUtil.openDaoCacheScope()) {
+                assertEquals(List.of(), dao.batchInsert(List.of(), 10));
+            }
+            verify(customCache, times(1)).update(anyString(), any(), any(), any(), any());
+
+            // Failing write where customCache.update rethrows the exact invocationFailure (L6214)
+            final RuntimeException boom = new IllegalStateException("same-failure");
+            doThrow(boom).when(customCache).update(anyString(), any(), any(), any(), any());
+            final RuntimeException thrown = assertThrows(IllegalStateException.class, () -> dao.failingWrite(boom));
+            assertSame(boom, thrown);
+            assertEquals(0, thrown.getSuppressed().length);
+
+            // Inside transaction where runCacheUpdateAfterCommit also sees failure or rethrows
+            final SqlTransaction tran = JdbcUtil.beginTransaction(ds);
+            try {
+                final RuntimeException thrownInTx = assertThrows(IllegalStateException.class, () -> dao.failingWrite(boom));
+                assertSame(boom, thrownInTx);
+            } finally {
+                tran.rollbackIfNotCommitted();
+            }
+        }
+    }
 }

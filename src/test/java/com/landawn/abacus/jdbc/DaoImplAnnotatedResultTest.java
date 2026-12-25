@@ -1498,4 +1498,198 @@ class DaoImplAnnotatedResultTest extends DaoImplAnnotatedQueryTestSupport {
         assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createDao(PackagePrivateMapMappedByKeyDao.class, ds));
         assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createDao(PrivateCtorMapMappedByKeyDao.class, ds));
     }
+
+    // ---- Additional query dispatch, prefix/record/generic type & fetch configuration branches ----
+
+    public record ItemRecord(long id, String name) {
+    }
+
+    public static class CyclicNode {
+        @Id
+        private long id;
+        private String name;
+        private CyclicNode parent;
+
+        public long getId() {
+            return id;
+        }
+
+        public void setId(final long id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public CyclicNode getParent() {
+            return parent;
+        }
+
+        public void setParent(final CyclicNode parent) {
+            this.parent = parent;
+        }
+    }
+
+    public interface PrefixOnNonBeanDatasetDao extends ReadOnlyDao<Object, PrefixOnNonBeanDatasetDao> {
+        @PrefixFieldMapping("a=name")
+        @Query("SELECT 1")
+        Dataset queryDataset() throws SQLException;
+    }
+
+    public interface CyclicPrefixInvalidDao extends CrudDao<CyclicNode, Long, CyclicPrefixInvalidDao> {
+        @MergedById
+        @PrefixFieldMapping("p=nonExistentProp")
+        @Query("SELECT id, name FROM cyclic_node")
+        List<CyclicNode> listNodes() throws SQLException;
+    }
+
+    public interface RecordAndFetchConfigDao extends CrudDao<ResItem, Long, RecordAndFetchConfigDao> {
+        @Query("SELECT id, name FROM res_item")
+        List<ItemRecord> listRecords() throws SQLException;
+
+        @Query("SELECT id, name FROM res_item")
+        Dataset findOnlyOneAsDataset() throws SQLException;
+
+        @Query("SELECT id, name FROM res_item")
+        com.landawn.abacus.util.stream.Stream<ResItem> findOnlyOneAsStream();
+
+        @Query("SELECT id, name FROM res_item")
+        List<ResItem> findOnlyOneAsList() throws SQLException;
+
+        @Query(value = "SELECT id, name FROM res_item", op = QueryOperation.list)
+        List<ResItem> explicitList() throws SQLException;
+
+        @Query(value = "SELECT id, name FROM res_item", op = QueryOperation.query)
+        Dataset explicitQuery() throws SQLException;
+
+        @Query("SELECT id, name FROM res_item")
+        Dataset defaultDataset() throws SQLException;
+
+        @Query("SELECT name FROM res_item WHERE id = 1")
+        u.Optional<String> queryForSingleName() throws SQLException;
+
+        @Query("SELECT name FROM res_item WHERE id = 1")
+        u.Optional<String> queryForUniqueName() throws SQLException;
+
+        @Query("SELECT id, name FROM res_item")
+        ResItem defaultBeanRow() throws SQLException;
+    }
+
+    public interface GenericUnboundBaseDao<E, TD extends GenericUnboundBaseDao<E, TD>> extends Dao<E, TD> {
+        default <X> X unboundReturnAndParam(final X input) {
+            return input;
+        }
+
+        default int zeroArgBoundDaoMethod() {
+            return 1;
+        }
+    }
+
+    public interface ConcreteGenericUnboundDao extends GenericUnboundBaseDao<ResItem, ConcreteGenericUnboundDao> {
+    }
+
+    @SuppressWarnings("rawtypes")
+    interface CallbackSignatureSamples {
+        List<String> listWithBiExtractor(Jdbc.BiResultExtractor<List<String>> extractor);
+
+        boolean existsWithBiExtractor(Jdbc.BiResultExtractor<Boolean> extractor);
+
+        String queryForSingleTitle();
+
+        String queryForUniqueTitle();
+
+        List<String> rawExtractor(Jdbc.ResultExtractor extractor);
+
+        List<String> wildcardExtractor(Jdbc.ResultExtractor<?> extractor);
+
+        List<String> parameterizedExtractor(Jdbc.ResultExtractor<List<String>> extractor);
+
+        Integer incompatibleExtractor(Jdbc.ResultExtractor<List<String>> extractor);
+
+        String rowMapperMethod(Jdbc.RowMapper<String> mapper);
+    }
+
+    @Test
+    void queryDispatchHelpers_andResultExtractorValidation_andPrefixCyclicAndFetchConfig() throws Exception {
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        final DatabaseMetaData meta = mock(DatabaseMetaData.class);
+        when(ds.getConnection()).thenReturn(conn);
+        when(conn.getMetaData()).thenReturn(meta);
+        when(meta.getDatabaseProductName()).thenReturn("H2");
+        when(meta.getDatabaseProductVersion()).thenReturn("2");
+
+        // Defensive guard in checkPrefixFieldNames for null or non-bean targetClass (L2805-2806)
+        final Method checkPrefix = DaoImpl.class.getDeclaredMethod("checkPrefixFieldNames", Map.class, Class.class, boolean.class, String.class);
+        checkPrefix.setAccessible(true);
+        assertDoesNotThrow(() -> checkPrefix.invoke(null, Map.of("a", "name"), null, false, "m"));
+        assertDoesNotThrow(() -> checkPrefix.invoke(null, Map.of("a", "name"), Object.class, false, "m"));
+
+        // Cyclic bean graph in isPropOfBean when property is missing (L2847)
+        assertThrows(IllegalArgumentException.class, () -> JdbcUtil.createDao(CyclicPrefixInvalidDao.class, ds));
+
+        // Record target class, fetchConfiguration branches, queryForSingle/Unique (L2888, L4424, L4431, L4433)
+        assertDoesNotThrow(() -> JdbcUtil.createDao(RecordAndFetchConfigDao.class, ds));
+
+        // Unbound method-level type variable in generic DAO (L2951, L3022, L3035)
+        final ConcreteGenericUnboundDao genDao = JdbcUtil.createDao(ConcreteGenericUnboundDao.class, ds);
+        assertEquals("hello", genDao.unboundReturnAndParam("hello"));
+        assertEquals(1, genDao.zeroArgBoundDaoMethod());
+
+        // Direct checks for BiResultExtractor in isListQuery / isExistsQuery, queryForSingle/Unique in isFindFirst (L1806, L1864, L1901)
+        final Method isListQuery = DaoImpl.class.getDeclaredMethod("isListQuery", Method.class, Map.class, Class.class, QueryOperation.class, String.class);
+        isListQuery.setAccessible(true);
+        assertFalse((Boolean) isListQuery.invoke(null, CallbackSignatureSamples.class.getMethod("listWithBiExtractor", Jdbc.BiResultExtractor.class), Map.of(),
+                List.class, QueryOperation.DEFAULT, "m"));
+
+        final Method isExistsQuery = DaoImpl.class.getDeclaredMethod("isExistsQuery", Method.class, Class.class, QueryOperation.class, String.class);
+        isExistsQuery.setAccessible(true);
+        assertFalse((Boolean) isExistsQuery.invoke(null, CallbackSignatureSamples.class.getMethod("existsWithBiExtractor", Jdbc.BiResultExtractor.class),
+                boolean.class, QueryOperation.DEFAULT, "m"));
+
+        final Method isFindFirst = DaoImpl.class.getDeclaredMethod("isFindFirst", Method.class, QueryOperation.class);
+        isFindFirst.setAccessible(true);
+        assertFalse((Boolean) isFindFirst.invoke(null, CallbackSignatureSamples.class.getMethod("queryForSingleTitle"), QueryOperation.DEFAULT));
+        assertFalse((Boolean) isFindFirst.invoke(null, CallbackSignatureSamples.class.getMethod("queryForUniqueTitle"), QueryOperation.DEFAULT));
+
+        // createQueryFunctionByMethod callback branches (L2340, L2506, L2509, L2512)
+        final Method createQueryFn = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, Map.class, String.class,
+                List.class, Map.class, boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
+        createQueryFn.setAccessible(true);
+
+        final Method rowMapperMethod = CallbackSignatureSamples.class.getMethod("rowMapperMethod", Jdbc.RowMapper.class);
+        assertThrows(java.lang.reflect.InvocationTargetException.class, () -> createQueryFn.invoke(null, ResItem.class, rowMapperMethod, Map.of(), "id",
+                List.of(), Map.of(), false, true, false, QueryOperation.DEFAULT, false, "m"));
+        assertThrows(java.lang.reflect.InvocationTargetException.class, () -> createQueryFn.invoke(null, ResItem.class, rowMapperMethod, Map.of(), "",
+                List.of("id"), Map.of(), false, true, false, QueryOperation.DEFAULT, false, "m"));
+        assertThrows(java.lang.reflect.InvocationTargetException.class, () -> createQueryFn.invoke(null, ResItem.class, rowMapperMethod, Map.of(), "",
+                List.of(), Map.of("a", "name"), false, true, false, QueryOperation.DEFAULT, false, "m"));
+
+        org.junit.jupiter.api.Assertions
+                .assertNotNull(createQueryFn.invoke(null, ResItem.class, CallbackSignatureSamples.class.getMethod("rawExtractor", Jdbc.ResultExtractor.class),
+                        Map.of(), "", List.of(), Map.of(), false, true, false, QueryOperation.query, false, "m"));
+        org.junit.jupiter.api.Assertions.assertNotNull(
+                createQueryFn.invoke(null, ResItem.class, CallbackSignatureSamples.class.getMethod("wildcardExtractor", Jdbc.ResultExtractor.class), Map.of(),
+                        "", List.of(), Map.of(), false, true, false, QueryOperation.query, false, "m"));
+        org.junit.jupiter.api.Assertions.assertNotNull(
+                createQueryFn.invoke(null, ResItem.class, CallbackSignatureSamples.class.getMethod("parameterizedExtractor", Jdbc.ResultExtractor.class),
+                        Map.of(), "", List.of(), Map.of(), false, true, false, QueryOperation.query, false, "m"));
+        final var incompat = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                () -> createQueryFn.invoke(null, ResItem.class, CallbackSignatureSamples.class.getMethod("incompatibleExtractor", Jdbc.ResultExtractor.class),
+                        Map.of(), "", List.of(), Map.of(), false, true, false, QueryOperation.query, false, "m"));
+        assertInstanceOf(UnsupportedOperationException.class, incompat.getCause());
+
+        // isConcretePrefixTargetBean (L8976)
+        final Method isConcrete = DaoImpl.class.getDeclaredMethod("isConcretePrefixTargetBean", Class.class, Class.class);
+        isConcrete.setAccessible(true);
+        assertFalse((Boolean) isConcrete.invoke(null, List.class, ResItem.class));
+        assertFalse((Boolean) isConcrete.invoke(null, CharSequence.class, ResItem.class));
+        assertFalse((Boolean) isConcrete.invoke(null, Object.class, ResItem.class));
+        assertTrue((Boolean) isConcrete.invoke(null, ResItem.class, ResItem.class));
+    }
 }

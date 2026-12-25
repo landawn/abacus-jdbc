@@ -469,6 +469,112 @@ class DaoSqlLiteralsTest extends TestBase {
         assertEquals("SELECT ", result.toString());
     }
 
+    // ---- Additional literal scanner & rewrite branch coverage ----
+
+    @Test
+    void unicodeEscapeValidationAndBoundariesCoverMalformedAndValidCases() {
+        // Identifier character immediately before U& prevents it from being treated as a Unicode string prefix.
+        assertEquals("xU&E'a\\\\'", render(DaoSqlLiterals.stringChain("xU&'a\\'", 3, false, SqlCommentStyle.H2, -1), "xU&'a\\'", LiteralContext.PREDICATE));
+        assertEquals("x = aU&E'a\\\\'", postgres("x = aU&'a\\'", SqlCommentStyle.NESTED_BLOCKS, false));
+
+        // UESCAPE followed by EOF or a non-quote token does not form an escape clause (default '\' escape still applies).
+        assertEquals("x = U&'a\\' UESCAPE   ", h2("x = U&'a\\' UESCAPE   "));
+        assertEquals("x = U&'a\\' UESCAPE 123", h2("x = U&'a\\' UESCAPE 123"));
+        assertEquals("x = U&'a\\' UESCAPE   ", postgres("x = U&'a\\' UESCAPE   ", SqlCommentStyle.NESTED_BLOCKS, false));
+        assertEquals("x = U&'a\\' UESCAPE 123", postgres("x = U&'a\\' UESCAPE 123", SqlCommentStyle.NESTED_BLOCKS, false));
+
+        // HSQLDB plain string followed by UESCAPE without a quote is still rewritten (only UESCAPE '...' is rejected).
+        assertEquals("x = u&'a\\\\' UESCAPE 1", hsqldb("x = 'a\\' UESCAPE 1", false));
+
+        // Short/unclosed/multi-char/invalid-char UESCAPE literals leave the chain untouched (null).
+        for (final String sql : new String[] { "x = U&'a\\' UESCAPE '", "x = U&'a\\' UESCAPE 'ab'", "x = U&'a\\' UESCAPE '''", "x = U&'a\\' UESCAPE '5'",
+                "x = U&'a\\' UESCAPE 'F'", "x = U&'a\\' UESCAPE '\uD800'" }) {
+            assertNull(h2(sql), "H2: " + sql);
+            assertNull(postgres(sql, SqlCommentStyle.NESTED_BLOCKS, false), "PG: " + sql);
+        }
+
+        // Valid non-hex letter escape characters above 'F' and 'f' are accepted.
+        assertEquals("x = U&'aG005C' UESCAPE 'G'", h2("x = U&'a\\' UESCAPE 'G'"));
+        assertEquals("x = U&'ag005C' UESCAPE 'g'", h2("x = U&'a\\' UESCAPE 'g'"));
+
+        // Bare alias starting with '_', and bare alias after U& string without UESCAPE clause.
+        final StringChain underscoreAlias = DaoSqlLiterals.stringChain("'path\\' _col", 0, true, SqlCommentStyle.HSQLDB, -1);
+        assertNotNull(underscoreAlias);
+        assertEquals("_col", underscoreAlias.alias());
+
+        final StringChain unicodeAlias = DaoSqlLiterals.stringChain("U&'path\\' myalias", 2, true, SqlCommentStyle.HSQLDB, -1);
+        assertNotNull(unicodeAlias);
+        assertEquals("myalias", unicodeAlias.alias());
+
+        // Character-set introducer (both unqualified and schema-qualified) terminating at EOF without a following literal.
+        assertNull(chain("x = _UTF16", SqlCommentStyle.HSQLDB));
+        assertNull(chain("x = _PUBLIC.UTF8", SqlCommentStyle.HSQLDB));
+
+        // HSQLDB whitespace rejects control characters below '\t'.
+        assertFalse(DaoSqlLiterals.isSqlWhitespace('\u0008', SqlCommentStyle.HSQLDB));
+    }
+
+    @Test
+    void postgresqlAndCockroachDbContinuationHandlesFormFeedVerticalTabMinusCommentsAndEof() {
+        final SqlCommentStyle pg = SqlCommentStyle.NESTED_BLOCKS;
+        final SqlCommentStyle cockroach = SqlCommentStyle.COCKROACHDB;
+
+        // Form feed and vertical tab in PostgreSQL vs vertical tab rejection in CockroachDB.
+        assertEquals("x = 'a\\b'", postgres("x = 'a\\'\n\f'b'", pg, false));
+        assertEquals("x = 'a\\b'", postgres("x = 'a\\'\n\u000B'b'", pg, false));
+        assertEquals("x = E'a\\\\'\n\u000B'b'", postgres("x = 'a\\'\n\u000B'b'", cockroach, false));
+
+        // Single '-' (not '--'), line comment reaching EOF, line comment terminated by '\r', trailing newline at EOF, and newline before non-quote.
+        assertEquals("x = E'a\\\\' - 1", postgres("x = 'a\\' - 1", pg, false));
+        assertEquals("x = E'a\\\\' -- eof", postgres("x = 'a\\' -- eof", pg, false));
+        assertEquals("x = 'a\\b'", postgres("x = 'a\\' -- c\r'b'", pg, false));
+        assertEquals("x = E'a\\\\'\n", postgres("x = 'a\\'\n", pg, false));
+        assertEquals("x = E'a\\\\'\nAND y = 1", postgres("x = 'a\\'\nAND y = 1", pg, false));
+    }
+
+    @Test
+    void sqliteFromListTrackingTrailingPatternsAndPrecedesStringVariants() {
+        // Comma before FROM (from == null), comma in FROM (from.get(0) == true), comma after WHERE (from.get(0) == false), and JOIN.
+        final DaoSqlLiterals.Sqlite sqlite = new DaoSqlLiterals.Sqlite(false);
+        sqlite.token(',', null, 0);
+        final StringBuilder beforeFrom = new StringBuilder("SELECT a, ");
+        sqlite.appendTo(beforeFrom, "SELECT a, 'v\\'", 10, 13, 8, 9);
+        assertEquals("SELECT a, REPLACE('v\\\\', '\\\\', CHAR(92))", beforeFrom.toString());
+
+        sqlite.token('F', "FROM", 0);
+        sqlite.token(',', null, 0);
+        final StringBuilder inFrom = new StringBuilder("FROM t1, ");
+        sqlite.appendTo(inFrom, "FROM t1, 't2\\'", 9, 13, 7, 8);
+        assertEquals("FROM t1, [t2\\]", inFrom.toString());
+
+        sqlite.token('W', "WHERE", 0);
+        sqlite.token(',', null, 0);
+        final StringBuilder afterWhere = new StringBuilder("WHERE a = ");
+        sqlite.appendTo(afterWhere, "WHERE a = 'v\\'", 10, 13, 8, 9);
+        assertEquals("WHERE a = REPLACE('v\\\\', '\\\\', CHAR(92))", afterWhere.toString());
+
+        sqlite.token('J', "JOIN", 0);
+        final StringBuilder afterJoin = new StringBuilder("JOIN ");
+        sqlite.appendTo(afterJoin, "JOIN 't3\\'", 5, 9, 0, 4);
+        assertEquals("JOIN [t3\\]", afterJoin.toString());
+
+        // sqliteTrailingPattern: doubled apostrophe followed by whitespace, by marker chars (":?#/-;"), or by safe text.
+        final DaoSqlLiterals.Sqlite patternSqlite = new DaoSqlLiterals.Sqlite(false);
+        final String safePattern = "a LIKE 'x''y\\'";
+        assertFalse(patternSqlite.needsRewrite(safePattern, safePattern.indexOf('\''), safePattern.lastIndexOf('\''), "LIKE"));
+
+        final String spacePattern = "a LIKE 'x'' y\\'";
+        assertTrue(patternSqlite.needsRewrite(spacePattern, spacePattern.indexOf('\''), spacePattern.lastIndexOf('\''), "LIKE"));
+
+        final String colonPattern = "a LIKE 'x'':p\\'";
+        assertTrue(patternSqlite.needsRewrite(colonPattern, colonPattern.indexOf('\''), colonPattern.lastIndexOf('\''), "LIKE"));
+
+        // precedesString: uppercase NQ, mixed nQ/Nq, and lowercase n'.
+        for (final String following : new String[] { " NQ'[y]'", " nQ'[y]'", " Nq'[y]'", " n'y'" }) {
+            assertTrue(DaoSqlLiterals.precedesString("$$x$$" + following, 5, SqlCommentStyle.NESTED_BLOCKS, -1), following);
+        }
+    }
+
     // ---- DAO proxy dialect rewrites ----
 
     /**

@@ -1028,5 +1028,101 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
             assertEquals("UPDATE records SET a = {fn CONCAT('x', 'y')}, b = 2",
                     convert(product, "INSERT INTO records(a, b) VALUES ({fn CONCAT('x', 'y')}, 2)", null));
         }
+
+        @Test
+        void sqliteNonAsciiNonWhitespaceInTargetAndDelimitedTableNames() throws SQLException {
+            // Non-ASCII non-whitespace in SQLite target passes the non-ASCII space check and is rejected as non-simple identifier.
+            assertThrows(IllegalArgumentException.class, () -> convert("SQLite", "INSERT INTO caf\u00E9 (id) VALUES (1)", null));
+            // Delimited table names containing '(' are skipped by findColumnListOpeningParenthesis before table-name validation.
+            assertThrows(IllegalArgumentException.class, () -> convert("PostgreSQL", "INSERT INTO \"a(b)\" (id) VALUES (1)", null));
+            assertThrows(IllegalArgumentException.class, () -> convert("MySQL", "INSERT INTO `a(b)` (id) VALUES (1)", null));
+            assertThrows(IllegalArgumentException.class, () -> convert("Microsoft SQL Server", "INSERT INTO [a(b)] (id) VALUES (1)", null));
+        }
+
+        @Test
+        void mayHaveEscapedEStringChecksBackslashQuoteAndEPrefix() {
+            assertFalse(JdbcCodeGenerationUtil.mayHaveEscapedEString("SELECT 'plain'"));
+            assertFalse(JdbcCodeGenerationUtil.mayHaveEscapedEString("SELECT 'a\\'b'"));
+            assertTrue(JdbcCodeGenerationUtil.mayHaveEscapedEString("SELECT E'a\\'b'"));
+            assertTrue(JdbcCodeGenerationUtil.mayHaveEscapedEString("SELECT e'a\\'b'"));
+        }
+
+        @Test
+        void hsqlMultipleLineCommentsAndCrLfWithCarriageReturnInWhere() throws SQLException {
+            // Line comment terminated by \r\n (not bare \n) when WHERE has \r.
+            assertEquals("UPDATE records SET a = 1 -- note\r\n WHERE id = 1\r",
+                    convert("HSQL Database Engine", "INSERT INTO records(a) VALUES (1 -- note\r\n)", "id = 1\r"));
+            // Two bare-\n line comments in the same value expression reuse the rewritten StringBuilder.
+            assertEquals("UPDATE records SET a = 1 -- c1\r\n + 2 -- c2\r\n WHERE id = 1\r",
+                    convert("HSQL Database Engine", "INSERT INTO records(a) VALUES (1 -- c1\n + 2 -- c2\n)", "id = 1\r"));
+        }
+
+        @Test
+        void dollarAtEndOfSqlThrowsUnclosedParenthesis() throws SQLException {
+            assertThrows(IllegalArgumentException.class, () -> convert("PostgreSQL", "INSERT INTO records(a) VALUES ($", null));
+        }
+
+        @Test
+        void arrayExpressionSubscriptAndBalancedBodyEdgeCases() {
+            // All valid subscript receiver endings: ')', ']', '"', '`', and '#{...}'.
+            assertTrue(JdbcCodeGenerationUtil.startsArrayExpression("f()[0]", 3, 0, 3, SqlCommentStyle.NESTED_BLOCKS, false, -1, DollarQuoteMode.FULL));
+            assertTrue(JdbcCodeGenerationUtil.startsArrayExpression("a[0][1]", 4, 0, 4, SqlCommentStyle.NESTED_BLOCKS, false, -1, DollarQuoteMode.FULL));
+            assertTrue(JdbcCodeGenerationUtil.startsArrayExpression("\"a\"[0]", 3, 0, 3, SqlCommentStyle.NESTED_BLOCKS, false, -1, DollarQuoteMode.FULL));
+            assertTrue(JdbcCodeGenerationUtil.startsArrayExpression("`a`[0]", 3, 0, 3, SqlCommentStyle.NESTED_BLOCKS, false, -1, DollarQuoteMode.FULL));
+            assertTrue(JdbcCodeGenerationUtil.startsArrayExpression("#{arr}[0]", 6, 0, 6, SqlCommentStyle.NESTED_BLOCKS, false, -1, DollarQuoteMode.FULL));
+            // '}' that does not begin with '#{' is not a valid array subscript receiver.
+            assertFalse(JdbcCodeGenerationUtil.startsArrayExpression("{1}[0]", 3, 0, 3, SqlCommentStyle.NESTED_BLOCKS, false, -1, DollarQuoteMode.FULL));
+            // '#' not followed by '{' inside array body.
+            assertTrue(JdbcCodeGenerationUtil.startsArrayExpression("arr[a # b]", 3, 0, 3, SqlCommentStyle.NESTED_BLOCKS, false, -1, DollarQuoteMode.FULL));
+            // Unterminated Oracle q-literal inside inferred subscript fails balance check.
+            assertFalse(JdbcCodeGenerationUtil.startsArrayExpression("arr[q'[unclosed]", 3, 0, 3, SqlCommentStyle.ORACLE, false, -1, DollarQuoteMode.NONE));
+        }
+
+        @Test
+        void dollarQuoteModeAndSkipDollarQuotedStringEdgeCases() {
+            assertEquals(DollarQuoteMode.FULL, DollarQuoteMode.of(null));
+            assertEquals(DollarQuoteMode.FULL, DollarQuoteMode.of(new ProductInfo("PostgreSQL", "16")));
+            assertEquals(DollarQuoteMode.FULL, DollarQuoteMode.of(new ProductInfo("DuckDB", "1.0")));
+            assertEquals(DollarQuoteMode.FULL, DollarQuoteMode.of(new ProductInfo("CockroachDB", "23")));
+            assertEquals(DollarQuoteMode.UNTAGGED_ONLY, DollarQuoteMode.of(new ProductInfo("H2", "2.2")));
+            assertEquals(DollarQuoteMode.UNTAGGED_ONLY, DollarQuoteMode.of(new ProductInfo("Snowflake", "8")));
+            assertEquals(DollarQuoteMode.NONE, DollarQuoteMode.of(new ProductInfo("MySQL", "8.0")));
+
+            assertEquals(0, JdbcCodeGenerationUtil.skipDollarQuotedString("$$x$$", 0, DollarQuoteMode.NONE, SqlCommentStyle.MYSQL));
+            assertEquals(5, JdbcCodeGenerationUtil.skipDollarQuotedString("$$x$$", 0, DollarQuoteMode.UNTAGGED_ONLY, SqlCommentStyle.H2));
+            assertEquals(0, JdbcCodeGenerationUtil.skipDollarQuotedString("$", 0, DollarQuoteMode.FULL, SqlCommentStyle.NESTED_BLOCKS));
+            assertEquals(1, JdbcCodeGenerationUtil.skipDollarQuotedString("$$$x$$", 1, DollarQuoteMode.FULL, SqlCommentStyle.NESTED_BLOCKS));
+            assertEquals(1, JdbcCodeGenerationUtil.skipDollarQuotedString("a$$x$$", 1, DollarQuoteMode.FULL, SqlCommentStyle.NESTED_BLOCKS));
+            assertEquals(6, JdbcCodeGenerationUtil.skipDollarQuotedString(" $$x$$", 1, DollarQuoteMode.FULL, SqlCommentStyle.NESTED_BLOCKS));
+            assertEquals(1, JdbcCodeGenerationUtil.skipDollarQuotedString("a$$x$$", 1, DollarQuoteMode.UNTAGGED_ONLY, SqlCommentStyle.H2));
+            assertEquals(6, JdbcCodeGenerationUtil.skipDollarQuotedString(" $$x$$", 1, DollarQuoteMode.UNTAGGED_ONLY, SqlCommentStyle.H2));
+        }
+
+        @Test
+        void skipSqliteParameterEdgeCases() {
+            assertEquals(0, JdbcCodeGenerationUtil.skipSqliteParameter("#", 0));
+            assertEquals(0, JdbcCodeGenerationUtil.skipSqliteParameter("#/", 0));
+            assertEquals(0, JdbcCodeGenerationUtil.skipSqliteParameter("#5", 0));
+            assertEquals(2, JdbcCodeGenerationUtil.skipSqliteParameter("#a", 0));
+            assertEquals(2, JdbcCodeGenerationUtil.skipSqliteParameter(":a:b", 0));
+            assertEquals(5, JdbcCodeGenerationUtil.skipSqliteParameter(":a::b", 0));
+            assertEquals(0, JdbcCodeGenerationUtil.skipSqliteParameter("$a(unclosed", 0));
+            assertEquals(0, JdbcCodeGenerationUtil.skipSqliteParameter("$a(x y)", 0));
+            assertEquals(0, JdbcCodeGenerationUtil.skipSqliteParameter("$a(x\ty)", 0));
+            assertEquals(7, JdbcCodeGenerationUtil.skipSqliteParameter("$a(x\u0001y)", 0));
+            assertEquals(7, JdbcCodeGenerationUtil.skipSqliteParameter("$a(x\u000Ey)", 0));
+        }
+
+        @Test
+        void sqlCommentStyleOfNullAndHashParameterEdgeCases() {
+            assertEquals(SqlCommentStyle.FLAT_BLOCKS, SqlCommentStyle.of(null));
+            assertFalse(JdbcCodeGenerationUtil.startsSqlComment("#{  ", 0, SqlCommentStyle.MYSQL));
+            assertTrue(JdbcCodeGenerationUtil.startsSqlComment("#{  }", 0, SqlCommentStyle.MYSQL));
+
+            assertEquals(5, JdbcCodeGenerationUtil.findHashParameterEnd("#{a#b}", 0));
+            assertEquals(7, JdbcCodeGenerationUtil.findHashParameterEnd("#{a'b'c}", 0));
+            assertEquals(7, JdbcCodeGenerationUtil.findHashParameterEnd("#{a\"b\"c}", 0));
+            assertEquals(7, JdbcCodeGenerationUtil.findHashParameterEnd("#{a`b`c}", 0));
+        }
     }
 }

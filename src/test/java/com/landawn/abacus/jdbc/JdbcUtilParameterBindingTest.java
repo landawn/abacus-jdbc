@@ -1087,4 +1087,25 @@ class JdbcUtilParameterBindingTest extends JdbcUtilTestSupport {
             // read-only for the test
         }
     }
+
+    @Test
+    void setParameters_collectionCapturesBuiltInHolderAndSkipsUnwrapWhenCustomTypeConfigured() throws SQLException {
+        final ParsedSql parsedSql = JdbcUtil.parseSql("INSERT INTO t (a, b) VALUES (?, ?)");
+        final com.landawn.abacus.util.Holder<String> builtIn = com.landawn.abacus.util.Holder.of("alpha");
+        final java.util.LinkedList<Object> params = new java.util.LinkedList<>(List.of(builtIn, "gamma"));
+
+        JdbcUtil.setParameters(parsedSql, mockPreparedStatement, new Object[] { params });
+
+        verify(mockPreparedStatement).setString(1, "alpha");
+        verify(mockPreparedStatement).setString(2, "gamma");
+
+        // When Jdbc.needsHolderUnwrap returns false for a Holder (e.g., custom registered Type), captureCollectionParameter keeps it as-is.
+        final java.sql.PreparedStatement stmt2 = mock(java.sql.PreparedStatement.class);
+        final com.landawn.abacus.util.Holder<String> custom = com.landawn.abacus.util.Holder.of("beta");
+        try (org.mockito.MockedStatic<Jdbc> jdbcMock = org.mockito.Mockito.mockStatic(Jdbc.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+            jdbcMock.when(() -> Jdbc.needsHolderUnwrap(org.mockito.ArgumentMatchers.same(custom), any())).thenReturn(false);
+            JdbcUtil.setParameters(parsedSql, stmt2, new Object[] { new java.util.LinkedList<>(List.of(custom, "delta")) });
+        }
+        verify(stmt2).setString(2, "delta");
+    }
 }

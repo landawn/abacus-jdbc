@@ -528,6 +528,18 @@ class JdbcParameterBindingTest extends JdbcTestSupport {
         verifyNoInteractions(statement);
     }
 
+    @Test
+    void xmlCalendarBelowMinTimestampMillisIsRejectedWithoutYearWrap() throws Exception {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final GregorianCalendar calendar = new GregorianCalendar(java.util.TimeZone.getTimeZone("UTC"));
+        calendar.setGregorianChange(new java.util.Date(Long.MIN_VALUE));
+        calendar.setTimeInMillis(Jdbc.MIN_TIMESTAMP_MILLIS - 1);
+        final XMLGregorianCalendar value = DatatypeFactory.newInstance().newXMLGregorianCalendar(calendar);
+
+        assertThrows(IllegalArgumentException.class, () -> Jdbc.setTypedParameter(statement, 1, Type.of(XMLGregorianCalendar.class), value));
+        verifyNoInteractions(statement);
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = { true, false })
     void iteratorBatchesRejectOverflowAndCloseOnFailure(final boolean typed) throws SQLException {

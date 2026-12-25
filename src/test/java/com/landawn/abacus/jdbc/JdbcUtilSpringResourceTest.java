@@ -1292,4 +1292,592 @@ class JdbcUtilSpringResourceTest {
             }
         }
     }
+
+    // ---- Additional Spring Resource, Binding, RollbackActions & Suspension Branch Coverage ----
+
+    interface InfrastructureDataSource extends DataSource, InfrastructureProxy {
+    }
+
+    private static ConnectionHolder activeConnectionHolder(final Connection conn) {
+        return new ConnectionHolder(conn) {
+            {
+                setTransactionActive(true);
+            }
+        };
+    }
+
+    private static ConnectionHolder activeConnectionHolder(final ConnectionHandle handle) {
+        return new ConnectionHolder(handle) {
+            {
+                setTransactionActive(true);
+            }
+        };
+    }
+
+    @Test
+    void releaseConnectionAndUnboundParticipatingConnection_coverNullAndProxyBranches() throws SQLException {
+        final Connection conn1 = mock(Connection.class);
+        JdbcUtil.releaseConnection(conn1, null);
+        verify(conn1).close();
+
+        final Connection conn2 = mock(Connection.class);
+        final DataSource ds = mock(DataSource.class);
+        JdbcUtil.runIgnoringSpringTransaction(() -> JdbcUtil.releaseConnection(conn2, ds));
+        verify(conn2).close();
+
+        final ConnectionHolder holder = new ConnectionHolder(mock(Connection.class));
+        holder.requested();
+        final TransactionAwareDataSourceProxy proxy = new TransactionAwareDataSourceProxy(ds);
+        // Proxied DataSource: unwrapSpringDataSource(proxy) != proxy -> does not release holder directly.
+        JdbcUtil.releaseUnboundParticipatingConnection(proxy, holder);
+        assertTrue(holder.isOpen());
+        // Plain DataSource: unwrapSpringDataSource(ds) == ds -> releases holder request.
+        JdbcUtil.releaseUnboundParticipatingConnection(ds, holder);
+        assertFalse(holder.isOpen());
+    }
+
+    @Test
+    void detachAbortedSpringConnection_handlesSelfProxyCycleProxyAndNonConnectionProxy() {
+        // 1. Self-referencing proxy (target == source).
+        final TransactionAwareDataSourceProxy selfProxy = new TransactionAwareDataSourceProxy();
+        selfProxy.setTargetDataSource(selfProxy);
+        JdbcUtil.detachAbortedSpringConnection(mock(ConnectionProxy.class), selfProxy);
+
+        // 2. Cyclic proxy chain with ConnectionProxy (visited.put(source, TRUE) != null stops loop).
+        final TransactionAwareDataSourceProxy proxyA = mock(TransactionAwareDataSourceProxy.class);
+        final TransactionAwareDataSourceProxy proxyB = new TransactionAwareDataSourceProxy(proxyA);
+        when(proxyA.getTargetDataSource()).thenReturn(proxyB);
+        final ConnectionProxy connProxyA = mock(ConnectionProxy.class);
+        final ConnectionProxy connProxyB = mock(ConnectionProxy.class);
+        when(connProxyA.getTargetConnection()).thenReturn(connProxyB);
+        when(connProxyB.getTargetConnection()).thenReturn(connProxyA);
+        JdbcUtil.detachAbortedSpringConnection(connProxyA, proxyA);
+
+        // 3. Non-ConnectionProxy connection through a proxy (targetConn == null -> loop exits on current == null).
+        final DataSource targetDs = mock(DataSource.class);
+        final TransactionAwareDataSourceProxy plainProxy = new TransactionAwareDataSourceProxy(targetDs);
+        JdbcUtil.detachAbortedSpringConnection(mock(Connection.class), plainProxy);
+    }
+
+    @Test
+    void createCloseHandler_coversNullArgsDiagnosticFailureAndTargetResourceEdgeCases() throws SQLException {
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        JdbcUtil.createCloseHandler(null, ds).run();
+        JdbcUtil.createCloseHandler(conn, null).run();
+        verify(conn).close();
+
+        // getSpringTargetResources: self-referencing proxy (target == ds), cycle (resources.containsKey), and LinkageError.
+        final Connection springConn = mock(Connection.class);
+        final TransactionAwareDataSourceProxy selfProxy = new TransactionAwareDataSourceProxy();
+        selfProxy.setTargetDataSource(selfProxy);
+        try (MockedStatic<DataSourceUtils> utils = mockStatic(DataSourceUtils.class)) {
+            utils.when(() -> DataSourceUtils.isConnectionTransactional(springConn, selfProxy)).thenReturn(true);
+            assertNotNull(JdbcUtil.createCloseHandler(springConn, selfProxy));
+
+            final TransactionAwareDataSourceProxy cycleB = mock(TransactionAwareDataSourceProxy.class);
+            final TransactionAwareDataSourceProxy cycleA = new TransactionAwareDataSourceProxy(cycleB);
+            when(cycleB.getTargetDataSource()).thenReturn(cycleB);
+            utils.when(() -> DataSourceUtils.isConnectionTransactional(springConn, cycleA)).thenReturn(true);
+            assertNotNull(JdbcUtil.createCloseHandler(springConn, cycleA));
+
+            final TransactionAwareDataSourceProxy linkageProxy = mock(TransactionAwareDataSourceProxy.class);
+            when(linkageProxy.getTargetDataSource()).thenThrow(new LinkageError("partial spring"));
+            utils.when(() -> DataSourceUtils.isConnectionTransactional(springConn, linkageProxy)).thenReturn(true);
+            assertNotNull(JdbcUtil.createCloseHandler(springConn, linkageProxy));
+
+            // Diagnostic error from releaseSpringManagedConnection when DataSourceUtils throws LinkageError,
+            // conn.close() throws SQLException, and logger fails with AssertionError.
+            final Connection failingConn = mock(Connection.class);
+            doThrow(new SQLException("close failed")).when(failingConn).close();
+            utils.when(() -> DataSourceUtils.isConnectionTransactional(failingConn, ds)).thenReturn(true);
+            utils.when(() -> DataSourceUtils.releaseConnection(failingConn, ds)).thenThrow(new LinkageError("release link"));
+            final Runnable closeHandler = JdbcUtil.createCloseHandler(failingConn, ds);
+            final AssertionError logFailure = new AssertionError("appender failed");
+            FailingLogAppender.withLoggerThrowingErrorOn(JdbcUtil.class, "Failed to close Connection", new AtomicInteger(), () -> logFailure,
+                    () -> assertSame(logFailure, assertThrows(AssertionError.class, closeHandler::run)));
+        }
+    }
+
+    @Test
+    void springAutoCommitEnabledCompletingAndInfrastructureProxyUnwrap() throws SQLException {
+        final DataSource ds = mock(DataSource.class);
+        final Connection boundConn = mock(Connection.class);
+        when(boundConn.getAutoCommit()).thenReturn(true);
+        final Connection ownConn = mock(Connection.class);
+        when(ownConn.getAutoCommit()).thenReturn(true);
+        when(ds.getConnection()).thenReturn(ownConn);
+
+        final ConnectionHolder activeHolder = activeConnectionHolder(boundConn);
+        final var trackedOwner = SpringTransactionOwners.began(new Object(), activeHolder, () -> false, "auto-commit-on");
+        final DataSource untrackedDs = mock(DataSource.class);
+        final Connection untrackedConn = mock(Connection.class);
+        when(untrackedConn.getAutoCommit()).thenReturn(false);
+        final ConnectionHolder untrackedHolder = activeConnectionHolder(untrackedConn);
+
+        TransactionSynchronizationManager.bindResource(ds, activeHolder);
+        TransactionSynchronizationManager.bindResource(untrackedDs, untrackedHolder);
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            // Auto-commit enabled on bound holder => not participating; begins local transaction on own connection.
+            assertFalse(JdbcUtil.isInTransaction(ds));
+            try (SqlTransaction tx = JdbcUtil.beginTransaction(ds)) {
+                assertTrue(JdbcUtil.isInTransaction(ds));
+                tx.rollback();
+            }
+
+            // isSpringTransactionCompleting (via untracked holder) when synchronization is active with no SpringRollbackActions,
+            // then with non-completing SpringRollbackActions, then completing.
+            assertTrue(JdbcUtil.isInTransaction(untrackedDs));
+            final var actions = JdbcUtil.SpringRollbackActions.registerFirst(null);
+            assertNotNull(actions);
+            assertTrue(JdbcUtil.isInTransaction(untrackedDs));
+            actions.afterCommit();
+            assertFalse(JdbcUtil.isInTransaction(untrackedDs));
+        } finally {
+            trackedOwner.completed();
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.clearSynchronization();
+            }
+            TransactionSynchronizationManager.unbindResourceIfPossible(ds);
+            TransactionSynchronizationManager.unbindResourceIfPossible(untrackedDs);
+        }
+
+        // unwrapSpringDataSource with TransactionAwareDataSourceProxy wrapping an InfrastructureProxy.
+        final DataSource leaf = mock(DataSource.class);
+        final InfrastructureDataSource alias = mock(InfrastructureDataSource.class);
+        when(alias.getWrappedObject()).thenReturn(leaf);
+        final TransactionAwareDataSourceProxy outer = new TransactionAwareDataSourceProxy(alias);
+        assertSame(alias, JdbcUtil.dataSourceOutsideSpringTransaction(outer));
+    }
+
+    @Test
+    void springRollbackActions_registerFirstOrderWatchMultipleHoldersAndCompletionChecks() {
+        final DataSource ds1 = mock(DataSource.class);
+        final DataSource ds2 = mock(DataSource.class);
+        final ConnectionHolder holder1 = activeConnectionHolder(mock(Connection.class));
+        final ConnectionHolder holder2 = new ConnectionHolder(mock(Connection.class));
+
+        final ConnectionHandle customHandle = mock(ConnectionHandle.class);
+        final ConnectionHolder ormHolder = activeConnectionHolder(customHandle);
+
+        TransactionSynchronizationManager.initSynchronization();
+        TransactionSynchronizationManager.bindResource(ds1, holder1);
+        TransactionSynchronizationManager.bindResource(ds2, holder2);
+        try {
+            // Pre-install another synchronization BEFORE SpringRollbackActions so registerFirst must reorder and skip actions.
+            final TransactionSynchronization otherSync = new TransactionSynchronization() {
+            };
+            TransactionSynchronizationManager.registerSynchronization(otherSync);
+            assertTrue(JdbcUtil.registerSpringRollbackAction(ds1, () -> {
+            }));
+            final var first = JdbcUtil.SpringRollbackActions.registerFirst(null);
+            assertSame(first, TransactionSynchronizationManager.getSynchronizations().getFirst());
+            assertEquals(2, TransactionSynchronizationManager.getSynchronizations().size());
+
+            // watchCompletion on ds1 then ds2 exercises watching != null && !watchedHolders.contains(holder2).
+            JdbcUtil.SpringRollbackActions.watchCompletion(ds1);
+            JdbcUtil.SpringRollbackActions.watchCompletion(ds2);
+            JdbcUtil.SpringRollbackActions.watchCompletion(ds2);
+
+            // springResourceRecordingCompletion and hasSpringTransactionCompleted branches.
+            assertSame(holder1, JdbcUtil.springResourceRecordingCompletion(ds1));
+            assertNull(JdbcUtil.springResourceRecordingCompletion(ds2)); // not transaction-active
+            assertNull(JdbcUtil.springResourceRecordingCompletion(mock(DataSource.class))); // unbound
+
+            assertFalse(JdbcUtil.hasSpringTransactionCompleted("not-a-holder"));
+            assertFalse(JdbcUtil.hasSpringTransactionCompleted(ormHolder));
+            assertFalse(JdbcUtil.hasSpringTransactionCompleted(holder1));
+            assertTrue(JdbcUtil.hasSpringTransactionCompleted(holder2));
+
+            // canMarkRollbackOnly with non-ConnectionHolder returns true.
+            assertTrue(JdbcUtil.SpringRollbackActions.canMarkRollbackOnly(ds1, "not-a-holder"));
+        } finally {
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.clearSynchronization();
+            }
+            TransactionSynchronizationManager.unbindResourceIfPossible(ds1);
+            TransactionSynchronizationManager.unbindResourceIfPossible(ds2);
+        }
+    }
+
+    @Test
+    void springRollbackActions_markUnboundNullKeyAndTrackedUnsynchronizedOwner() {
+        final DataSource ds = mock(DataSource.class);
+        final ConnectionHolder activeHolder = activeConnectionHolder(mock(Connection.class));
+
+        // dataSourceKey == null skips rollback action execution after marking holder rollback-only.
+        assertNull(JdbcUtil.markUnboundSpringTransactionRollbackOnly(null, activeHolder));
+        assertTrue(activeHolder.isRollbackOnly());
+
+        // Untracked active holder (owner == null) with non-null dataSourceKey.
+        final ConnectionHolder untracked = activeConnectionHolder(mock(Connection.class));
+        assertNull(JdbcUtil.markUnboundSpringTransactionRollbackOnly(ds, untracked));
+        assertTrue(untracked.isRollbackOnly());
+
+        // Tracked owner without synchronization (owner != null && owner.synchronization() == null).
+        final ConnectionHolder trackedNoSync = activeConnectionHolder(mock(Connection.class));
+        final Object txObj = new Object();
+        SpringTransactionOwners.began(txObj, trackedNoSync, () -> false, "no-sync-tx");
+        assertNull(JdbcUtil.markUnboundSpringTransactionRollbackOnly(ds, trackedNoSync));
+        assertTrue(trackedNoSync.isRollbackOnly());
+        SpringTransactionOwners.of(trackedNoSync).completed();
+    }
+
+    public static final class FakeNonJpaEntityTransaction {
+        public boolean isActive() {
+            return true;
+        }
+    }
+
+    public static final class FakeNonJpaEntityManager {
+        private final FakeNonJpaEntityTransaction tx = new FakeNonJpaEntityTransaction();
+
+        public FakeNonJpaEntityTransaction getTransaction() {
+            return tx;
+        }
+    }
+
+    public static final class FakeNonJpaEntityManagerHolder extends EntityManagerHolder {
+        private final FakeNonJpaEntityManager customEm;
+
+        FakeNonJpaEntityManagerHolder(final FakeNonJpaEntityManager customEm) {
+            super(mock(EntityManager.class));
+            this.customEm = customEm;
+        }
+
+        public FakeNonJpaEntityManager getCustom() {
+            return customEm;
+        }
+    }
+
+    public static final class JavaxEntityManagerHolder extends EntityManagerHolder {
+        private final javax.persistence.EntityManager javaxEm;
+
+        JavaxEntityManagerHolder(final javax.persistence.EntityManager javaxEm) {
+            super(mock(EntityManager.class));
+            this.javaxEm = javaxEm;
+        }
+
+        public javax.persistence.EntityManager getJavaxEm() {
+            return javaxEm;
+        }
+    }
+
+    @Test
+    void springRollbackActions_jpaJavaxEntityTransactionAndNonEntityTransactionFailure() throws Exception {
+        final DataSource ds = mock(DataSource.class);
+        final ConnectionHandle ormHandle = mock(ConnectionHandle.class);
+        final ConnectionHolder ormHolder = activeConnectionHolder(ormHandle);
+
+        // 1. javax.persistence.EntityTransaction recognized by entityTransactionType (L16937).
+        final javax.persistence.EntityTransaction javaxTx = mock(javax.persistence.EntityTransaction.class);
+        when(javaxTx.isActive()).thenReturn(true);
+        final Method entityTxType = JdbcUtil.SpringRollbackActions.class.getDeclaredMethod("entityTransactionType", Class.class);
+        entityTxType.setAccessible(true);
+        assertSame(javax.persistence.EntityTransaction.class, entityTxType.invoke(null, javaxTx.getClass()));
+
+        // 2. markJpaTransactionsRollbackOnly catching NoSuchMethodException (not InvocationTargetException, L16773).
+        final EntityManagerFactoryInfo emfInfo = mock(EntityManagerFactoryInfo.class);
+        when(emfInfo.getDataSource()).thenReturn(ds);
+        final EntityManager badEm = mock(EntityManager.class);
+        // Custom EntityTransaction subclass without jakarta/javax EntityTransaction interface cannot happen via EntityManager,
+        // so invoke markJpaTransactionsRollbackOnly via a holder whose getTransaction() returns a proxy with a failing Method.invoke
+        // or test directly with an EntityManagerHolder whose getEntityManager() returns FakeNonJpaEntityManager?
+        // EntityManagerHolder.getEntityManager() is final returning jakarta.persistence.EntityManager; instead mock EntityManager
+        // returning null EntityTransaction? No, isActive() would fail first in jpaOwnerTransactions.
+        // We can invoke markRollbackOnly with an EntityTransaction whose setRollbackOnly throws RuntimeException directly or
+        // test entityTransactionType throwing NoSuchMethodException for a non-EntityTransaction class!
+        final InvocationTargetException noIface = assertThrows(InvocationTargetException.class,
+                () -> entityTxType.invoke(null, FakeNonJpaEntityTransaction.class));
+        assertInstanceOf(NoSuchMethodException.class, noIface.getCause());
+
+        // Also exercise javax.persistence.EntityTransaction through SET_ROLLBACK_ONLY_BY_TRANSACTION_CLASS.
+        final var field = JdbcUtil.SpringRollbackActions.class.getDeclaredField("SET_ROLLBACK_ONLY_BY_TRANSACTION_CLASS");
+        field.setAccessible(true);
+        final JdbcUtil.MethodValue mv = (JdbcUtil.MethodValue) field.get(null);
+        mv.methodOf(javaxTx.getClass()).invoke(javaxTx);
+        verify(javaxTx).setRollbackOnly();
+
+        // Exercise markRollbackOnly with a jakarta EntityTransaction throwing RuntimeException inside setRollbackOnly.
+        final EntityTransaction jakartaTx = mock(EntityTransaction.class);
+        when(jakartaTx.isActive()).thenReturn(true);
+        doThrow(new IllegalStateException("refused")).when(jakartaTx).setRollbackOnly();
+        when(badEm.getTransaction()).thenReturn(jakartaTx);
+        final EntityManagerHolder emHolder = new EntityManagerHolder(badEm);
+
+        TransactionSynchronizationManager.bindResource(ds, ormHolder);
+        TransactionSynchronizationManager.bindResource(emfInfo, emHolder);
+        try {
+            final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> JdbcUtil.markSpringTransactionRollbackOnly(ds));
+            assertInstanceOf(IllegalStateException.class, thrown.getCause());
+        } finally {
+            TransactionSynchronizationManager.unbindResourceIfPossible(emfInfo);
+            TransactionSynchronizationManager.unbindResourceIfPossible(ds);
+        }
+    }
+
+    @Test
+    void springRollbackActions_nestedScopesSavepointRollbackAndAfterCompletionBranches() {
+        final DataSource ds1 = mock(DataSource.class);
+        final DataSource ds2 = mock(DataSource.class);
+        final ConnectionHolder holder1 = activeConnectionHolder(mock(Connection.class));
+        final ConnectionHolder holder2 = activeConnectionHolder(mock(Connection.class));
+
+        // 1. nestedScopeStarted when no synchronization is active (current == null):
+        //    a) savepointHeld == false, owner.synchronization() == null
+        //    b) savepointHeld == true, owner.synchronization() == null
+        //    c) savepointHeld == true, owner.synchronization() instanceof SpringRollbackActions
+        final Object tx1 = new Object();
+        final Object tx2 = new Object();
+        final var ownerNoSync = SpringTransactionOwners.began(tx1, holder1, () -> false, "tx-no-sync");
+        final var ownerWithSync = SpringTransactionOwners.began(tx2, holder2, () -> false, "tx-with-sync");
+        final var outerActions = new JdbcUtil.SpringRollbackActions();
+        ownerWithSync.attachSynchronization(outerActions);
+
+        JdbcUtil.SpringRollbackActions.nestedScopeStarted(ownerNoSync, new Object(), false);
+        JdbcUtil.SpringRollbackActions.nestedScopeStarted(ownerNoSync, new Object(), true);
+        JdbcUtil.SpringRollbackActions.nestedScopeStarted(ownerWithSync, new Object(), true);
+        JdbcUtil.SpringRollbackActions.nestedScopeStarted(ownerWithSync, new Object(), false);
+
+        // 2. savepointRollback on untracked SpringRollbackActions when log == null, and with another tracked owner
+        //    whose rollbackToKnownSavepoint returns false (log == null and unknown savepoint).
+        TransactionSynchronizationManager.bindResource(ds2, holder2);
+        try {
+            final var untrackedEmpty = new JdbcUtil.SpringRollbackActions();
+            untrackedEmpty.savepointRollback(new Object()); // owner == null && log == null; outerActions has log != null but unknown sp
+
+            // Another owner with empty log (log == null inside rollbackToKnownSavepoint).
+            final var ownerEmptySync = SpringTransactionOwners.began(new Object(), holder1, () -> false, "tx-empty-sync");
+            final var emptySync = new JdbcUtil.SpringRollbackActions();
+            ownerEmptySync.attachSynchronization(emptySync);
+            TransactionSynchronizationManager.bindResource(ds1, holder1);
+            untrackedEmpty.savepointRollback(new Object());
+            ownerEmptySync.completed();
+        } finally {
+            TransactionSynchronizationManager.unbindResourceIfPossible(ds1);
+            TransactionSynchronizationManager.unbindResourceIfPossible(ds2);
+        }
+
+        // 3. Reentrant nested begins sharing a savepoint candidate (L17208):
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            final var innerOwner = SpringTransactionOwners.began(new Object(), holder1, () -> false, "inner");
+            final var sync = JdbcUtil.SpringRollbackActions.registerFirst(innerOwner);
+            final Object outerScope = new Object();
+            final Object innerScope = new Object();
+            final Object sp1 = new Object();
+            JdbcUtil.SpringRollbackActions.preparingNestedScope(ownerWithSync, outerScope);
+            JdbcUtil.SpringRollbackActions.preparingNestedScope(ownerNoSync, innerScope);
+            sync.savepoint(sp1);
+            // Finish innerScope: prunes shared candidate sp1 from outerScope's prior.latest (prior.latest becomes null).
+            JdbcUtil.SpringRollbackActions.nestedScopeStarted(ownerNoSync, innerScope, true);
+            JdbcUtil.SpringRollbackActions.nestedScopeStarted(ownerWithSync, outerScope, false);
+            innerOwner.completed();
+        } finally {
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.clearSynchronization();
+            }
+        }
+
+        // 4. afterCompletion(STATUS_ROLLED_BACK) with log == null, and afterCompletion(STATUS_UNKNOWN)
+        //    with unbound key, non-rollback-only holder, and rollback-only holder (L17471, L17493).
+        final var noLogSync = new JdbcUtil.SpringRollbackActions();
+        noLogSync.afterCompletion(TransactionSynchronization.STATUS_ROLLED_BACK);
+
+        final AtomicInteger ranUnbound = new AtomicInteger();
+        final AtomicInteger ranNotRollbackOnly = new AtomicInteger();
+        final AtomicInteger ranRollbackOnly = new AtomicInteger();
+        final DataSource dsUnbound = mock(DataSource.class);
+        final ConnectionHolder notRoHolder = new ConnectionHolder(mock(Connection.class));
+        final ConnectionHolder roHolder = new ConnectionHolder(mock(Connection.class));
+        roHolder.setRollbackOnly();
+
+        TransactionSynchronizationManager.initSynchronization();
+        TransactionSynchronizationManager.bindResource(ds1, notRoHolder);
+        TransactionSynchronizationManager.bindResource(ds2, roHolder);
+        try {
+            final var sync = JdbcUtil.SpringRollbackActions.registerFirst(null);
+            assertTrue(JdbcUtil.registerSpringRollbackAction(dsUnbound, ranUnbound::incrementAndGet));
+            assertTrue(JdbcUtil.registerSpringRollbackAction(ds1, ranNotRollbackOnly::incrementAndGet));
+            assertTrue(JdbcUtil.registerSpringRollbackAction(ds2, ranRollbackOnly::incrementAndGet));
+            sync.afterCompletion(TransactionSynchronization.STATUS_UNKNOWN);
+            assertEquals(0, ranUnbound.get());
+            assertEquals(0, ranNotRollbackOnly.get());
+            assertEquals(1, ranRollbackOnly.get());
+        } finally {
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.clearSynchronization();
+            }
+            TransactionSynchronizationManager.unbindResourceIfPossible(ds1);
+            TransactionSynchronizationManager.unbindResourceIfPossible(ds2);
+        }
+
+        ownerNoSync.completed();
+        ownerWithSync.completed();
+    }
+
+    @Test
+    void registerEnclosingTransactionRollbackAction_coversIgnoringUnownedNullActionAndInactiveSync() throws SQLException {
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        when(conn.getAutoCommit()).thenReturn(false);
+        final ConnectionHolder holder = activeConnectionHolder(conn);
+
+        // Outside any transaction (not owned).
+        assertNull(JdbcUtil.registerEnclosingTransactionRollbackAction(ds, () -> () -> {
+        }));
+
+        TransactionSynchronizationManager.bindResource(ds, holder);
+        try {
+            // Spring ignored on thread.
+            assertNull(JdbcUtil.callIgnoringSpringTransaction(() -> JdbcUtil.registerEnclosingTransactionRollbackAction(ds, () -> () -> {
+            })));
+
+            // Owned by Spring transaction, but synchronization is inactive -> registerSpringRollbackAction returns false.
+            assertNull(JdbcUtil.registerEnclosingTransactionRollbackAction(ds, () -> () -> {
+            }));
+
+            // Owned by Spring transaction with active synchronization, but supplier returns null.
+            TransactionSynchronizationManager.initSynchronization();
+            assertNull(JdbcUtil.registerEnclosingTransactionRollbackAction(ds, () -> null));
+        } finally {
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.clearSynchronization();
+            }
+            TransactionSynchronizationManager.unbindResourceIfPossible(ds);
+        }
+    }
+
+    @Test
+    void springSuspensionBindingAndAfterCommit_coverRemainingBranches() throws SQLException {
+        // 1. doNotUseSpringTransactional: repeated calls (changed == false) for both true and false.
+        try {
+            JdbcUtil.doNotUseSpringTransactional(false); // already false -> changed == false
+            JdbcUtil.doNotUseSpringTransactional(true);
+            JdbcUtil.doNotUseSpringTransactional(true); // already true -> changed == false
+        } finally {
+            JdbcUtil.doNotUseSpringTransactional(false);
+        }
+
+        // 2. suspendSpringTransactional(null) and while ignoring Spring; isSpringTransactionalUsed(null) while suspended;
+        //    resumeSpringTransactional with unknown key; multi-source suspension resource match/mismatch.
+        final DataSource ds1 = mock(DataSource.class);
+        final DataSource ds2 = mock(DataSource.class);
+        final ConnectionHolder h1 = new ConnectionHolder(mock(Connection.class));
+        final ConnectionHolder h2 = new ConnectionHolder(mock(Connection.class));
+        final ConnectionHolder h3 = new ConnectionHolder(mock(Connection.class));
+
+        assertNull(JdbcUtil.suspendSpringTransactional(null));
+        assertNull(JdbcUtil.callIgnoringSpringTransaction(() -> JdbcUtil.suspendSpringTransactional(ds1)));
+
+        TransactionSynchronizationManager.bindResource(ds1, h1);
+        TransactionSynchronizationManager.bindResource(ds2, h2);
+        DataSource key1 = null;
+        DataSource key2 = null;
+        try {
+            key1 = JdbcUtil.suspendSpringTransactional(ds1);
+            key2 = JdbcUtil.suspendSpringTransactional(ds2);
+            assertTrue(JdbcUtil.isSpringTransactionalUsed(null));
+
+            // Resume unknown key while suspended map is non-empty (suspension == null).
+            JdbcUtil.resumeSpringTransactional(mock(DataSource.class));
+
+            // Bind h2 (which is suspended under ds2) to ds1: ds1's suspension holds h1 (not h2),
+            // suspended.size() > 1, loop finds other suspension (ds2) containing h2 -> returns false!
+            TransactionSynchronizationManager.unbindResource(ds1);
+            TransactionSynchronizationManager.bindResource(ds1, h2);
+            assertFalse(JdbcUtil.isSpringTransactionalUsed(ds1));
+
+            // Bind h3 (neither suspended under ds1 nor ds2) to ds1 -> loop checks other != suspension and returns true!
+            TransactionSynchronizationManager.unbindResource(ds1);
+            TransactionSynchronizationManager.bindResource(ds1, h3);
+            assertTrue(JdbcUtil.isSpringTransactionalUsed(ds1));
+        } finally {
+            if (key1 != null) {
+                JdbcUtil.resumeSpringTransactional(key1);
+            }
+            if (key2 != null) {
+                JdbcUtil.resumeSpringTransactional(key2);
+            }
+            TransactionSynchronizationManager.unbindResourceIfPossible(ds1);
+            TransactionSynchronizationManager.unbindResourceIfPossible(ds2);
+        }
+
+        // 3. SpringBinding.captureTargets() and resourceFor(ds) branches.
+        final DataSource leaf = mock(DataSource.class);
+        final TransactionAwareDataSourceProxy innerProxy = new TransactionAwareDataSourceProxy(leaf);
+        final TransactionAwareDataSourceProxy outerProxy = new TransactionAwareDataSourceProxy(innerProxy);
+        final Object directRes = new Object();
+        final Object targetRes = new Object();
+
+        // source == key -> early return; resourceFor(other) returns null when targets == null.
+        final var sameKeyBinding = new JdbcUtil.SpringBinding(leaf, leaf, directRes);
+        sameKeyBinding.captureTargets();
+        assertSame(directRes, sameKeyBinding.resourceFor(leaf));
+        assertNull(sameKeyBinding.resourceFor(ds1));
+
+        // directResource mismatch -> early return.
+        final var mismatchBinding = new JdbcUtil.SpringBinding(outerProxy, leaf, directRes);
+        mismatchBinding.captureTargets();
+        assertNull(mismatchBinding.resourceFor(leaf));
+
+        // Happy multi-proxy capture: captures innerProxy and leaf (targets.containsKey(leaf) breaks loop),
+        // second captureTargets() hits targets != null early return.
+        TransactionSynchronizationManager.bindResource(outerProxy, directRes);
+        TransactionSynchronizationManager.bindResource(leaf, targetRes);
+        try {
+            final var multiBinding = new JdbcUtil.SpringBinding(outerProxy, leaf, directRes);
+            multiBinding.captureTargets();
+            multiBinding.captureTargets(); // targets != null
+            assertSame(directRes, multiBinding.resourceFor(outerProxy));
+            assertSame(targetRes, multiBinding.resourceFor(leaf));
+            assertNull(multiBinding.resourceFor(innerProxy));
+        } finally {
+            TransactionSynchronizationManager.unbindResourceIfPossible(outerProxy);
+            TransactionSynchronizationManager.unbindResourceIfPossible(leaf);
+        }
+
+        // Self-loop proxy (current == source breaks loop) and null-target proxy (current == null breaks loop).
+        final TransactionAwareDataSourceProxy selfLoopProxy = new TransactionAwareDataSourceProxy();
+        selfLoopProxy.setTargetDataSource(selfLoopProxy);
+        TransactionSynchronizationManager.bindResource(selfLoopProxy, directRes);
+        TransactionSynchronizationManager.bindResource(leaf, targetRes);
+        try {
+            final var selfBinding = new JdbcUtil.SpringBinding(selfLoopProxy, leaf, directRes);
+            selfBinding.captureTargets();
+            assertSame(targetRes, selfBinding.resourceFor(leaf));
+        } finally {
+            TransactionSynchronizationManager.unbindResourceIfPossible(selfLoopProxy);
+            TransactionSynchronizationManager.unbindResourceIfPossible(leaf);
+        }
+
+        final TransactionAwareDataSourceProxy nullTargetProxy = new TransactionAwareDataSourceProxy();
+        TransactionSynchronizationManager.bindResource(nullTargetProxy, directRes);
+        TransactionSynchronizationManager.bindResource(leaf, targetRes);
+        try {
+            final var nullTargetBinding = new JdbcUtil.SpringBinding(nullTargetProxy, leaf, directRes);
+            nullTargetBinding.captureTargets();
+            assertSame(targetRes, nullTargetBinding.resourceFor(leaf));
+        } finally {
+            TransactionSynchronizationManager.unbindResourceIfPossible(nullTargetProxy);
+            TransactionSynchronizationManager.unbindResourceIfPossible(leaf);
+        }
+
+        // 4. localSpringBinding catching LinkageError from TransactionSynchronizationManager.getResourceMap().
+        final Connection conn = mock(Connection.class);
+        when(conn.getAutoCommit()).thenReturn(true);
+        when(ds1.getConnection()).thenReturn(conn);
+        try (MockedStatic<TransactionSynchronizationManager> tsm = mockStatic(TransactionSynchronizationManager.class, CALLS_REAL_METHODS)) {
+            tsm.when(TransactionSynchronizationManager::getResourceMap).thenThrow(new LinkageError("partial spring"));
+            try (SqlTransaction tx = JdbcUtil.beginTransaction(ds1)) {
+                tx.rollback();
+            }
+        }
+
+        // 5. runAfterCommit when tran == null and Spring is ignored (L18798).
+        final AtomicInteger ran = new AtomicInteger();
+        JdbcUtil.runIgnoringSpringTransaction(() -> JdbcUtil.runAfterCommit(ds1, "k", ran::incrementAndGet));
+        assertEquals(1, ran.get());
+    }
 }

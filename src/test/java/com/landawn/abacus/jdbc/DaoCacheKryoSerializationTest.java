@@ -652,6 +652,44 @@ class DaoCacheKryoSerializationTest extends TestBase {
         assertTrue(message.contains("parser failed to initialize"), message);
         assertTrue(message.contains(length == 0 ? "self" : "link "), message);
     }
+
+    @Test
+    void describeKryoUnavailability_distinguishesInitErrorsMissingKryoSecurityAndRecovery() throws Exception {
+        final var diagnostic = DaoImpl.class.getDeclaredMethod("describeKryoUnavailability");
+        diagnostic.setAccessible(true);
+        Class.forName(DaoImpl.class.getName(), true, DaoImpl.class.getClassLoader());
+
+        try (var parsers = Mockito.mockStatic(ParserFactory.class, Mockito.CALLS_REAL_METHODS)) {
+            parsers.when(ParserFactory::createKryoParser).thenThrow(new ExceptionInInitializerError("NoClassDefFoundError: com.esotericsoftware.kryo.Kryo"));
+            final String dotKryo = (String) diagnostic.invoke(null);
+            assertTrue(dotKryo.contains("Kryo is absent from the classpath"), dotKryo);
+
+            parsers.when(ParserFactory::createKryoParser).thenThrow(new IllegalStateException(new NoClassDefFoundError("com/esotericsoftware/kryo/Kryo")));
+            final String slashKryo = (String) diagnostic.invoke(null);
+            assertTrue(slashKryo.contains("Kryo is absent from the classpath"), slashKryo);
+
+            parsers.when(ParserFactory::createKryoParser).thenThrow(new IllegalStateException(new ClassNotFoundException("com.esotericsoftware.kryo.Kryo")));
+            final String cnfKryo = (String) diagnostic.invoke(null);
+            assertTrue(cnfKryo.contains("Kryo is absent from the classpath"), cnfKryo);
+
+            parsers.when(ParserFactory::createKryoParser).thenThrow(new ExceptionInInitializerError());
+            final String emptyEii = (String) diagnostic.invoke(null);
+            assertTrue(emptyEii.contains("parser failed to initialize"), emptyEii);
+
+            parsers.when(ParserFactory::createKryoParser)
+                    .thenThrow(new IllegalStateException(new NoClassDefFoundError("Could not initialize class com.esotericsoftware.kryo.Kryo")));
+            final String couldNotInit = (String) diagnostic.invoke(null);
+            assertTrue(couldNotInit.contains("parser failed to initialize"), couldNotInit);
+
+            parsers.when(ParserFactory::createKryoParser).thenThrow(new SecurityException("denied"));
+            final String security = (String) diagnostic.invoke(null);
+            assertTrue(security.contains("loading it was denied"), security);
+
+            parsers.when(ParserFactory::createKryoParser).thenReturn(null);
+            final String recovered = (String) diagnostic.invoke(null);
+            assertTrue(recovered.contains("parser can be created now"), recovered);
+        }
+    }
 }
 
 // Use a top-level class so Kryo can inspect it without resolving an enclosing class from a different loader.

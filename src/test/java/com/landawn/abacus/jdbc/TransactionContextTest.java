@@ -3300,6 +3300,345 @@ class TransactionContextTest extends TestBase {
         assertNull(registered(ds));
     }
 
+    @Test
+    void reentrantCommitDuringConnectionCommitOrRollbackReportsCompletingAndFailedCommitOutcomes() throws SQLException {
+        // 1. Reentrant outer.commit() while Connection.commit() is running (_completing == true && _status == ACTIVE).
+        final Connection commitConn = standardConnection();
+        final DataSource commitDs = dataSourceOf(commitConn);
+        final AtomicReference<SqlTransaction> activeOuterRef = new AtomicReference<>();
+        final AtomicReference<IllegalStateException> activeReentrant = new AtomicReference<>();
+        doAnswer(invocation -> {
+            activeReentrant.set(assertThrows(IllegalStateException.class, () -> activeOuterRef.get().commit()));
+            return null;
+        }).when(commitConn).commit();
+
+        try (SqlTransaction outer = JdbcUtil.beginTransaction(commitDs)) {
+            activeOuterRef.set(outer);
+            outer.commit();
+        }
+        assertTrue(activeReentrant.get().getMessage().contains("is completing"), activeReentrant.get().getMessage());
+
+        // 2. Reentrant outer.commit() while Connection.rollback() is running on a MARKED_ROLLBACK transaction.
+        final Connection markedConn = standardConnection();
+        final DataSource markedDs = dataSourceOf(markedConn);
+        final AtomicReference<SqlTransaction> markedOuterRef = new AtomicReference<>();
+        final AtomicReference<IllegalStateException> markedReentrant = new AtomicReference<>();
+        doAnswer(invocation -> {
+            markedReentrant.set(assertThrows(IllegalStateException.class, () -> markedOuterRef.get().commit()));
+            return null;
+        }).when(markedConn).rollback();
+
+        try (SqlTransaction outer = JdbcUtil.beginTransaction(markedDs)) {
+            markedOuterRef.set(outer);
+            try (SqlTransaction nested = JdbcUtil.beginTransaction(markedDs)) {
+                nested.rollback();
+            }
+            assertThrows(RollbackOnlyException.class, outer::commit);
+        }
+        assertTrue(markedReentrant.get().getMessage().contains("is completing"), markedReentrant.get().getMessage());
+
+        // 3. Reentrant outer.commit() inside automatic Connection.rollback() after a failed Connection.commit()
+        //    (_completing == true && _status == FAILED_COMMIT && !_springParticipating -> "could not be committed").
+        final Connection failedCommitConn = standardConnection();
+        final DataSource failedCommitDs = dataSourceOf(failedCommitConn);
+        final AtomicReference<SqlTransaction> failedOuterRef = new AtomicReference<>();
+        final AtomicReference<IllegalStateException> failedReentrant = new AtomicReference<>();
+        doThrow(new SQLException("commit failed")).when(failedCommitConn).commit();
+        doAnswer(invocation -> {
+            failedReentrant.set(assertThrows(IllegalStateException.class, () -> failedOuterRef.get().commit()));
+            return null;
+        }).when(failedCommitConn).rollback();
+
+        try (SqlTransaction outer = JdbcUtil.beginTransaction(failedCommitDs)) {
+            failedOuterRef.set(outer);
+            assertThrows(UncheckedSQLException.class, outer::commit);
+        }
+        assertTrue(failedReentrant.get().getMessage().contains("could not be committed"), failedReentrant.get().getMessage());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void commitOpenScopeAttachesRollbackAndLeakedScopeFailuresWhenExitThrowsAfterOutermostPop() throws Exception {
+        final Connection conn = standardConnection();
+        final DataSource ds = dataSourceOf(conn);
+        final SQLException rollbackSql = new SQLException("rollback failed after pop");
+        doThrow(rollbackSql).when(conn).rollback();
+
+        final Field registrationsField = CreatedBy.class.getDeclaredField("registrations");
+        registrationsField.setAccessible(true);
+        final ThreadLocal<IdentityHashMap<DataSource, TransactionContext>> registrations = (ThreadLocal<IdentityHashMap<DataSource, TransactionContext>>) registrationsField
+                .get(CreatedBy.JDBC_UTIL);
+
+        final AssertionError exitBoom = new AssertionError("replace failed after pop");
+        final AtomicBoolean failRemove = new AtomicBoolean(false);
+        final IdentityHashMap<DataSource, TransactionContext> failingMap = new IdentityHashMap<>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public TransactionContext remove(final Object key) {
+                if (failRemove.get() && key == ds) {
+                    failRemove.set(false);
+                    throw exitBoom;
+                }
+                return super.remove(key);
+            }
+        };
+
+        registrations.set(failingMap);
+        try {
+            final SqlTransaction outer = JdbcUtil.beginTransaction(ds);
+            final SqlTransaction leaked = JdbcUtil.beginTransaction(ds);
+            failRemove.set(true);
+            final AssertionError thrown = assertThrows(AssertionError.class, outer::commit);
+            assertSame(exitBoom, thrown);
+            assertEquals(SqlTransaction.Status.FAILED_ROLLBACK, outer.status());
+            assertTrue(leaked.isExitedByEnclosingScope());
+
+            final List<Throwable> suppressed = List.of(thrown.getSuppressed());
+            assertTrue(suppressed.stream().anyMatch(e -> e instanceof UncheckedSQLException && e.getCause() == rollbackSql), suppressed::toString);
+            assertTrue(suppressed.stream().anyMatch(e -> e instanceof IllegalStateException && e.getMessage().contains("never completed")),
+                    suppressed::toString);
+            outer.close();
+        } finally {
+            registrations.remove();
+        }
+    }
+
+    @Test
+    void nestedCommitExitFailureWithoutLeakHandlesAlreadyMarkedRollbackAndActiveCompensatedCases() throws SQLException {
+        // Case A: transaction is already MARKED_ROLLBACK (wasActive == false, leaked == false) when nested commit fails isolation restore.
+        final Connection connA = standardConnection();
+        final DataSource dsA = dataSourceOf(connA);
+        try (SqlTransaction outer = JdbcUtil.beginTransaction(dsA, IsolationLevel.READ_COMMITTED)) {
+            try (SqlTransaction firstNested = JdbcUtil.beginTransaction(dsA)) {
+                firstNested.rollback();
+            }
+            assertEquals(SqlTransaction.Status.MARKED_ROLLBACK, outer.status());
+
+            try (SqlTransaction secondNested = JdbcUtil.beginTransaction(dsA, IsolationLevel.SERIALIZABLE)) {
+                doThrow(new SQLException("restore READ_COMMITTED failed")).when(connA).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+                assertThrows(UncheckedSQLException.class, secondNested::commit);
+                assertEquals(SqlTransaction.Status.MARKED_ROLLBACK, outer.status());
+                doNothing().when(connA).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            }
+        }
+
+        // Case B: transaction is ACTIVE (wasActive == true, leaked == false); restoring outer isolation fails,
+        //         compensating restore to SERIALIZABLE succeeds, so status remains ACTIVE.
+        final Connection connB = standardConnection();
+        final DataSource dsB = dataSourceOf(connB);
+        try (SqlTransaction outer = JdbcUtil.beginTransaction(dsB, IsolationLevel.READ_COMMITTED)) {
+            try (SqlTransaction nested = JdbcUtil.beginTransaction(dsB, IsolationLevel.SERIALIZABLE)) {
+                doThrow(new SQLException("transient restore failure")).when(connB).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+                assertThrows(UncheckedSQLException.class, nested::commit);
+                assertEquals(SqlTransaction.Status.ACTIVE, outer.status(), "successful compensating restore keeps transaction ACTIVE");
+                doNothing().when(connB).setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+                nested.commit();
+            }
+            outer.commit();
+        }
+    }
+
+    @Test
+    void collectParticipantLogsSkipsAbsentLogWhenCreateDisabledOrContextCompleted() throws SQLException {
+        final Connection conn = standardConnection();
+        final DataSource ds = dataSourceOf(conn);
+        final ConnectionHolder holder = new ConnectionHolder(conn, true);
+        final var owner = SpringTransactionOwners.began(new Object(), holder, () -> false, "collect-logs");
+        TransactionSynchronizationManager.bindResource(ds, holder);
+        try {
+            final TransactionContext openCtx = new TransactionContext(ds, conn, IsolationLevel.DEFAULT, CreatedBy.JDBC_UTIL, false, true);
+            openCtx.enterScope(IsolationLevel.DEFAULT);
+
+            final List<RollbackActionLog> logs = new ArrayList<>();
+            // Open participant without rollback actions and createIfAbsent == false -> allocates nothing.
+            openCtx.collectParticipantLogs(owner, false, logs);
+            assertTrue(logs.isEmpty());
+
+            // Completed participant (depth() == 0) without rollback actions and createIfAbsent == true -> allocates nothing.
+            final TransactionContext completedCtx = new TransactionContext(ds, conn, IsolationLevel.DEFAULT, CreatedBy.JDBC_UTIL, false, true);
+            assertEquals(0, completedCtx.depth());
+            completedCtx.collectParticipantLogs(owner, true, logs);
+            assertTrue(logs.isEmpty());
+
+            // Open participant with createIfAbsent == true -> allocates and collects log.
+            openCtx.collectParticipantLogs(owner, true, logs);
+            assertEquals(1, logs.size());
+        } finally {
+            TransactionSynchronizationManager.unbindResourceIfPossible(ds);
+            owner.completed();
+        }
+    }
+
+    @Test
+    void rollbackActionRethrowingSameVirtualMachineErrorAsRollbackDoesNotSelfSuppress() throws SQLException {
+        final Connection conn = standardConnection();
+        final DataSource ds = dataSourceOf(conn);
+        final InternalError fatal = new InternalError("shared-vme");
+        doThrow(fatal).when(conn).rollback();
+
+        try (SqlTransaction outer = JdbcUtil.beginTransaction(ds)) {
+            outer.context().addRollbackAction(() -> {
+                throw fatal;
+            });
+            final InternalError thrown = assertThrows(InternalError.class, outer::rollback);
+            assertSame(fatal, thrown);
+            assertEquals(0, thrown.getSuppressed().length, "same VirtualMachineError instance must not self-suppress");
+        }
+    }
+
+    @Test
+    void completePropagatesLogFailureWhenNoPrimaryFailureAndHandlesVirtualMachineErrorDiagnostics() throws SQLException {
+        // 1. complete(null) propagates non-null logFailure (hits complete(Throwable) if (logFailure != null)).
+        final Connection closeConn = standardConnection();
+        final DataSource closeDs = dataSourceOf(closeConn);
+        final TransactionContext ctx = new TransactionContext(closeDs, closeConn, IsolationLevel.DEFAULT, CreatedBy.JDBC_UTIL, true, false);
+        doThrow(new SQLException("reset autoCommit failed")).when(closeConn).setAutoCommit(true);
+        final AssertionError resetLogError = new AssertionError("reset-warn-error");
+        FailingLogAppender.withLoggerThrowingErrorOn(SqlTransaction.class, "Failed to reset autoCommit", new AtomicInteger(), () -> resetLogError,
+                () -> assertSame(resetLogError, assertThrows(AssertionError.class, () -> ctx.complete(null))));
+
+        // 2. complete(primaryFailure, logFailure) when diagnostics is VirtualMachineError:
+        //    (a) primaryFailure is already a VirtualMachineError -> primaryFailure stays primary with diagnostics suppressed.
+        final Connection vmePrimaryConn = standardConnection();
+        final DataSource vmePrimaryDs = dataSourceOf(vmePrimaryConn);
+        final InternalError primaryVme = new InternalError("rollback-vme");
+        final StackOverflowError diagVmeA = new StackOverflowError("abort-log-vme-a");
+        doThrow(primaryVme).when(vmePrimaryConn).rollback();
+        doThrow(new SQLException("abort failed")).when(vmePrimaryConn).abort(any());
+        FailingLogAppender.withLoggerThrowingErrorOn(SqlTransaction.class, "Failed to abort the connection", new AtomicInteger(), () -> diagVmeA, () -> {
+            try (SqlTransaction tx = JdbcUtil.beginTransaction(vmePrimaryDs)) {
+                final InternalError thrown = assertThrows(InternalError.class, tx::rollback);
+                assertSame(primaryVme, thrown);
+                assertTrue(List.of(thrown.getSuppressed()).contains(diagVmeA));
+            }
+        });
+
+        //    (b) primaryFailure is non-VME, diagnostics is VME, cleanup.failure() is null -> diagnostics propagates with primary suppressed.
+        final Connection noCleanupFailConn = standardConnection();
+        final DataSource noCleanupFailDs = dataSourceOf(noCleanupFailConn);
+        final StackOverflowError diagVmeB = new StackOverflowError("abort-log-vme-b");
+        doThrow(new SQLException("rollback failed b")).when(noCleanupFailConn).rollback();
+        doThrow(new SQLException("abort failed b")).when(noCleanupFailConn).abort(any());
+        FailingLogAppender.withLoggerThrowingErrorOn(SqlTransaction.class, "Failed to abort the connection", new AtomicInteger(), () -> diagVmeB, () -> {
+            try (SqlTransaction tx = JdbcUtil.beginTransaction(noCleanupFailDs)) {
+                final StackOverflowError thrown = assertThrows(StackOverflowError.class, tx::rollback);
+                assertSame(diagVmeB, thrown);
+                assertTrue(List.of(thrown.getSuppressed()).stream().anyMatch(UncheckedSQLException.class::isInstance),
+                        () -> List.of(thrown.getSuppressed()).toString());
+            }
+        });
+
+        //    (c) primaryFailure is non-VME, diagnostics is VME, cleanup.failure() is non-VME Error ->
+        //        cleanup.failure() is attached to primaryFailure before diagnostics propagates.
+        final Connection withCleanupFailConn = standardConnection();
+        final DataSource withCleanupFailDs = dataSourceOf(withCleanupFailConn);
+        final StackOverflowError diagVmeC = new StackOverflowError("abort-log-vme-c");
+        final AssertionError closeCleanupErr = new AssertionError("close-cleanup-err");
+        doThrow(new SQLException("rollback failed c")).when(withCleanupFailConn).rollback();
+        doThrow(new SQLException("abort failed c")).when(withCleanupFailConn).abort(any());
+        doThrow(closeCleanupErr).when(withCleanupFailConn).close();
+        FailingLogAppender.withLoggerThrowingErrorOn(SqlTransaction.class, "Failed to abort the connection", new AtomicInteger(), () -> diagVmeC, () -> {
+            JdbcUtil.runIgnoringSpringTransaction(() -> {
+                try (SqlTransaction tx = JdbcUtil.beginTransaction(withCleanupFailDs)) {
+                    final StackOverflowError thrown = assertThrows(StackOverflowError.class, tx::rollback);
+                    assertSame(diagVmeC, thrown);
+                    final Throwable suppressedPrimary = List.of(thrown.getSuppressed())
+                            .stream()
+                            .filter(UncheckedSQLException.class::isInstance)
+                            .findFirst()
+                            .orElseThrow();
+                    assertTrue(List.of(suppressedPrimary.getSuppressed()).contains(closeCleanupErr),
+                            () -> List.of(suppressedPrimary.getSuppressed()).toString());
+                }
+            });
+        });
+    }
+
+    @Test
+    void participatingResetAndCloseConnectionReturnsDiagnosticFromFallbackClose() throws SQLException {
+        final Connection holderConn = standardConnection();
+        final DataSource ds = dataSourceOf(holderConn);
+        final ConnectionHolder holder = new ConnectionHolder(holderConn, true);
+        final var owner = SpringTransactionOwners.began(new Object(), holder, () -> false, "spring-close-diag");
+        final AssertionError closeDiag = new AssertionError("spring-fallback-close-log");
+
+        TransactionSynchronizationManager.bindResource(ds, holder);
+        try {
+            final TransactionContext participating = new TransactionContext(ds, holderConn, IsolationLevel.DEFAULT, CreatedBy.JDBC_UTIL, true, true);
+            try (var jdbc = Mockito.mockStatic(JdbcUtil.class, Mockito.CALLS_REAL_METHODS)) {
+                jdbc.when(() -> JdbcUtil.releaseSpringManagedConnection(holderConn, ds)).thenReturn(closeDiag);
+                assertSame(closeDiag, assertThrows(AssertionError.class, () -> participating.complete(null)));
+            }
+        } finally {
+            TransactionSynchronizationManager.unbindResourceIfPossible(ds);
+            owner.completed();
+        }
+    }
+
+    @Test
+    void localSpringBindingSharingCoversSameSourceNullTargetsDirectUnwrappedAndNonProxyAlias() throws SQLException {
+        final Connection conn = standardConnection();
+        final DataSource ds = dataSourceOf(conn);
+        final DataSource otherDs = mock(DataSource.class);
+        final Object directHolder = new ConnectionHolder(conn);
+        final Object targetHolder = new ConnectionHolder(conn);
+        final Object unrelatedHolder = new ConnectionHolder(conn);
+
+        // 1. Context without _localSpringBinding.
+        final TransactionContext noBinding = new TransactionContext(ds, conn, IsolationLevel.DEFAULT, CreatedBy.JDBC_UTIL, false, false, null);
+        assertFalse(noBinding.hasLocalSpringBindingForOtherSource(otherDs));
+        assertFalse(noBinding.sharesLocalSpringResource(otherDs, directHolder, targetHolder));
+
+        // 2. Context with _localSpringBinding on ds == target where directResource is null -> directHeld == null && targetHeld == null.
+        final TransactionContext nullDirect = new TransactionContext(ds, conn, IsolationLevel.DEFAULT, CreatedBy.JDBC_UTIL, false, false,
+                new JdbcUtil.SpringBinding(ds, ds, null));
+        assertFalse(nullDirect.hasLocalSpringBindingForOtherSource(ds));
+        assertTrue(nullDirect.hasLocalSpringBindingForOtherSource(otherDs));
+        assertFalse(nullDirect.sharesLocalSpringResource(ds, directHolder, targetHolder));
+        assertFalse(nullDirect.sharesLocalSpringResource(otherDs, directHolder, targetHolder));
+
+        // 3. Context with non-null directHolder and distinct targetHolder via TransactionAwareDataSourceProxy.
+        final BindingFixture fixture = new BindingFixture();
+        final TransactionContext boundCtx = fixture.capture(fixture.outer);
+        assertFalse(boundCtx.hasLocalSpringBindingForOtherSource(fixture.outer));
+        assertFalse(boundCtx.sharesLocalSpringResource(fixture.outer, fixture.outerHolder, fixture.targetHolder));
+        // directHeld matches directBound vs unwrappedBound.
+        assertTrue(boundCtx.sharesLocalSpringResource(fixture.other, fixture.outerHolder, unrelatedHolder));
+        assertTrue(boundCtx.sharesLocalSpringResource(fixture.other, unrelatedHolder, fixture.outerHolder));
+        // targetHeld matches directBound vs unwrappedBound.
+        assertTrue(boundCtx.sharesLocalSpringResource(fixture.other, fixture.targetHolder, unrelatedHolder));
+        assertTrue(boundCtx.sharesLocalSpringResource(fixture.other, unrelatedHolder, fixture.targetHolder));
+        // Neither directHeld, targetHeld, nor intermediate layers match unrelatedHolder.
+        assertFalse(boundCtx.sharesLocalSpringResource(fixture.other, unrelatedHolder, unrelatedHolder));
+
+        // 4. InfrastructureProxy wrapping a plain DataSource (not a TransactionAwareDataSourceProxy) ->
+        //    hits alias.getWrappedObject() instanceof TransactionAwareDataSourceProxy == false in sharesIntermediateLocalSpringResource.
+        final DataSource plainTarget = mock(DataSource.class);
+        final DataSource plainAlias = (DataSource) Proxy.newProxyInstance(TransactionContextTest.class.getClassLoader(),
+                new Class<?>[] { DataSource.class, org.springframework.core.InfrastructureProxy.class }, (proxy, method, args) -> {
+                    if ("getWrappedObject".equals(method.getName())) {
+                        return plainTarget;
+                    }
+                    if ("equals".equals(method.getName())) {
+                        return proxy == args[0];
+                    }
+                    if ("hashCode".equals(method.getName())) {
+                        return System.identityHashCode(proxy);
+                    }
+                    return null;
+                });
+        // TransactionSynchronizationManager unwraps InfrastructureProxy to plainTarget, so bind plainTarget once.
+        TransactionSynchronizationManager.bindResource(plainTarget, targetHolder);
+        try {
+            final TransactionContext aliasCtx = new TransactionContext(plainAlias, conn, IsolationLevel.DEFAULT, CreatedBy.JDBC_UTIL, false, false,
+                    new JdbcUtil.SpringBinding(plainAlias, plainTarget, targetHolder));
+            assertFalse(aliasCtx.sharesLocalSpringResource(otherDs, unrelatedHolder, unrelatedHolder));
+        } finally {
+            TransactionSynchronizationManager.unbindResourceIfPossible(plainTarget);
+        }
+    }
+
     // ---- Shared helpers ----
 
     private static JdbcDataSource newH2DataSource() {

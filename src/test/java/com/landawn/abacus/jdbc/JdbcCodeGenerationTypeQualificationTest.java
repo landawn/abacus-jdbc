@@ -1664,4 +1664,278 @@ public class JdbcCodeGenerationTypeQualificationTest extends JdbcCodeGenerationU
             }
         }
     }
+
+    // ---- MemberTypeScope, type-use annotations, package obscuring & java.lang resolution edge cases ----
+
+    public static class NestedHolder {
+        static class PackagePrivateNested {
+        }
+
+        public static class PublicNested {
+        }
+    }
+
+    public static class AmbiguousStaticHolder1 {
+        @Retention(RetentionPolicy.RUNTIME)
+        @Target(ElementType.TYPE_USE)
+        public @interface AmbiguousTypeUse {
+        }
+    }
+
+    public static class AmbiguousStaticHolder2 {
+        @Retention(RetentionPolicy.RUNTIME)
+        @Target(ElementType.TYPE_USE)
+        public @interface AmbiguousTypeUse {
+        }
+    }
+
+    @Nested
+    class TypeQualificationEdgeCases {
+
+        @BeforeEach
+        void setupColumns() throws SQLException {
+            setupFullGenerateEntityClassMock();
+        }
+
+        @Test
+        void memberTypeScope_handlesAmbiguousBasesNonPublicNestedStaticImportsLocalAndJavaLangBases() {
+            // 1. Ambiguous intermediate member type (Base.Mid.Leaf where Mid is ambiguous) & missing intermediate segment.
+            final String ambiguousBody = "void helper() {}\n" + "interface I1 { interface Mid { interface Leaf { interface Sub {} } } }\n"
+                    + "interface I2 { interface Mid { interface Leaf { interface Sub {} } } }\n" + "interface Base extends I1, I2 {}\n"
+                    + "static class address extends Base.Mid.Leaf {}\n" + "static class missing extends Base.Nope.Leaf {}";
+            assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                            EntityCodeConfig.builder()
+                                    .className("OrderHistory")
+                                    .additionalClassBodySource(ambiguousBody)
+                                    .fieldTypeConverter((t, f, c, type) -> "status".equals(f) ? "address.Sub" : type)
+                                    .build()));
+            assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                            EntityCodeConfig.builder()
+                                    .className("OrderHistory")
+                                    .additionalClassBodySource(ambiguousBody)
+                                    .fieldTypeConverter((t, f, c, type) -> "status".equals(f) ? "missing.Sub" : type)
+                                    .build()));
+
+            // 2. Unclosed body range[1] < 0.
+            assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                            EntityCodeConfig.builder()
+                                    .className("OrderHistory")
+                                    .additionalClassBodySource("static class address { static class Kind {}")
+                                    .fieldTypeConverter((t, f, c, type) -> "status".equals(f) ? "address.Kind" : type)
+                                    .build()));
+
+            // 3. Non-public nested class in compiled base class is rejected; public nested class via static import is accepted.
+            assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                            EntityCodeConfig.builder()
+                                    .className("OrderHistory")
+                                    .classNamesToImport(List.of("static " + Q + ".NestedHolder"))
+                                    .additionalClassBodySource("static class address extends NestedHolder {}")
+                                    .fieldTypeConverter((t, f, c, type) -> "status".equals(f) ? "address.PackagePrivateNested" : type)
+                                    .build()));
+            final String publicNestedCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("OrderHistory")
+                            .classNamesToImport(List.of("static " + Q + ".NestedHolder"))
+                            .additionalClassBodySource("static class address extends NestedHolder {}")
+                            .fieldTypeConverter((t, f, c, type) -> "status".equals(f) ? "address.PublicNested" : type)
+                            .build());
+            assertTrue(publicNestedCode.contains("private address.PublicNested status;"), publicNestedCode);
+
+            // 4. Enclosing self-qualified base (OrderHistory.Base), same-package base, and java.lang base (Thread.State) in unnamed & named packages.
+            final String selfQualifiedBase = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("OrderHistory")
+                            .additionalClassBodySource("static class Base { static class Kind {} }\nstatic class address extends OrderHistory.Base {}")
+                            .fieldTypeConverter((t, f, c, type) -> "status".equals(f) ? "address.Kind" : type)
+                            .build());
+            assertTrue(selfQualifiedBase.contains("private address.Kind status;"), selfQualifiedBase);
+
+            final String samePackageBase = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .packageName("com.landawn.abacus.jdbc")
+                            .className("OrderHistory")
+                            .additionalClassBodySource("static class address extends JdbcCodeGenerationTypeQualificationTest {}")
+                            .fieldTypeConverter((t, f, c, type) -> "status".equals(f) ? "address.NestedHolder" : type)
+                            .build());
+            assertTrue(samePackageBase.contains("private address.NestedHolder status;"), samePackageBase);
+
+            final String javaLangBase = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("OrderHistory")
+                            .additionalClassBodySource("static class address extends Thread {}")
+                            .fieldTypeConverter((t, f, c, type) -> "status".equals(f) ? "address.State" : type)
+                            .build());
+            assertTrue(javaLangBase.contains("private address.State status;"), javaLangBase);
+
+            // 5. Record header with ',' and '.' before implements (superTypeNames L1395 & L1398).
+            final String recordBase = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("OrderHistory")
+                            .additionalClassBodySource("record address(java.lang.String a, int b) implements java.util.Map {}")
+                            .fieldTypeConverter((t, f, c, type) -> "status".equals(f) ? "address.Entry" : type)
+                            .build());
+            assertTrue(recordBase.contains("private address.Entry status;"), recordBase);
+        }
+
+        @Test
+        void memberTypeScope_handlesLinkageErrorFromGetDeclaredClasses(@TempDir final Path dir) throws Exception {
+            // Compile Outer with an inner class extending MissingBase, then delete MissingBase.class so getDeclaredClasses throws NoClassDefFoundError.
+            try (URLClassLoader loader = compileAndOpenLoader(dir, "MissingBase.java", "public class MissingBase {}", "BrokenOuter.java",
+                    "public class BrokenOuter { public static class BrokenInner extends MissingBase {} }")) {
+                Files.delete(dir.resolve("MissingBase.class"));
+                final ClassLoader previous = Thread.currentThread().getContextClassLoader();
+                Thread.currentThread().setContextClassLoader(loader);
+                try {
+                    assertThrows(IllegalArgumentException.class,
+                            () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                                    EntityCodeConfig.builder()
+                                            .className("OrderHistory")
+                                            .additionalClassBodySource("static class address extends BrokenOuter {}")
+                                            .fieldTypeConverter((t, f, c, type) -> "status".equals(f) ? "address.BrokenInner" : type)
+                                            .build()));
+                } finally {
+                    Thread.currentThread().setContextClassLoader(previous);
+                }
+            }
+        }
+
+        @Test
+        void shadowedJavaLangTypesAndTypeUseAnnotationEdgeCases() {
+            // Two shadowed java.lang types via declared types AND via requested imports (hits result != null in both loops).
+            final String twoShadows = "public static class String {}\npublic static class Integer {}";
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("OrderHistory")
+                            .classNamesToImport(List.of("com.acme.Double", "com.acme.Float"))
+                            .additionalClassBodySource(twoShadows)
+                            .fieldTypeConverter((t, f, c, type) -> "status".equals(f) ? "" : type)
+                            .build());
+            assertTrue(code.contains("private java.lang.Object status;"), code);
+
+            // isTypeUseOnlyAnnotation: className matches annotation simple name (firstDot < 0), declaredType matches with dot (firstDot >= 0),
+            // and two loadable static imports with the same simple name (ambiguous -> stays before java.lang.).
+            final String classSelfAnn = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("Ann")
+                            .additionalClassBodySource(SHADOW)
+                            .fieldTypeConverter((t, f, c, type) -> "status".equals(f) ? "@Ann String" : type)
+                            .build());
+            assertTrue(classSelfAnn.contains("private @Ann java.lang.String status;"), classSelfAnn);
+
+            final String nestedBodyAnn = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, EntityCodeConfig.builder()
+                    .className("OrderHistory")
+                    .additionalClassBodySource(SHADOW
+                            + "public static class Outer { @java.lang.annotation.Target(java.lang.annotation.ElementType.TYPE_USE) public @interface A {} }")
+                    .fieldTypeConverter((t, f, c, type) -> "status".equals(f) ? "@Outer.A String" : type)
+                    .build());
+            assertTrue(nestedBodyAnn.contains("private @Outer.A java.lang.String status;"), nestedBodyAnn);
+
+            final String ambiguousStaticCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, EntityCodeConfig.builder()
+                    .className("OrderHistory")
+                    .additionalClassBodySource(SHADOW)
+                    .classNamesToImport(
+                            List.of("static " + Q + ".AmbiguousStaticHolder1.AmbiguousTypeUse", "static " + Q + ".AmbiguousStaticHolder2.AmbiguousTypeUse"))
+                    .fieldTypeConverter((t, f, c, type) -> "status".equals(f) ? "@AmbiguousTypeUse String" : type)
+                    .build());
+            assertTrue(ambiguousStaticCode.contains("private @AmbiguousTypeUse java.lang.String status;"), ambiguousStaticCode);
+
+            // getTypeUseOnlyBodyAnnotationNames edge cases: non-annotation with @Target, spaced '@ interface', '@interface{}',
+            // '@interfaceFoo', '@ {}', and invalid identifier name after '@interface'.
+            final String weirdBodyAnns = SHADOW + "@java.lang.annotation.Target(java.lang.annotation.ElementType.TYPE_USE) public class NotAnn {}\n"
+                    + "@java.lang.annotation.Target(java.lang.annotation.ElementType.TYPE_USE) public @ interface SpacedTypeUse {}\n"
+                    + "@java.lang.annotation.Target(java.lang.annotation.ElementType.TYPE_USE) @interface{}\n" + "@interfaceFoo {}\n" + "@ {}\n"
+                    + "@java.lang.annotation.Target(java.lang.annotation.ElementType.TYPE_USE) @interface Bad Name {}";
+            final String spacedResult = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("OrderHistory")
+                            .additionalClassBodySource(weirdBodyAnns)
+                            .fieldTypeConverter((t, f, c, type) -> "status".equals(f) ? "@SpacedTypeUse String" : type)
+                            .build());
+            assertTrue(spacedResult.contains("private java.lang.@SpacedTypeUse String status;"), spacedResult);
+        }
+
+        @Test
+        void packageObscuringTypeArgumentsCommentsLiteralsAndJavaLangLookupEdgeCases() {
+            // Member type trailing dot ("address."), className trailing dot ("user."), and generated x with nested path ("user.x.Sub") when memberTypes == null.
+            assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                            EntityCodeConfig.builder()
+                                    .className("OrderHistory")
+                                    .additionalClassBodySource("static class address {}")
+                                    .fieldTypeConverter((t, f, c, type) -> "status".equals(f) ? "address." : type)
+                                    .build()));
+            assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder().className("user").fieldTypeConverter((t, f, c, type) -> "status".equals(f) ? "user." : type).build()));
+            assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                            EntityCodeConfig.builder()
+                                    .className("user")
+                                    .generatePropNameTable(true)
+                                    .fieldTypeConverter((t, f, c, type) -> "status".equals(f) ? "user.x.Sub" : type)
+                                    .build()));
+
+            // generatePropNameTable with java.lang className other than String ("Integer"), and className starting with '$' (< 'A') and '_' (> 'Z').
+            final String intClass = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder().className("Integer").generatePropNameTable(true).build());
+            assertTrue(intClass.contains("public interface x"), intClass);
+            assertTrue(JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, EntityCodeConfig.builder().className("$Entity").build())
+                    .contains("public class $Entity {"));
+            assertTrue(JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, EntityCodeConfig.builder().className("_Entity").build())
+                    .contains("public class _Entity {"));
+
+            // Nested java.lang class (Thread$State) and package-private top-level java.lang class (Shutdown) are not public top-level java.lang types.
+            assertTrue(JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, EntityCodeConfig.builder().className("Thread$State").build())
+                    .contains("public class Thread$State {"));
+            assertTrue(JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet, EntityCodeConfig.builder().className("Shutdown").build())
+                    .contains("public class Shutdown {"));
+
+            // removeJavaLangPackage with "java.lang." (empty remainder) and "java.lang.@Ann String".
+            final String rawJavaLang = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("OrderHistory")
+                            .fieldTypeConverter((t, f, c, type) -> "status".equals(f) ? "java.lang." : type)
+                            .build());
+            assertTrue(rawJavaLang.contains("private java.lang. status;"), rawJavaLang);
+
+            // obscuresLeadingPackageSegment: comment without preceding space, malformed annotation with string/char/textblock,
+            // dot == len ("pkg.Foo user"), skipJavaTypeArguments with comment & malformed annotation,
+            // isJavaCommentStart trailing '/' and '/ 2' with '.', skipJavaWhitespaceAndComments with \r and EOF.
+            final String userEntity = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("user")
+                            .additionalClassBodySource("public static class Address {}")
+                            .fieldTypeConverter((t, f, c, type) -> switch (f) {
+                                case "id" -> "pkg.Foo user";
+                                case "createdAt" -> "user<String/*c*/, @123 @Ann Integer>/*c*/.Address";
+                                default -> "@(\"user.Foo\") @('a') @(\"\"\"\nuser.Bar\n\"\"\") java.util.List<user>";
+                            })
+                            .build());
+            assertTrue(userEntity.contains("public class user {"), userEntity);
+
+            final String commentAndLiteralEdge = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("user")
+                            .additionalClassBodySource("public static class Address {}")
+                            .fieldTypeConverter((t, f, c, type) -> switch (f) {
+                                case "id" -> "user//c\r.Address";
+                                case "createdAt" -> "user.Address /";
+                                default -> "user.Address / 2";
+                            })
+                            .build());
+            assertTrue(commentAndLiteralEdge.contains("public class user {"), commentAndLiteralEdge);
+
+            // Class named Error (a java.lang type) runs stripJavaTypeComments + skipJavaLiteral on every field type.
+            final String stripTypeCommentsAndLiterals = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder().className("Error").fieldTypeConverter((t, f, c, type) -> switch (f) {
+                        case "id" -> "@Ann('/') @Ann(\"a\\\"b\") String // c\r";
+                        case "createdAt" -> "@Ann(\"unclosed /";
+                        default -> "String // eof";
+                    }).build());
+            assertTrue(stripTypeCommentsAndLiterals.contains("public class Error {"), stripTypeCommentsAndLiterals);
+        }
+    }
 }

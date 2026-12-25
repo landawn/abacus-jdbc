@@ -1372,6 +1372,120 @@ class SpringTransactionOwnersTest extends TestBase {
         Reference.reachabilityFence(liveScope);
     }
 
+    @Test
+    void unsynchronizedNestedTracking_ignoresNullScopeAndPrunesClearedReservations() throws Exception {
+        final var owner = new SpringTransactionOwners.Owner(() -> false, "cleared-reservation");
+        owner.addUnsynchronizedNestedScope(null);
+        assertTrue(owner.activeUnsynchronizedNestedEntries().isEmpty());
+
+        final Object scope1 = new Object();
+        final Object scope2 = new Object();
+        final var res1 = new RollbackActionLog.SavepointReservation(scope1);
+        final var res2 = new RollbackActionLog.SavepointReservation(scope2);
+        owner.addUnsynchronizedPendingReservation(res1);
+        owner.addUnsynchronizedPendingReservation(res2);
+
+        final var entriesField = SpringTransactionOwners.Owner.class.getDeclaredField("unsynchronizedNestedEntries");
+        entriesField.setAccessible(true);
+        final List<?> entries = (List<?>) entriesField.get(owner);
+        final var resRefField = entries.get(0).getClass().getDeclaredField("reservationRef");
+        resRefField.setAccessible(true);
+
+        // Clear the first reservation's WeakReference and invoke removeUnsynchronizedNestedScope (hits matchesScope with null reservation).
+        ((WeakReference<?>) resRefField.get(entries.get(0))).clear();
+        owner.removeUnsynchronizedNestedScope(new Object());
+        assertEquals(List.of(res2), owner.activeUnsynchronizedNestedEntries());
+
+        // Clear the remaining reservation's WeakReference and read activeUnsynchronizedNestedEntries (hits null reservation in read path).
+        final List<?> remaining = (List<?>) entriesField.get(owner);
+        ((WeakReference<?>) resRefField.get(remaining.get(0))).clear();
+        assertTrue(owner.activeUnsynchronizedNestedEntries().isEmpty());
+        Reference.reachabilityFence(scope1);
+        Reference.reachabilityFence(scope2);
+    }
+
+    @Test
+    void activeOwnerWithCacheWrite_isNotCountedAsUnresolved() {
+        final var active = began(new Object(), new Object());
+        final var unresolved = began(new Object(), new Object());
+        try {
+            active.cacheWrite("active_count_table");
+            unresolved.cacheWrite("unresolved_count_table");
+            unresolved.uncertain();
+
+            assertFalse(active.isBlockingUnresolved());
+            assertTrue(unresolved.isBlockingUnresolved());
+            final int countWithActive = SpringTransactionOwners.unresolvedTransactionCount();
+            assertTrue(countWithActive >= 1);
+
+            active.completed();
+            assertEquals(countWithActive, SpringTransactionOwners.unresolvedTransactionCount(),
+                    "completing an active owner must not change the unresolved transaction count");
+        } finally {
+            active.completed();
+            unresolved.completed();
+        }
+    }
+
+    @Test
+    void concurrentWarnIfUnresolved_logsOnlyOnceWhenAnotherThreadAlreadyWarned() throws Exception {
+        final var ended = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final var owner = new SpringTransactionOwners.Owner(ended::get, "concurrent-warn");
+        final AtomicInteger warnings = new AtomicInteger();
+        final var monitorAcquired = new java.util.concurrent.CountDownLatch(1);
+        final var waiterStarted = new java.util.concurrent.CountDownLatch(1);
+
+        try {
+            owner.cacheWrite("concurrent_warn_table");
+            ended.set(true);
+
+            FailingLogAppender.withAppender(SpringTransactionOwners.class, "has no confirmed settlement", warnings, () -> {
+            }, () -> {
+                final Thread waiter = new Thread(() -> {
+                    waiterStarted.countDown();
+                    owner.warnIfUnresolved();
+                }, "owner-warn-waiter");
+                waiter.setDaemon(true);
+                synchronized (owner) {
+                    monitorAcquired.countDown();
+                    waiter.start();
+                    try {
+                        assertTrue(waiterStarted.await(5, java.util.concurrent.TimeUnit.SECONDS));
+                        final long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+                        while (waiter.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                            Thread.yield();
+                        }
+                        assertEquals(Thread.State.BLOCKED, waiter.getState(), "waiter should block after passing outer warned check");
+                        owner.warnIfUnresolved();
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                }
+                try {
+                    waiter.join(5_000);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+                assertFalse(waiter.isAlive());
+            });
+
+            assertEquals(1, warnings.get());
+        } finally {
+            owner.completed();
+        }
+    }
+
+    @Test
+    void truncatingADiagnosticKeepsUnpairedHighSurrogateAtTheLimit() {
+        final int limit = SpringTransactionOwners.MAX_FAILURE_MESSAGE_LENGTH;
+        final String prefix = "a".repeat(limit - 1) + "\ud83d";
+        final String message = prefix + "x".repeat(50);
+
+        assertEquals("java.sql.SQLException: " + prefix + "...", SpringTransactionOwners.describe(new SQLException(message)));
+    }
+
     /** Records a tracked transaction that is never reported ended by its status, with no name. */
     private static SpringTransactionOwners.Owner began(final Object transaction, final Object holder) {
         return SpringTransactionOwners.began(transaction, holder, () -> false, "");

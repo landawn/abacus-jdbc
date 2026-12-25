@@ -56,9 +56,11 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.function.TriConsumer;
+import com.mchange.v2.c3p0.impl.NewProxyPreparedStatement;
 import com.zaxxer.hikari.pool.HikariProxyPreparedStatement;
 
 import oracle.jdbc.internal.OraclePreparedStatement;
+import oracle.jdbc.internal.OracleStatement;
 
 class JdbcUtilLoggingTest extends JdbcUtilTestSupport {
 
@@ -713,6 +715,27 @@ class JdbcUtilLoggingTest extends JdbcUtilTestSupport {
         when(oracleStmt.toString()).thenReturn("SELECT 1 FROM DUAL");
 
         assertEquals("SELECT 1 FROM DUAL", JdbcUtil.DEFAULT_SQL_EXTRACTOR.apply(oracleStmt));
+    }
+
+    @Test
+    void defaultSqlExtractor_unwrapsC3p0AndFallsBackWhenNotWrapperOrNonPreparedOracleStatement() throws Exception {
+        final NewProxyPreparedStatement c3p0Stmt = mock(NewProxyPreparedStatement.class);
+        final Statement delegate = mock(Statement.class);
+        when(c3p0Stmt.isWrapperFor(Statement.class)).thenReturn(true);
+        when(c3p0Stmt.unwrap(Statement.class)).thenReturn(delegate);
+        when(delegate.toString()).thenReturn("SELECT 99");
+        assertEquals("SELECT 99", JdbcUtil.DEFAULT_SQL_EXTRACTOR.apply(c3p0Stmt));
+        verify(c3p0Stmt).unwrap(Statement.class);
+
+        final HikariProxyPreparedStatement nonWrapper = mock(HikariProxyPreparedStatement.class);
+        when(nonWrapper.isWrapperFor(Statement.class)).thenReturn(false);
+        when(nonWrapper.toString()).thenReturn("SELECT 100");
+        assertEquals("SELECT 100", JdbcUtil.DEFAULT_SQL_EXTRACTOR.apply(nonWrapper));
+        verify(nonWrapper, never()).unwrap(Statement.class);
+
+        final OracleStatement oracleStmt = mock(OracleStatement.class);
+        when(oracleStmt.toString()).thenReturn("SELECT 2 FROM DUAL");
+        assertEquals("SELECT 2 FROM DUAL", JdbcUtil.DEFAULT_SQL_EXTRACTOR.apply(oracleStmt));
     }
 
     // ---- JdbcFailures.logBeforeThrowing & Logger VM Error Handling ----

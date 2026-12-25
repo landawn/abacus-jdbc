@@ -885,6 +885,24 @@ class JdbcDaoCacheTest extends JdbcTestSupport {
                     assertTrue(invalidatesCachedRead(cache, new Object[] { "INSERT INTO users (name) VALUES (:name)" }, sig));
                     assertTrue(invalidatesCachedRead(cache, new Object[0], sig));
                     assertTrue(invalidatesCachedRead(cache, null, sig));
+                    assertTrue(invalidatesCachedRead(cache, new Object[] { "INSERT INTO users (name) VALUES (:name)", "not-a-collection" }, sig));
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testDaoCacheInvalidatesPrimitiveIntOrLongUpdateWhenResultIsNull() throws Exception {
+        final Method deleteById = CrudDao.class.getMethod("deleteById", Object.class);
+        final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> intSig = Tuple.of(deleteById, ImmutableList.of(Object.class), int.class);
+        final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> longSig = Tuple.of(deleteById, ImmutableList.of(Object.class), long.class);
+
+        try (Jdbc.DefaultDaoCache defaultCache = new Jdbc.DefaultDaoCache(16, 0)) {
+            for (final Jdbc.DaoCache cache : List.of(defaultCache, Jdbc.DaoCache.createByMap())) {
+                for (final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> sig : List.of(intSig, longSig)) {
+                    cache.put("method#users#1", "cached", null, null, sig);
+                    cache.update("method#users#del", null, null, null, sig);
+                    assertNull(cache.get("method#users#1", null, null, sig));
                 }
             }
         }

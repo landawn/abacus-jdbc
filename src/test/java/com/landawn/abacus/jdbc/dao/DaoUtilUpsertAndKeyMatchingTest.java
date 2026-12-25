@@ -30,6 +30,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.sql.Types;
 import java.time.DayOfWeek;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -59,6 +60,7 @@ import java.util.function.Function;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -95,6 +97,11 @@ import lombok.Data;
  * missing-key probing, and alias/collation candidate normalization.
  */
 public class DaoUtilUpsertAndKeyMatchingTest extends TestBase {
+
+    @BeforeAll
+    static void registerProbingScalarType() {
+        TypeFactory.registerType(ProbingScalar.class, new ProbingScalarType());
+    }
 
     // ==================== Missing-Key Verification ====================
 
@@ -976,6 +983,101 @@ public class DaoUtilUpsertAndKeyMatchingTest extends TestBase {
         public Unavailable unavailable;
         @Type(enumerated = EnumType.ORDINAL)
         public Distinct distinct;
+        @Type(enumerated = EnumType.ORDINAL)
+        public ByteDistinct byteDistinct;
+        @Type(enumerated = EnumType.ORDINAL)
+        public ProbingEnum probingEnum;
+        @Type(enumerated = EnumType.ORDINAL)
+        public Code plainOrdinal;
+        @Type(enumerated = EnumType.ORDINAL)
+        public StringCodeEnum stringCode;
+    }
+
+    public enum StringCodeEnum {
+        A, B;
+
+        @JsonXmlValue
+        public String code() {
+            return name().toLowerCase();
+        }
+
+        @JsonXmlCreator
+        public static StringCodeEnum of(final String code) {
+            return "a".equals(code) ? A : B;
+        }
+    }
+
+    public enum ByteDistinct {
+        FIRST, SECOND;
+
+        @JsonXmlValue
+        public byte code() {
+            return (byte) (ordinal() + 1);
+        }
+
+        @JsonXmlCreator
+        public static ByteDistinct of(final byte code) {
+            return code == 1 ? FIRST : SECOND;
+        }
+    }
+
+    public static final class ProbingScalar {
+        private final String value;
+
+        public ProbingScalar(final String value) {
+            this.value = value;
+        }
+
+        public String value() {
+            return value;
+        }
+    }
+
+    public static final class ProbingScalarType extends AbstractType<ProbingScalar> {
+        static final AtomicBoolean PROBED = new AtomicBoolean();
+
+        public ProbingScalarType() {
+            super(ProbingScalar.class.getName());
+        }
+
+        @Override
+        public Class<ProbingScalar> javaType() {
+            return ProbingScalar.class;
+        }
+
+        @Override
+        public String stringOf(final ProbingScalar x) {
+            return x == null ? null : x.value();
+        }
+
+        @Override
+        public ProbingScalar valueOf(final String str) {
+            return str == null ? null : new ProbingScalar(str);
+        }
+
+        @Override
+        public void set(final PreparedStatement stmt, final int columnIndex, final ProbingScalar x) throws SQLException {
+            // Exercise 0-arg boolean/int/long return paths and 3-arg non-integer binding on the probe proxy
+            PROBED.set(true);
+            assertFalse(stmt.isClosed());
+            assertEquals(0, stmt.getFetchSize());
+            assertEquals(0L, stmt.getLargeMaxRows());
+            stmt.setObject(columnIndex, stringOf(x), Types.VARCHAR);
+        }
+    }
+
+    public enum ProbingEnum {
+        ONLY;
+
+        @JsonXmlValue
+        public ProbingScalar code() {
+            return new ProbingScalar("only");
+        }
+
+        @JsonXmlCreator
+        public static ProbingEnum of(final ProbingScalar code) {
+            return ONLY;
+        }
     }
 
     public enum Empty {
@@ -1377,5 +1479,110 @@ public class DaoUtilUpsertAndKeyMatchingTest extends TestBase {
         public void setCode(final String code) {
             this.value = code;
         }
+    }
+
+    private static final class SubAtomicInteger extends AtomicInteger {
+        private static final long serialVersionUID = 1L;
+    }
+
+    private static final class SubAtomicLong extends AtomicLong {
+        private static final long serialVersionUID = 1L;
+    }
+
+    private static final class SubAtomicBoolean extends AtomicBoolean {
+        private static final long serialVersionUID = 1L;
+    }
+
+    @Test
+    void testUpsertMatchPropNamesRequiresMatchingDaoAndCondition() throws SQLException {
+        final Dao<?, ?> dao1 = Mockito.mock(Dao.class);
+        final Dao<?, ?> dao2 = Mockito.mock(Dao.class);
+        final Condition cond1 = Mockito.mock(Condition.class);
+        final Condition cond2 = Mockito.mock(Condition.class);
+
+        DaoUtil.withUpsertMatchPropNames(dao1, cond1, List.of("code"), () -> {
+            assertEquals(List.of("code"), DaoUtil.upsertMatchPropNames(dao1, cond1));
+            assertNull(DaoUtil.upsertMatchPropNames(dao2, cond1));
+            assertNull(DaoUtil.upsertMatchPropNames(dao1, cond2));
+            return null;
+        });
+        assertNull(DaoUtil.upsertMatchPropNames(dao1, cond1));
+    }
+
+    @Test
+    void testTextCandidateEqualsCoversSameRefNonCandidateHashMismatchFoldedMatchAndHashCollision() {
+        final Object az = DaoUtil.normalizedMatchCandidate("az");
+        final Object azSame = DaoUtil.normalizedMatchCandidate("az");
+        final Object azUpper = DaoUtil.normalizedMatchCandidate("AZ");
+        final Object hashCollision = DaoUtil.normalizedMatchCandidate("b[");
+        final Object differentHash = DaoUtil.normalizedMatchCandidate("xy");
+
+        assertEquals(az.hashCode(), hashCollision.hashCode());
+        assertTrue(az.equals(az));
+        assertFalse(az.equals("az"));
+        assertFalse(az.equals(null));
+        assertFalse(az.equals(differentHash));
+        assertTrue(az.equals(azSame));
+        assertTrue(az.equals(azUpper));
+        assertFalse(az.equals(hashCollision));
+    }
+
+    @Test
+    void testHasIdentityKeyTypeDetectsAtomicSubclasses() {
+        assertTrue(DaoUtil.hasIdentityKeyType(SubAtomicInteger.class));
+        assertTrue(DaoUtil.hasIdentityKeyType(SubAtomicLong.class));
+        assertTrue(DaoUtil.hasIdentityKeyType(SubAtomicBoolean.class));
+        assertFalse(DaoUtil.hasIdentityKeyType(String.class));
+    }
+
+    @Test
+    void testProbeDistinctIntegersCoversByteBindingsAndMultiCallNonIntegerBindings() {
+        final BeanInfo info = ParserUtil.getBeanInfo(Bindings.class);
+        final PropInfo ordinalProp = info.getPropInfo("plainOrdinal");
+        assertFalse(DaoUtil.mayHaveKeyAliasesFor(ordinalProp));
+        assertFalse(DaoUtil.mayMatchOutsideHintFor(ordinalProp));
+
+        final PropInfo byteProp = info.getPropInfo("byteDistinct");
+        assertFalse(DaoUtil.mayHaveKeyAliasesFor(byteProp));
+        assertFalse(DaoUtil.mayMatchOutsideHintFor(byteProp));
+
+        final PropInfo stringCodeProp = info.getPropInfo("stringCode");
+        assertTrue(DaoUtil.mayHaveKeyAliasesFor(stringCodeProp));
+        assertTrue(DaoUtil.mayMatchOutsideHintFor(stringCodeProp));
+
+        final PropInfo probingProp = info.getPropInfo("probingEnum");
+        assertTrue(DaoUtil.mayHaveKeyAliasesFor(probingProp));
+        assertTrue(DaoUtil.mayMatchOutsideHintFor(probingProp));
+        assertTrue(ProbingScalarType.PROBED.get());
+    }
+
+    @Test
+    void testTypedEqualWithNullPropInfoLeavesValueUnwrapped() {
+        final Condition cond = DaoUtil.typedEqual("name", "Alice", null);
+        assertEquals("Alice", ((com.landawn.abacus.query.condition.Equal) cond).propValue());
+    }
+
+    @Test
+    void testIdValuesKeyEqualsRejectsNonKeyObject() {
+        final Object key = DaoUtil.valueKey(new byte[] { 1, 2 });
+        assertFalse(key.equals("not-a-key"));
+        assertFalse(key.equals(null));
+    }
+
+    @Test
+    void testIdsToConditionRejectsMixedMapWithNonMapOrEntityId() {
+        final BeanInfo info = ParserUtil.getBeanInfo(CompositeKeyRow.class);
+        final List<String> idNames = List.of("code", "line");
+        final Map<String, Object> validMap = Map.of("code", "a", "line", 1);
+        final Object mapAndEntityId = Mockito.mock(Map.class, Mockito.withSettings().extraInterfaces(com.landawn.abacus.util.EntityId.class));
+
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.distinctIds(Arrays.asList(validMap, mapAndEntityId), idNames, info));
+        assertThrows(IllegalArgumentException.class, () -> DaoUtil.distinctIds(Arrays.asList(validMap, "not-a-map"), idNames, info));
+    }
+
+    @Test
+    void testMergeIgnoredPropNamesWithNullIdAndExtraCollections() {
+        final Set<String> ignored = DaoUtil.mergeIgnoredPropNames(TypedRow.class, null, null);
+        assertTrue(ignored.isEmpty());
     }
 }

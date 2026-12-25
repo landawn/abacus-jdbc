@@ -891,4 +891,174 @@ class DaoConditionsTest {
 
         assertThrows(IllegalArgumentException.class, () -> ADAPTER.adapt(criteria));
     }
+
+    @Test
+    void membershipBinaryWithNonListValueAdaptsOperandAndInvalidStructuralChildrenAreRejected() {
+        // Binary with IN operator whose value is not a List falls back to operand(value).
+        final Binary inExpr = Filters.binary("id", Operator.IN, Filters.expr("old_expr"));
+        final Binary adapted = assertInstanceOf(Binary.class, ADAPTER.adapt(inExpr));
+        assertEquals(Filters.expr("new_expr"), adapted.propValue());
+
+        // Criteria, Join, and SubQuery are rejected as predicates inside a custom Junction or Where.
+        final List<Condition> invalidChildren = List.of(Criteria.builder().build(), Filters.join("t", Filters.on("t.id", "u.id")),
+                new SubQuery("events", "id", Filters.eq("id", 1L)));
+        for (final Condition invalid : invalidChildren) {
+            final Junction group = new Junction(Operator.OR) {
+                @Override
+                public ImmutableList<Condition> conditions() {
+                    return ImmutableList.of(invalid);
+                }
+            };
+            final Where where = new Where(Filters.eq("id", 1L)) {
+                @Override
+                public Condition condition() {
+                    return invalid;
+                }
+            };
+            assertThrows(IllegalArgumentException.class, () -> ADAPTER.adapt(group), invalid.getClass().getSimpleName());
+            assertThrows(IllegalArgumentException.class, () -> ADAPTER.adapt(where), invalid.getClass().getSimpleName());
+        }
+    }
+
+    @Test
+    void unchangedBuiltInSubgroupsJoinsUsingAndSortClausesAreReusedAcrossRebuilds() {
+        // Unchanged built-in OR inside rebuilt AND hits SnapshotFrame.finish() with changed == null;
+        // a built-in OR with two custom operands hits SnapshotFrame.advance() with changed != null on the second operand.
+        final Condition unchangedOr = Filters.or(Filters.eq("id", 1L), Filters.eq("score", 2));
+        final Junction rebuilt = assertInstanceOf(Junction.class, ADAPTER.adapt(Filters.and(unchangedOr, Filters.expr("old_expr"))));
+        assertSame(unchangedOr, rebuilt.conditions().get(0));
+        assertEquals(Filters.expr("new_expr"), rebuilt.conditions().get(1));
+
+        final AtomicInteger firstReads = new AtomicInteger();
+        final AtomicInteger secondReads = new AtomicInteger();
+        final Condition twoCustomOr = Filters.or(countingOperand(firstReads, true), countingOperand(secondReads, true));
+        final Condition parentWithTwoCustom = Filters.and(twoCustomOr, Filters.expr("old_expr"));
+        firstReads.set(0);
+        secondReads.set(0);
+        final Condition rebuiltTwoCustom = ADAPTER.adapt(parentWithTwoCustom);
+        assertEquals(1, firstReads.get());
+        assertEquals(1, secondReads.get());
+        assertTrue(rebuiltTwoCustom.toString().contains("new_expr"));
+
+        // Unchanged Join (not a Clause) and unchanged built-in GroupBy/OrderBy with non-SqlExpression operands inside a rebuilt Criteria.
+        final var join = Filters.join("t", Filters.on("t.id", "u.id"));
+        final var groupBy = Filters.groupBy(Filters.eq("id", 1L));
+        final var orderBy = Filters.orderBy(Filters.eq("score", 2));
+        final Criteria criteria = Criteria.builder().add(join).where(Filters.expr("old_expr = 1")).add(groupBy).add(orderBy).build();
+        final Criteria adaptedCriteria = assertInstanceOf(Criteria.class, ADAPTER.adapt(criteria));
+        assertSame(join, adaptedCriteria.joins().get(0));
+        assertSame(groupBy, adaptedCriteria.groupBy());
+        assertSame(orderBy, adaptedCriteria.orderBy());
+        assertTrue(adaptedCriteria.where().toString().contains("new_expr = 1"));
+
+        // Join whose table changes while its Using clause is unchanged keeps the Using instance directly.
+        final var using = Filters.using("id");
+        final var leftJoin = Filters.leftJoin("old_column", using);
+        final var adaptedJoin = ADAPTER.adapt(leftJoin);
+        assertEquals(leftJoin.toString().replace("old_column", "new_column"), adaptedJoin.toString());
+    }
+
+    @Test
+    void customOnWithMismatchedOperatorIsLeftForJoinValidation() {
+        final AtomicBoolean built = new AtomicBoolean();
+        final On customOn = new On(Filters.eq("t.id", 1L)) {
+            @Override
+            public Operator operator() {
+                return built.get() ? Operator.WHERE : Operator.ON;
+            }
+        };
+        final var join = Filters.join("old_column", customOn);
+        built.set(true);
+        assertThrows(IllegalArgumentException.class, () -> ADAPTER.adapt(join));
+    }
+
+    @Test
+    void capturedQuantifierHandlesBuiltInAndMismatchedCustomValues() {
+        final SubQuery unchangedQuery = new SubQuery("events", "id", Filters.eq("id", 5L));
+
+        // Built-in quantifier on a renamed column returns the built-in value directly.
+        final All builtInAll = Filters.all(unchangedQuery);
+        final Binary adaptedBuiltIn = assertInstanceOf(Binary.class, ADAPTER.adapt(Filters.eq("old_column", builtInAll)));
+        assertSame(builtInAll, adaptedBuiltIn.propValue());
+        assertEquals("new_column", adaptedBuiltIn.propName());
+
+        // Custom non-quantifier Condition (custom SubQuery) as Binary value falls through to return value.
+        final SubQuery customSubQuery = new SubQuery("events", "id", Filters.eq("id", 5L)) {
+        };
+        final Binary adaptedSubQuery = assertInstanceOf(Binary.class, ADAPTER.adapt(Filters.eq("old_column", customSubQuery)));
+        assertSame(customSubQuery, adaptedSubQuery.propValue());
+
+        // Custom All, Any, Some with mismatched operator or non-SubQuery condition fall through to return value for constructor validation.
+        final AtomicBoolean mutate = new AtomicBoolean();
+        final List<Condition> mismatchedQuantifiers = List.of(new All(unchangedQuery) {
+            @Override
+            public Operator operator() {
+                return mutate.get() ? Operator.ANY : Operator.ALL;
+            }
+        }, new All(unchangedQuery) {
+            @Override
+            public Condition condition() {
+                return mutate.get() ? Filters.eq("id", 1L) : unchangedQuery;
+            }
+        }, new Any(unchangedQuery) {
+            @Override
+            public Operator operator() {
+                return mutate.get() ? Operator.ALL : Operator.ANY;
+            }
+        }, new Any(unchangedQuery) {
+            @Override
+            public Condition condition() {
+                return mutate.get() ? Filters.eq("id", 1L) : unchangedQuery;
+            }
+        }, new Some(unchangedQuery) {
+            @Override
+            public Operator operator() {
+                return mutate.get() ? Operator.ALL : Operator.SOME;
+            }
+        }, new Some(unchangedQuery) {
+            @Override
+            public Condition condition() {
+                return mutate.get() ? Filters.eq("id", 1L) : unchangedQuery;
+            }
+        });
+        for (final Condition quantifier : mismatchedQuantifiers) {
+            mutate.set(false);
+            final Binary binary = Filters.eq("old_column", quantifier);
+            mutate.set(true);
+            assertThrows(IllegalArgumentException.class, () -> ADAPTER.adapt(binary));
+        }
+    }
+
+    @Test
+    void capturedClauseLeavesCustomClausesWithMismatchedOperatorsForCriteriaValidation() {
+        final Condition changedWhere = Filters.expr("old_expr = 1");
+        final AtomicBoolean mutate = new AtomicBoolean();
+
+        final List<Criteria> mismatched = List.of(Criteria.builder().where(changedWhere).add(new OrderBy(Filters.expr("id")) {
+            @Override
+            public Operator operator() {
+                return mutate.get() ? Operator.HAVING : Operator.ORDER_BY;
+            }
+        }).build(), Criteria.builder().where(changedWhere).add(new OrderBy(Filters.expr("id")) {
+            @Override
+            public Operator operator() {
+                return mutate.get() ? Operator.GROUP_BY : Operator.ORDER_BY;
+            }
+        }).build(), Criteria.builder().where(changedWhere).groupBy("score").add(new Having(Filters.eq("score", 1)) {
+            @Override
+            public Operator operator() {
+                return mutate.get() ? Operator.ORDER_BY : Operator.HAVING;
+            }
+        }).build(), Criteria.builder().where(changedWhere).groupBy("score").add(new Having(Filters.eq("score", 1)) {
+            @Override
+            public Operator operator() {
+                return mutate.get() ? Operator.LIMIT : Operator.HAVING;
+            }
+        }).build());
+
+        mutate.set(true);
+        for (final Criteria criteria : mismatched) {
+            assertThrows(IllegalArgumentException.class, () -> ADAPTER.adapt(criteria));
+        }
+    }
 }

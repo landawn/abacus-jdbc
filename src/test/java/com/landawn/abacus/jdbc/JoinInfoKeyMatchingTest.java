@@ -342,6 +342,108 @@ class JoinInfoKeyMatchingTest extends TestBase {
         assertTrue(verifyFetchSizes.contains(2), "Expected fetch size hint 2, got: " + verifyFetchSizes);
     }
 
+    @Test
+    void loadBatch_emptyEntitiesAndEmptyGroupsSkipVerificationAndAssignEmpty() throws SQLException {
+        // Empty entities list hits assignJoinPropEntities early return (entities.isEmpty()).
+        try (PreparedQuery emptyBatch = mockRow(null)) {
+            matchJoin("items").loadBatch(List.of(), emptyBatch, subset -> {
+                throw new AssertionError("Should not verify when entities is empty");
+            });
+        }
+
+        // Non-empty owners with verifyKeyAliases == true and empty batch result skips verifyOwnerKeys.
+        final MatchOwner owner = matchOwner("ABC");
+        try (PreparedQuery emptyBatch = mockRow(null)) {
+            matchJoin("items").loadBatch(List.of(owner), emptyBatch, subset -> {
+                throw new AssertionError("Should not verify when groups is empty");
+            });
+        }
+        assertNotNull(owner.getItems());
+        assertTrue(owner.getItems().isEmpty());
+    }
+
+    @Test
+    void loadBatch_doubleKeyWithoutUnmatchedCheckCoversFastPathAndVerifyAllPath() throws SQLException {
+        // Double join key has verifyKeyAliases == true (signed zero -0.0/0.0) and checkUnmatchedKeys == false.
+        final JoinInfo scoreJoin = matchJoin("byScore");
+        final MatchOwner matched = matchOwner("a");
+        matched.setScore(1.5d);
+        final MatchOwner unmatched = matchOwner("b");
+        unmatched.setScore(2.5d);
+
+        // Fast path: 1 group matches 1 of 2 owners, !checkUnmatchedKeys returns without re-querying.
+        try (PreparedQuery batch = mockScoreRow(1.5d)) {
+            scoreJoin.loadBatch(List.of(matched, unmatched), batch, subset -> {
+                throw new AssertionError("Fast path must not re-query when !checkUnmatchedKeys");
+            });
+        }
+        assertEquals(1, matched.getByScore().size());
+        assertTrue(unmatched.getByScore().isEmpty());
+
+        // Verify-all path: unknown score from batch forces rechecking each owner with probe == false (!checkUnmatchedKeys).
+        final List<MatchOwner> checked = new ArrayList<>();
+        try (PreparedQuery batch = mockScoreRow(9.5d)) {
+            scoreJoin.loadBatch(List.of(matched, unmatched), batch, subset -> {
+                assertEquals(1, subset.size());
+                final MatchOwner candidate = (MatchOwner) subset.getFirst();
+                checked.add(candidate);
+                return mockScoreRow(candidate == matched ? 1.5d : null);
+            });
+        }
+        assertEquals(List.of(matched, unmatched), checked);
+        assertEquals(1, matched.getByScore().size());
+        assertTrue(unmatched.getByScore().isEmpty());
+    }
+
+    @Test
+    void loadBatch_unknownSpellingWithThreeOwnersShortCircuitsFullBatchProbe() throws SQLException {
+        // With 3 distinct owners and an unrelated unknown returned spelling ("Z"), verifyAll is true and
+        // missing.size() == entities.size() == 3, so verifyMissingKeys invokes the predicate with all 3 indexes
+        // and JoinInfo short-circuits with true without issuing a full 3-owner batch probe.
+        final MatchOwner a = matchOwner("A");
+        final MatchOwner b = matchOwner("B");
+        final MatchOwner c = matchOwner("C");
+        final List<List<?>> probes = new ArrayList<>();
+
+        try (PreparedQuery batch = mockRow("Z")) {
+            matchJoin("items").loadBatch(List.of(a, b, c), batch, subset -> {
+                probes.add(subset);
+                return mockRow(subset.contains(a) ? "Z" : null);
+            });
+        }
+
+        // Must never re-query the full 3-owner batch.
+        assertTrue(probes.stream().noneMatch(subset -> subset.size() == 3), probes.toString());
+        assertEquals(1, a.getItems().size());
+        assertTrue(b.getItems().isEmpty());
+        assertTrue(c.getItems().isEmpty());
+    }
+
+    @Test
+    void setJoinPropEntities_compositeJoinWithNonContainerMapKeyFallsBackToWrapper() {
+        final MatchOwner owner = matchOwner("X");
+        final MatchItem item = new MatchItem();
+        // Passing a non-Tuple/List/Object[] key in the map exercises the Wrapper.of fallback in comparisonKey().
+        matchJoin("byPrice").setJoinPropEntities(List.of(owner), Map.of("nonCompositeKey", List.of(item)));
+        assertTrue(owner.getByPrice().isEmpty());
+    }
+
+    private static PreparedQuery mockScoreRow(final Double score) throws SQLException {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final ResultSet rows = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        when(statement.executeQuery()).thenReturn(rows);
+        when(rows.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnLabel(1)).thenReturn("score");
+        when(rows.next()).thenReturn(score != null, false);
+        when(rows.getObject(1)).thenReturn(score);
+        if (score != null) {
+            when(rows.getDouble(1)).thenReturn(score);
+        }
+        return new PreparedQuery(statement);
+    }
+
     // ---- Null composite keys ----
 
     @ParameterizedTest(name = "{0} components, null at position {1}")
@@ -1317,6 +1419,7 @@ class JoinInfoKeyMatchingTest extends TestBase {
         private BigDecimal price;
         private String region;
         private byte[] token;
+        private Double score;
         @JoinedBy("code")
         private List<MatchItem> items;
         @JoinedBy("code")
@@ -1327,6 +1430,8 @@ class JoinInfoKeyMatchingTest extends TestBase {
         private List<MatchItem> byRegion;
         @JoinedBy("token")
         private List<MatchItem> byToken;
+        @JoinedBy("score")
+        private List<MatchItem> byScore;
         private StringBuilder alias;
         @JoinedBy("alias")
         private List<MatchItem> byAlias;
@@ -1345,6 +1450,7 @@ class JoinInfoKeyMatchingTest extends TestBase {
         private BigDecimal price;
         private String region;
         private byte[] token;
+        private Double score;
     }
 
     @Data

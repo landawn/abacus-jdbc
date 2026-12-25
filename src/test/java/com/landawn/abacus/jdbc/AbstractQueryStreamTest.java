@@ -2105,6 +2105,154 @@ class AbstractQueryStreamTest extends AbstractQueryTestSupport {
         verify(conn).close();
     }
 
+    @Test
+    void directNextAtEofAfterReadingRowThrowsNoSuchElementException() throws SQLException {
+        final PreparedStatement ps = mock(PreparedStatement.class);
+        final ResultSet rs = mock(ResultSet.class);
+        when(ps.executeQuery()).thenReturn(rs);
+        when(rs.next()).thenReturn(true, false);
+        when(rs.getString(1)).thenReturn("only");
+
+        try (Stream<String> stream = new PreparedQuery(ps).stream(r -> r.getString(1))) {
+            final Iterator<String> it = stream.iterator();
+            assertEquals("only", it.next());
+            final NoSuchElementException ex = assertThrows(NoSuchElementException.class, it::next);
+            assertEquals("No further query result", ex.getMessage());
+        }
+
+        verify(rs).close();
+        verify(ps).close();
+    }
+
+    @Test
+    void directNextBeforeOpeningReportsClosedVsEmptyStream() throws SQLException {
+        final PreparedStatement psClosed = mock(PreparedStatement.class);
+        final Stream<String> closedStream = new PreparedQuery(psClosed).stream(r -> r.getString(1));
+        final Iterator<String> closedIt = Stream.iteratorWithoutCloseWarning(closedStream);
+        closedStream.close();
+        final NoSuchElementException closedEx = assertThrows(NoSuchElementException.class, closedIt::next);
+        assertEquals("Query stream is closed", closedEx.getMessage());
+        verify(psClosed).close();
+
+        final PreparedStatement psEmpty = mock(PreparedStatement.class);
+        final ResultSet rsEmpty = mock(ResultSet.class);
+        when(psEmpty.executeQuery()).thenReturn(rsEmpty);
+        when(rsEmpty.next()).thenReturn(false);
+        try (Stream<String> emptyStream = new PreparedQuery(psEmpty).stream(r -> r.getString(1))) {
+            final Iterator<String> emptyIt = Stream.iteratorWithoutCloseWarning(emptyStream);
+            final NoSuchElementException emptyEx = assertThrows(NoSuchElementException.class, emptyIt::next);
+            assertEquals("No further query result", emptyEx.getMessage());
+        }
+        verify(rsEmpty).close();
+        verify(psEmpty).close();
+    }
+
+    @Test
+    void reentrantNextAfterClosingInsideMapperThrowsStreamClosed() throws SQLException {
+        final PreparedStatement ps = mock(PreparedStatement.class);
+        final ResultSet rs = mock(ResultSet.class);
+        when(ps.executeQuery()).thenReturn(rs);
+        when(rs.next()).thenReturn(true, false);
+
+        final AtomicReference<Stream<String>> streamRef = new AtomicReference<>();
+        final AtomicReference<Iterator<String>> iterRef = new AtomicReference<>();
+        final AtomicReference<NoSuchElementException> innerFailure = new AtomicReference<>();
+
+        final Stream<String> stream = new PreparedQuery(ps).stream(r -> {
+            streamRef.get().close();
+            innerFailure.set(assertThrows(NoSuchElementException.class, () -> iterRef.get().next()));
+            return "mapped";
+        });
+        streamRef.set(stream);
+
+        try (stream) {
+            final Iterator<String> it = Stream.iteratorWithoutCloseWarning(stream);
+            iterRef.set(it);
+            assertEquals("mapped", it.next());
+        }
+
+        assertNotNull(innerFailure.get());
+        assertEquals("Query stream is closed", innerFailure.get().getMessage());
+        verify(rs).close();
+        verify(ps).close();
+    }
+
+    @Test
+    void deferredCloseFailureWithNullMappedValueDoesNotAttemptRelease() throws SQLException {
+        // Case 1: mixed != null && value == null
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final ResultSet rs = mock(ResultSet.class);
+            final ResultSetMetaData md = mock(ResultSetMetaData.class);
+            when(ps.executeQuery()).thenReturn(rs);
+            when(rs.getMetaData()).thenReturn(md);
+            when(md.getColumnCount()).thenReturn(1);
+            when(md.getColumnLabel(1)).thenReturn("name");
+            when(rs.next()).thenReturn(true, false);
+
+            final IllegalStateException closeFailure = new IllegalStateException("deferred close failed (mixed)");
+            final AtomicReference<Stream<Object>> streamRef = new AtomicReference<>();
+            final Jdbc.ColumnGetter<Object> getter = (r, index) -> {
+                streamRef.get().close();
+                return null;
+            };
+            final Jdbc.BiRowMapper<Object> mixedMapper = Jdbc.BiRowMapper.builder().get("name", getter).to(Object.class);
+            assertTrue(mixedMapper instanceof Jdbc.MixedColumns);
+
+            final PreparedQuery pq = new PreparedQuery(ps).onClose(() -> {
+                throw closeFailure;
+            });
+            try (Stream<Object> stream = pq.stream(mixedMapper)) {
+                streamRef.set(stream);
+                assertSame(closeFailure, assertThrows(IllegalStateException.class, stream::toList));
+            }
+            verify(rs).close();
+            verify(ps).close();
+        }
+
+        // Case 2: mixed == null && shape != ResultShape.OTHER && value == null
+        {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final ResultSet rs = mock(ResultSet.class);
+            when(ps.executeQuery()).thenReturn(rs);
+            when(rs.next()).thenReturn(true, false);
+
+            final IllegalStateException closeFailure = new IllegalStateException("deferred close failed (owned)");
+            final PreparedQuery pq = new PreparedQuery(ps).onClose(() -> {
+                throw closeFailure;
+            });
+            try (Stream<Object> stream = pq.stream(Jdbc.Columns.ColumnOne.GET_OBJECT)) {
+                when(rs.getObject(1)).thenAnswer(inv -> {
+                    stream.close();
+                    return null;
+                });
+                assertSame(closeFailure, assertThrows(IllegalStateException.class, stream::toList));
+            }
+            verify(rs).close();
+            verify(ps).close();
+        }
+    }
+
+    @Test
+    void streamAllResultSetsWithPriorHandleTrackerHandlesNullExtractedResult() throws SQLException {
+        final PreparedStatement ps = mock(PreparedStatement.class);
+        final ResultSet rs = mock(ResultSet.class);
+        when(ps.execute()).thenReturn(true);
+        when(ps.getResultSet()).thenReturn(rs);
+        when(ps.getMoreResults()).thenReturn(false);
+        when(ps.getUpdateCount()).thenReturn(-1);
+
+        final Jdbc.OwnedResultExtractor<Object> nullExtractor = r -> null;
+        try (Stream<Object> stream = new PreparedQuery(ps).streamAllResultSets(nullExtractor)) {
+            final List<Object> results = stream.toList();
+            assertEquals(1, results.size());
+            assertNull(results.getFirst());
+        }
+
+        verify(rs).close();
+        verify(ps).close();
+    }
+
     @SuppressWarnings("unchecked")
     private static <X extends Throwable> void throwUndeclared(final Throwable failure) throws X {
         throw (X) failure;

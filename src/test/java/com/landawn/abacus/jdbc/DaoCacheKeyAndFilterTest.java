@@ -2269,4 +2269,386 @@ class DaoCacheKeyAndFilterTest extends TestBase {
                     Arguments.of(ImmutableNavigableMap.class, ImmutableNavigableMap.wrap(descendingMap())), Arguments.of(CustomMap.class, custom));
         }
     }
+
+    @Nested
+    @TestInstance(Lifecycle.PER_CLASS)
+    class JsonCacheKeyAndShapeBranches {
+
+        public enum TwoConstantSubclassesEnum {
+            ONE {
+                @SuppressWarnings("unused")
+                int code() {
+                    return 1;
+                }
+            },
+            TWO {
+                @SuppressWarnings("unused")
+                int code() {
+                    return 2;
+                }
+            }
+        }
+
+        public enum SubclassJsonXmlValueEnum {
+            FIRST {
+                @com.landawn.abacus.annotation.JsonXmlValue
+                public String encoded() {
+                    return "f";
+                }
+            },
+            SECOND
+        }
+
+        public enum JacksonJsonValueEnum {
+            A, B;
+
+            @com.fasterxml.jackson.annotation.JsonValue
+            public String wire() {
+                return name().toLowerCase();
+            }
+        }
+
+        public enum DeprecatedOnlyEnum {
+            @Deprecated
+            ONLY;
+
+            @Deprecated
+            public int tag() {
+                return 1;
+            }
+        }
+
+        @JsonXmlConfig
+        public enum ConfiguredEnum {
+            X, Y
+        }
+
+        public static class SafeEnumHolderBean {
+            private TwoConstantSubclassesEnum sub;
+            private DeprecatedOnlyEnum dep;
+            @JsonXmlField(name = "label_alias")
+            private String label;
+
+            public SafeEnumHolderBean(final TwoConstantSubclassesEnum sub, final DeprecatedOnlyEnum dep, final String label) {
+                this.sub = sub;
+                this.dep = dep;
+                this.label = label;
+            }
+
+            public TwoConstantSubclassesEnum getSub() {
+                return sub;
+            }
+
+            public void setSub(final TwoConstantSubclassesEnum sub) {
+                this.sub = sub;
+            }
+
+            public DeprecatedOnlyEnum getDep() {
+                return dep;
+            }
+
+            public void setDep(final DeprecatedOnlyEnum dep) {
+                this.dep = dep;
+            }
+
+            public String getLabel() {
+                return label;
+            }
+
+            public void setLabel(final String label) {
+                this.label = label;
+            }
+        }
+
+        public static class UnsafeSubclassJsonValueBean {
+            private SubclassJsonXmlValueEnum val;
+
+            public UnsafeSubclassJsonValueBean(final SubclassJsonXmlValueEnum val) {
+                this.val = val;
+            }
+
+            public SubclassJsonXmlValueEnum getVal() {
+                return val;
+            }
+
+            public void setVal(final SubclassJsonXmlValueEnum val) {
+                this.val = val;
+            }
+        }
+
+        public static class UnsafeJacksonJsonValueBean {
+            private JacksonJsonValueEnum val;
+
+            public UnsafeJacksonJsonValueBean(final JacksonJsonValueEnum val) {
+                this.val = val;
+            }
+
+            public JacksonJsonValueEnum getVal() {
+                return val;
+            }
+
+            public void setVal(final JacksonJsonValueEnum val) {
+                this.val = val;
+            }
+        }
+
+        public static class UnsafeConfiguredEnumBean {
+            private ConfiguredEnum val;
+
+            public UnsafeConfiguredEnumBean(final ConfiguredEnum val) {
+                this.val = val;
+            }
+
+            public ConfiguredEnum getVal() {
+                return val;
+            }
+
+            public void setVal(final ConfiguredEnum val) {
+                this.val = val;
+            }
+        }
+
+        public static class TransientFieldBean {
+            private String name;
+            private transient int secret;
+
+            public TransientFieldBean(final String name, final int secret) {
+                this.name = name;
+                this.secret = secret;
+            }
+
+            public String getName() {
+                return name;
+            }
+
+            public void setName(final String name) {
+                this.name = name;
+            }
+
+            public int getSecret() {
+                return secret;
+            }
+
+            public void setSecret(final int secret) {
+                this.secret = secret;
+            }
+        }
+
+        public static class LossyTypeFieldBean {
+            @JsonXmlField(type = "String")
+            private int code;
+
+            public LossyTypeFieldBean(final int code) {
+                this.code = code;
+            }
+
+            public int getCode() {
+                return code;
+            }
+
+            public void setCode(final int code) {
+                this.code = code;
+            }
+        }
+
+        public static class LossyNumberFormatBean {
+            @JsonXmlField(numberFormat = "0.00")
+            private double amount;
+
+            public LossyNumberFormatBean(final double amount) {
+                this.amount = amount;
+            }
+
+            public double getAmount() {
+                return amount;
+            }
+
+            public void setAmount(final double amount) {
+                this.amount = amount;
+            }
+        }
+
+        public static class LossyDateFormatBean {
+            @JsonXmlField(dateFormat = "yyyy-MM-dd")
+            private String text;
+
+            public LossyDateFormatBean(final String text) {
+                this.text = text;
+            }
+
+            public String getText() {
+                return text;
+            }
+
+            public void setText(final String text) {
+                this.text = text;
+            }
+        }
+
+        public static class CustomNonBuiltInCondition extends com.landawn.abacus.query.condition.AbstractCondition {
+            public CustomNonBuiltInCondition() {
+                super(com.landawn.abacus.query.condition.Operator.EMPTY);
+            }
+
+            @Override
+            public com.landawn.abacus.util.ImmutableList<Object> parameters() {
+                return ImmutableList.empty();
+            }
+
+            @Override
+            public String toSql(final com.landawn.abacus.util.NamingPolicy namingPolicy) {
+                return "1=1";
+            }
+        }
+
+        public interface SelfIterable extends Iterable<SelfIterable> {
+        }
+
+        public static class ShapeEntity {
+            @Id
+            public long id;
+            public String name;
+        }
+
+        @CacheResult(enabled = true, filter = { "get_by" })
+        public interface UnderscoreFilterAndShapeDao extends ReadOnlyCrudDao<ShapeEntity, Long, UnderscoreFilterAndShapeDao> {
+            @Query("SELECT id FROM shape_entity WHERE id = ?")
+            Object get_by_id(int id) throws SQLException;
+
+            @CacheResult(enabled = true)
+            @Query("SELECT id, name FROM shape_entity WHERE id = ?")
+            List<Map<String, Object>> getRow(int id) throws SQLException;
+
+            @CacheResult(enabled = true)
+            default com.landawn.abacus.util.Tuple<?> rawTuple() {
+                return com.landawn.abacus.util.Tuple.of("a");
+            }
+
+            @CacheResult(enabled = true)
+            default SelfIterable selfIterable() {
+                return null;
+            }
+
+            @CacheResult(enabled = true)
+            default List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<String>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>> deepNested() {
+                return List.of();
+            }
+        }
+
+        @Test
+        void jsonCacheKeyArguments_coversEmptyArgsBeanEnumsLossyFieldsAndConditions() {
+            final CustomNonBuiltInCondition customCond = new CustomNonBuiltInCondition();
+            assertNotNull(DaoImpl.cacheKeyArguments(new Object[] { customCond }));
+            assertNotNull(DaoImpl.cacheKeyArguments(new Object[] { Filters.expr("1 = 1") }));
+            assertNotNull(DaoImpl.cacheKeyArguments(
+                    new Object[] { new com.landawn.abacus.query.condition.Binary("x", com.landawn.abacus.query.condition.Operator.IN, List.of(1, 2)) }));
+
+            try (var parsers = Mockito.mockStatic(ParserFactory.class, Mockito.CALLS_REAL_METHODS)) {
+                parsers.when(ParserFactory::isKryoParserAvailable).thenReturn(false);
+
+                // Empty args in JSON mode (L867)
+                final Object[] empty = new Object[0];
+                assertSame(empty, DaoImpl.cacheKeyArguments(empty));
+
+                // Safe bean with two enum constant subclasses, unrelated annotations, benign @JsonXmlField (L943, 975, 978, 1008, 1018)
+                final Object[] safeBean = DaoImpl
+                        .cacheKeyArguments(new Object[] { new SafeEnumHolderBean(TwoConstantSubclassesEnum.TWO, DeprecatedOnlyEnum.ONLY, "ok") });
+                assertNotNull(safeBean);
+
+                // Unsafe enum / bean variants (L943, 957, 978, 1008, 1018)
+                assertNull(DaoImpl.cacheKeyArguments(new Object[] { new UnsafeSubclassJsonValueBean(SubclassJsonXmlValueEnum.FIRST) }));
+                assertNull(DaoImpl.cacheKeyArguments(new Object[] { new UnsafeJacksonJsonValueBean(JacksonJsonValueEnum.A) }));
+                assertNull(DaoImpl.cacheKeyArguments(new Object[] { new UnsafeConfiguredEnumBean(ConfiguredEnum.X) }));
+                assertNull(DaoImpl.cacheKeyArguments(new Object[] { new TransientFieldBean("a", 1) }));
+                assertNull(DaoImpl.cacheKeyArguments(new Object[] { new LossyTypeFieldBean(1) }));
+                assertNull(DaoImpl.cacheKeyArguments(new Object[] { new LossyNumberFormatBean(1.5) }));
+                assertNull(DaoImpl.cacheKeyArguments(new Object[] { new LossyDateFormatBean("2025-01-01") }));
+
+                // Container operands inside Condition (L1075)
+                assertNull(DaoImpl.cacheKeyArguments(new Object[] { Filters.eq("x", List.of(1, 2)) }));
+                assertNull(DaoImpl.cacheKeyArguments(new Object[] { Filters.eq("x", Map.of("k", 1)) }));
+                assertNull(DaoImpl.cacheKeyArguments(new Object[] { Filters.eq("x", com.landawn.abacus.util.EntityId.of("id", 1L)) }));
+
+                // Scalar inside Condition vs top-level (L1134)
+                assertNotNull(DaoImpl.cacheKeyArguments(new Object[] { Filters.eq("x", 42), 42 }));
+
+                // Custom non-built-in condition in JSON mode -> null (L1173)
+                assertNull(DaoImpl.cacheKeyArguments(new Object[] { customCond }));
+
+                // Binary membership with Collection vs non-Collection (L1178)
+                assertNotNull(DaoImpl.cacheKeyArguments(
+                        new Object[] { new com.landawn.abacus.query.condition.Binary("x", com.landawn.abacus.query.condition.Operator.IN, List.of(1, 2)) }));
+                assertNotNull(DaoImpl.cacheKeyArguments(new Object[] {
+                        new com.landawn.abacus.query.condition.Binary("x", com.landawn.abacus.query.condition.Operator.IN, Filters.expr("1")) }));
+
+                // Deeply nested IN exceeding MAX_NESTING (L1162)
+                com.landawn.abacus.query.condition.Condition deep = new com.landawn.abacus.query.condition.Binary("x",
+                        com.landawn.abacus.query.condition.Operator.IN, List.of(1));
+                for (int i = 0; i < 18; i++) {
+                    deep = Filters.not(deep);
+                }
+                assertNull(DaoImpl.cacheKeyArguments(new Object[] { deep }));
+
+                // Exhaust remaining budget right before collectInOperands (L1162)
+                final List<Integer> bulk = Collections.nCopies(65_535, 1);
+                assertNull(DaoImpl.cacheKeyArguments(
+                        new Object[] { bulk, new com.landawn.abacus.query.condition.Binary("x", com.landawn.abacus.query.condition.Operator.IN, List.of(1)) }));
+
+                // Row-value-constructor IN with invalid element (L1202)
+                assertNull(DaoImpl.cacheKeyArguments(new Object[] { Filters.in(List.of("a", "b"), List.of(List.of(1, Double.NaN))) }));
+
+                // SqlExpression in JSON mode (L1215)
+                assertNotNull(DaoImpl.cacheKeyArguments(new Object[] { Filters.expr("1 = 1") }));
+                // Built-in non-SqlExpression leaf condition (L1215)
+                assertNull(DaoImpl.cacheKeyArguments(new Object[] { Filters.namedProperty("a") }));
+            }
+        }
+
+        @Test
+        void opaqueColumnsNonListRowContainerShapeAndRecursiveCachedRowTypes() throws SQLException {
+            final List<Object> columnValues = List.of(List.of("a"), Map.of("k", "v"), new Object[] { "x" }, new RowDataset(List.of("c"), List.of(List.of("v"))),
+                    com.landawn.abacus.util.Holder.of("h"), "plain");
+            final AtomicInteger calls = new AtomicInteger();
+
+            final DataSource ds = mock(DataSource.class);
+            final Connection conn = mock(Connection.class);
+            final java.sql.PreparedStatement ps = mock(java.sql.PreparedStatement.class);
+            final java.sql.ResultSet rs = mock(java.sql.ResultSet.class);
+            final java.sql.ResultSetMetaData meta = mock(java.sql.ResultSetMetaData.class);
+            when(ds.getConnection()).thenReturn(conn);
+            when(conn.prepareStatement(Mockito.anyString())).thenReturn(ps);
+            when(ps.getConnection()).thenReturn(conn);
+            when(ps.executeQuery()).thenReturn(rs);
+            when(rs.getMetaData()).thenReturn(meta);
+            when(meta.getColumnCount()).thenReturn(1);
+            when(meta.getColumnLabel(1)).thenReturn("id");
+            when(meta.getColumnName(1)).thenReturn("id");
+            when(meta.getColumnType(1)).thenReturn(java.sql.Types.JAVA_OBJECT);
+            when(rs.next()).thenReturn(true);
+            when(rs.getObject(1)).thenAnswer(inv -> {
+                final int idx = calls.getAndIncrement();
+                return columnValues.get(Math.min(idx / 2, columnValues.size() - 1));
+            });
+
+            final UnderscoreFilterAndShapeDao dao = JdbcUtil.createDao(UnderscoreFilterAndShapeDao.class, ds);
+
+            // Opaque columns bypass caching (each of the 5 opaque types executes twice), while plain String caches (1 execution)
+            for (int i = 0; i < 5; i++) {
+                final int key = i + 1;
+                final int before = calls.get();
+                assertNotNull(dao.get_by_id(key));
+                assertNotNull(dao.get_by_id(key));
+                assertEquals(before + 2, calls.get());
+            }
+            final int beforePlain = calls.get();
+            assertEquals("plain", dao.get_by_id(99));
+            assertEquals("plain", dao.get_by_id(99));
+            assertEquals(beforePlain + 1, calls.get());
+
+            // Recursive / deeply nested cached row types work cleanly
+            assertEquals(com.landawn.abacus.util.Tuple.of("a"), dao.rawTuple());
+            assertNull(dao.selfIterable());
+            assertEquals(List.of(), dao.deepNested());
+        }
+    }
 }

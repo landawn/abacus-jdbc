@@ -818,4 +818,249 @@ class DaoImplHandlerTest extends TestBase {
         assertEquals(2, rows.size());
         assertEquals(Set.of("a", "b"), Set.of(rows.get(0).getName(), rows.get(1).getName()));
     }
+
+    // ---- Handler proxy type, afterInvoke overload, perf logging, pending resources, BoundInputs & CapturedHandles ----
+
+    public static class ProxyTypedHandler implements Jdbc.Handler<java.lang.reflect.Proxy> {
+        final AtomicInteger beforeCount = new AtomicInteger();
+
+        @Override
+        public void beforeInvoke(final java.lang.reflect.Proxy targetDao, final Object[] args,
+                final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> methodSignature) {
+            beforeCount.incrementAndGet();
+        }
+    }
+
+    public static class OverloadedAfterInvokeHandler implements Jdbc.Handler<Object> {
+        @SuppressWarnings("unused")
+        public void afterInvoke(final Object singleArg) {
+        }
+    }
+
+    public static class FailingAfterInvokeHandler implements Jdbc.Handler<Object> {
+        @Override
+        public void afterInvoke(final Object result, final Object targetDao, final Object[] args,
+                final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> methodSignature) {
+            throw new IllegalStateException("after-invoke-boom");
+        }
+    }
+
+    public static class CustomCloseable implements AutoCloseable {
+        boolean closed;
+
+        @Override
+        public void close() {
+            closed = true;
+        }
+    }
+
+    @Handler(impl = ProxyTypedHandler.class, filter = { "proxyCall", "list" })
+    @Handler(impl = OverloadedAfterInvokeHandler.class, filter = { "overloadedCall" })
+    @Handler(impl = FailingAfterInvokeHandler.class, filter = { "failAfter" })
+    @com.landawn.abacus.jdbc.annotation.PerfLog(daoMethodPerfLogThresholdMillis = 0, filter = { "perf" })
+    public interface HandlerEdgeDao extends CrudDao<SnapshotItem, Long, HandlerEdgeDao> {
+        default String proxyCall() {
+            return "proxy-ok";
+        }
+
+        default String overloadedCall() {
+            return "overload-ok";
+        }
+
+        default List<String> list(final Collection<String> cols, final String tag) {
+            return List.of(tag);
+        }
+
+        default String perfOk() {
+            return "perf-ok";
+        }
+
+        default String perfFail() {
+            throw new IllegalStateException("perf-body-fail");
+        }
+
+        default AutoCloseable failAfterCustomCloseable(final CustomCloseable c) {
+            return c;
+        }
+
+        @Query(value = "{call sp_out(?)}", procedure = true)
+        @com.landawn.abacus.jdbc.annotation.OutParameter(position = 1, sqlType = java.sql.Types.INTEGER)
+        Jdbc.OutParamResult failAfterOutParamOnly() throws SQLException;
+
+        @Query("SELECT id, name FROM handler_snapshot_item")
+        com.landawn.abacus.util.Dataset failAfterDataset() throws SQLException;
+
+        @Query("SELECT '{\"SnapshotItem\":{\"id\":1}}' FROM handler_snapshot_item")
+        com.landawn.abacus.util.EntityId failAfterEntityId() throws SQLException;
+
+        @Query("SELECT id, name FROM handler_snapshot_item")
+        Object[] failAfterObjectArray() throws SQLException;
+
+        @Query("SELECT id, name FROM handler_snapshot_item")
+        java.util.Map<String, Object> failAfterMap() throws SQLException;
+
+        @Query("SELECT id, name FROM handler_snapshot_item")
+        List<java.util.Map<String, Object>> failAfterListOfMaps() throws SQLException;
+    }
+
+    @Test
+    void handlerProxyTypeOverloadBatchListAndPerfLogDiagnostics() throws Throwable {
+        final HandlerEdgeDao edgeDao = JdbcUtil.createDao(HandlerEdgeDao.class, dataSource);
+        assertEquals("proxy-ok", edgeDao.proxyCall());
+        assertEquals("overload-ok", edgeDao.overloadedCall());
+        assertEquals(List.of("t"), edgeDao.list(List.of("name"), "t"));
+
+        // PerfLog disabled branch (L7064)
+        final boolean prevPerfAllowed = JdbcUtil.isDaoMethodPerfLogAllowed;
+        try {
+            JdbcUtil.isDaoMethodPerfLogAllowed = false;
+            assertEquals("perf-ok", edgeDao.perfOk());
+            JdbcUtil.isDaoMethodPerfLogAllowed = true;
+            assertEquals("perf-ok", edgeDao.perfOk());
+
+            // PerfLog diagnostic failures: Exception & LinkageError dropped on success, Error propagates, failure != null attaches suppressed (L7072)
+            final AtomicInteger logFailures = new AtomicInteger();
+            withLoggerFailingOn(HandlerEdgeDao.class, "[DAO-QUERY-OPERATION-PERF]", logFailures, () -> {
+                assertEquals("perf-ok", edgeDao.perfOk());
+            });
+            assertTrue(logFailures.get() >= 1);
+
+            final Method logPerf = DaoImpl.class.getDeclaredMethod("logDaoMethodPerf", com.landawn.abacus.logging.Logger.class, String.class, long.class,
+                    long.class, Throwable.class);
+            logPerf.setAccessible(true);
+            final com.landawn.abacus.logging.Logger mockLogger = mock(com.landawn.abacus.logging.Logger.class);
+            when(mockLogger.isInfoEnabled()).thenReturn(true);
+            org.mockito.Mockito.doThrow(new LinkageError("log-link"))
+                    .when(mockLogger)
+                    .info(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+            assertEquals(null, logPerf.invoke(null, mockLogger, "m", 0L, System.nanoTime() - 1_000_000L, null));
+
+            org.mockito.Mockito.doThrow(new AssertionError("log-err"))
+                    .when(mockLogger)
+                    .info(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+            final Throwable errResult = (Throwable) logPerf.invoke(null, mockLogger, "m", 0L, System.nanoTime() - 1_000_000L, null);
+            assertTrue(errResult instanceof AssertionError);
+
+            final IllegalStateException primary = new IllegalStateException("perf-body-fail");
+            org.mockito.Mockito.doThrow(new RuntimeException("log-after-fail"))
+                    .when(mockLogger)
+                    .info(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+            final Throwable combined = (Throwable) logPerf.invoke(null, mockLogger, "m", 0L, System.nanoTime() - 1_000_000L, primary);
+            assertSame(primary, combined);
+            assertTrue(primary.getSuppressed().length >= 1);
+        } finally {
+            JdbcUtil.isDaoMethodPerfLogAllowed = prevPerfAllowed;
+        }
+    }
+
+    @Test
+    @Tag("integration")
+    void pendingResourcesAndCapturedHandlesRecoveryOnHandlerFailure() throws Exception {
+        final JdbcDataSource h2 = new JdbcDataSource();
+        h2.setURL("jdbc:h2:mem:handler_pending_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+        try (Connection conn = h2.getConnection();
+             Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE handler_snapshot_item (id BIGINT PRIMARY KEY, name VARCHAR(64))");
+            st.execute("INSERT INTO handler_snapshot_item (id, name) VALUES (1, 'a')");
+        }
+
+        final HandlerEdgeDao edgeDao = JdbcUtil.createDao(HandlerEdgeDao.class, h2);
+        // Non-single-use AutoCloseable is NOT closed by pendingResource (L7335)
+        final CustomCloseable cc = new CustomCloseable();
+        assertThrows(IllegalStateException.class, () -> edgeDao.failAfterCustomCloseable(cc));
+        assertFalse(cc.closed);
+
+        // Dataset / EntityId / Object[] / Map / List<Map> shapes (L7327)
+        assertThrows(IllegalStateException.class, edgeDao::failAfterDataset);
+        assertThrows(IllegalStateException.class, edgeDao::failAfterEntityId);
+        assertThrows(IllegalStateException.class, edgeDao::failAfterObjectArray);
+        assertThrows(IllegalStateException.class, edgeDao::failAfterMap);
+        assertThrows(IllegalStateException.class, edgeDao::failAfterListOfMaps);
+
+        // Procedure returning OutParamResult directly (L7478 value == outputs)
+        final DataSource procDs = mock(DataSource.class);
+        final Connection procConn = mock(Connection.class);
+        final java.sql.CallableStatement procCs = mock(java.sql.CallableStatement.class);
+        when(procDs.getConnection()).thenReturn(procConn);
+        when(procConn.prepareCall(org.mockito.ArgumentMatchers.anyString())).thenReturn(procCs);
+        when(procCs.getConnection()).thenReturn(procConn);
+        when(procCs.getUpdateCount()).thenReturn(-1);
+        when(procCs.getInt(1)).thenReturn(7);
+        final HandlerEdgeDao procDao = JdbcUtil.createDao(HandlerEdgeDao.class, procDs);
+        assertThrows(IllegalStateException.class, procDao::failAfterOutParamOnly);
+
+        // CapturedHandles.recover fallback to visitContents (L7491-7492)
+        final Class<?> capturedClass = Class.forName("com.landawn.abacus.jdbc.DaoImpl$CapturedHandles");
+        final var ctor = capturedClass.getDeclaredConstructor(Object[].class);
+        ctor.setAccessible(true);
+        final Object handles = ctor.newInstance(new Object[] { new Object[0] });
+        final Class<?> shapeClass = Jdbc.ResultShape.class;
+        final Object cellsShape = Jdbc.ResultShape.CELLS;
+        final Method capture = capturedClass.getDeclaredMethod("capture", Object.class, shapeClass);
+        capture.setAccessible(true);
+
+        final Blob blob = mock(Blob.class);
+        final AtomicInteger calls = new AtomicInteger();
+        final Collection<Object> flakyColl = new AbstractCollection<>() {
+            @Override
+            public Iterator<Object> iterator() {
+                if (calls.getAndIncrement() == 0) {
+                    throw new IllegalStateException("first-scan-fails");
+                }
+                return List.<Object> of(blob).iterator();
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+        final var thrown = assertThrows(java.lang.reflect.InvocationTargetException.class, () -> capture.invoke(handles, flakyColl, cellsShape));
+        assertEquals("first-scan-fails", thrown.getCause().getMessage());
+        final Method release = capturedClass.getDeclaredMethod("release", Throwable.class);
+        release.setAccessible(true);
+        release.invoke(handles, new IllegalStateException("release"));
+        verify(blob, atLeastOnce()).free();
+    }
+
+    @Test
+    void boundInputs_coversIsForForwardMarkStreamSourceAndObserve() {
+        final Object[] args = new Object[] { "a" };
+        final Object[] forwarded = new Object[] { "b" };
+        final Object[] unrelated = new Object[] { "c" };
+        final Blob blob = mock(Blob.class);
+        final AbstractQuery<?, ?> sourceQuery = mock(AbstractQuery.class);
+
+        final Object prev = DaoImpl.BoundInputs.enter(null);
+        try {
+            // CURRENT is null: observe is a no-op (L7421), isFor(null) false (L7368), markStreamSource no-op (L7386)
+            assertFalse(DaoImpl.BoundInputs.isFor(null));
+            assertFalse(DaoImpl.BoundInputs.isFor(args));
+            DaoImpl.BoundInputs.observe(blob);
+            DaoImpl.BoundInputs.markStreamSource(null, sourceQuery);
+            DaoImpl.BoundInputs.markStreamSource(args, sourceQuery);
+
+            // CURRENT is args array
+            DaoImpl.BoundInputs.enter(args);
+            assertTrue(DaoImpl.BoundInputs.isFor(args));
+            assertFalse(DaoImpl.BoundInputs.isFor(unrelated));
+            DaoImpl.BoundInputs.forward(args, forwarded);
+            assertTrue(DaoImpl.BoundInputs.isFor(args));
+            assertTrue(DaoImpl.BoundInputs.isFor(forwarded));
+            assertFalse(DaoImpl.BoundInputs.isFor(unrelated));
+
+            DaoImpl.BoundInputs.observe(blob);
+            assertTrue(DaoImpl.BoundInputs.isCurrentInput(blob));
+
+            // markStreamSource with args, forwarded, and unrelated (L7386)
+            DaoImpl.BoundInputs.markStreamSource(unrelated, sourceQuery);
+            assertEquals(null, DaoImpl.BoundInputs.forStream(sourceQuery));
+            DaoImpl.BoundInputs.markStreamSource(forwarded, sourceQuery);
+            assertNotNull(DaoImpl.BoundInputs.forStream(sourceQuery));
+            DaoImpl.BoundInputs.markStreamSource(args, sourceQuery);
+            assertNotNull(DaoImpl.BoundInputs.forStream(sourceQuery));
+        } finally {
+            DaoImpl.BoundInputs.restore(prev);
+        }
+    }
 }

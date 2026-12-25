@@ -4382,4 +4382,81 @@ public class CrudReadOpsTest extends TestBase {
 
     interface RefreshItemDao extends CrudDao<RefreshItem, Long, RefreshItemDao> {
     }
+
+    public static class BigDecimalIdItem {
+        @Id
+        public BigDecimal id;
+        public String label;
+
+        public BigDecimalIdItem() {
+        }
+
+        public BigDecimalIdItem(final BigDecimal id, final String label) {
+            this.id = id;
+            this.label = label;
+        }
+    }
+
+    interface BigDecimalIdItemDao extends CrudDao<BigDecimalIdItem, BigDecimal, BigDecimalIdItemDao> {
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testBatchGet_ForwardedSelectionValidationWithHandlesAndNonStringOrNullElements() throws SQLException {
+        final CompBlobDao dao = mock(CompBlobDao.class, CALLS_REAL_METHODS);
+        doReturn(CompBlobRow.class).when(dao).targetEntityClass();
+
+        final EntityId k1 = EntityId.of("code", "a", "line", 1);
+        final EntityId k2 = EntityId.of("code", "b", "line", 2);
+        final AtomicInteger callCount = new AtomicInteger();
+
+        doAnswer(inv -> {
+            final Object token = DaoUtil.claimForwardedArgumentObserver(dao, "CompBlobDao.list");
+            assertNotNull(token);
+            if (callCount.getAndIncrement() == 0) {
+                // Non-String element marks effectiveSelection invalid (validSelection == false)
+                DaoUtil.reportForwardedArgument(token, List.of(123), false);
+            } else {
+                // Null element is allowed by allStringsOrNull while excluding handle columns (mayReadHandles == false)
+                DaoUtil.reportForwardedArgument(token, Arrays.asList("code", null), false);
+            }
+            final CompBlobRow row = new CompBlobRow();
+            row.code = callCount.get() == 1 ? "a" : "b";
+            row.line = callCount.get();
+            return List.of(row);
+        }).when(dao).list(anyCollection(), any(Condition.class));
+
+        final List<CompBlobRow> rows = dao.batchGet(List.of(k1, k2), List.of("code", "line", "name"), 1);
+        assertEquals(2, rows.size());
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testBatchRefresh_BigDecimalUnexpectedReturnedKeyTriggersVerifyAllWithoutPendingQueue() throws SQLException {
+        final BigDecimalIdItemDao dao = mock(BigDecimalIdItemDao.class, CALLS_REAL_METHODS);
+        doReturn(BigDecimalIdItem.class).when(dao).targetEntityClass();
+
+        final BigDecimalIdItem first = new BigDecimalIdItem(new BigDecimal("1.0"), "old1");
+        final BigDecimalIdItem second = new BigDecimalIdItem(new BigDecimal("2.0"), "old2");
+        final AtomicInteger queryCount = new AtomicInteger();
+
+        doAnswer(inv -> {
+            final int call = queryCount.getAndIncrement();
+            if (call == 0) {
+                // Batch query returns a BigDecimal outside the requested hints -> verifyAll=true while pending==null
+                return List.of(new BigDecimalIdItem(new BigDecimal("99.0"), "other"));
+            } else if (call == 1) {
+                return List.of(new BigDecimalIdItem(new BigDecimal("1.00"), "fresh1"));
+            } else {
+                return List.of(new BigDecimalIdItem(new BigDecimal("2.00"), "fresh2"));
+            }
+        }).when(dao).list(anyCollection(), any(Condition.class));
+
+        final int refreshed = dao.batchRefresh(List.of(first, second), List.of("label"), 10);
+
+        assertEquals(2, refreshed);
+        assertEquals("fresh1", first.label);
+        assertEquals("fresh2", second.label);
+        assertEquals(3, queryCount.get());
+    }
 }

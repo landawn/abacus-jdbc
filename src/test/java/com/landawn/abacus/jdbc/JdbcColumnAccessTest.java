@@ -937,6 +937,42 @@ class JdbcColumnAccessTest extends JdbcTestSupport {
         }
     }
 
+    @Test
+    void columnOneGetByTypeReturnsStandardAndCachedReaders() throws SQLException {
+        final RowMapper<String> standard = ColumnOne.get(Type.of(String.class));
+        assertSame(ColumnOne.GET_STRING, standard);
+        when(mockResultSet.getString(1)).thenReturn("hello");
+        assertEquals("hello", standard.apply(mockResultSet));
+
+        final Type<java.util.UUID> uuidType = Type.of(java.util.UUID.class);
+        final RowMapper<java.util.UUID> cached = ColumnOne.get(uuidType);
+        final java.util.UUID expected = java.util.UUID.randomUUID();
+        when(mockResultSet.getString(1)).thenReturn(expected.toString());
+        when(mockResultSet.getObject(1)).thenReturn(expected.toString());
+        assertEquals(expected, cached.apply(mockResultSet));
+    }
+
+    @Test
+    void ownsTypeHandlesRecognizesNClobAndAllJdbcHandleTypes() {
+        assertTrue(Jdbc.ownsTypeHandles(Type.of(java.sql.Blob.class)));
+        assertTrue(Jdbc.ownsTypeHandles(Type.of(java.sql.Clob.class)));
+        assertTrue(Jdbc.ownsTypeHandles(Type.of(java.sql.NClob.class)));
+        assertTrue(Jdbc.ownsTypeHandles(Type.of(java.sql.Array.class)));
+        assertTrue(Jdbc.ownsTypeHandles(Type.of(java.sql.SQLXML.class)));
+        assertTrue(Jdbc.ownsTypeHandles(Type.of(Object.class)));
+        assertFalse(Jdbc.ownsTypeHandles(Type.of(String.class)));
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    void holderElementTypeStopsOnSelfReferentialHolderType() {
+        final Type selfType = mock(Type.class);
+        when(selfType.javaType()).thenReturn(java.util.Optional.class);
+        when(selfType.elementType()).thenReturn(selfType);
+
+        assertSame(selfType, Jdbc.holderElementType(selfType));
+    }
+
     private static final class PrefixedString extends AbstractType<String> {
         private final String prefix;
 

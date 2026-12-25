@@ -60,6 +60,8 @@ import com.landawn.abacus.jdbc.Jdbc.BiRowMapper;
 import com.landawn.abacus.jdbc.Jdbc.ColumnGetter;
 import com.landawn.abacus.jdbc.Jdbc.Columns.ColumnOne;
 import com.landawn.abacus.jdbc.Jdbc.RowMapper;
+import com.landawn.abacus.parser.ParserUtil;
+import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray;
@@ -2488,5 +2490,152 @@ class AbstractQueryResultTest extends AbstractQueryTestSupport {
             order.verify(statement).close();
             order.verify(xml).free();
         }
+
+        @Test
+        void multiResultCloseFailureWithVmErrorDuringHandleReleaseStillClosesQuery() throws SQLException {
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final Connection conn = mock(Connection.class);
+            final DatabaseMetaData dbmd = mock(DatabaseMetaData.class);
+            final ResultSet rs1 = mock(ResultSet.class);
+            final ResultSet rs2 = mock(ResultSet.class);
+            final ResultSetMetaData md = mock(ResultSetMetaData.class);
+            final Array array = mock(Array.class);
+            final SQLException drainFailure = new SQLException("streaming drain failed");
+            final InternalError releaseVmError = new InternalError("free VM error");
+
+            when(ps.getConnection()).thenReturn(conn);
+            when(conn.getMetaData()).thenReturn(dbmd);
+            when(dbmd.getDriverName()).thenReturn("MySQL Connector/J");
+            when(ps.getFetchSize()).thenReturn(Integer.MIN_VALUE);
+            when(ps.getResultSetType()).thenReturn(ResultSet.TYPE_FORWARD_ONLY);
+            when(ps.getResultSetConcurrency()).thenReturn(ResultSet.CONCUR_READ_ONLY);
+            when(ps.execute()).thenReturn(true);
+            when(ps.getUpdateCount()).thenReturn(-1);
+            when(ps.getMoreResults()).thenReturn(true, true);
+            when(ps.getResultSet()).thenReturn(rs1, rs2).thenThrow(drainFailure);
+
+            when(rs1.getMetaData()).thenReturn(md);
+            when(rs2.getMetaData()).thenReturn(md);
+            when(md.getColumnCount()).thenReturn(1);
+            when(md.getColumnLabel(1)).thenReturn("v");
+            when(rs1.next()).thenReturn(true, false);
+            when(rs1.getObject(1)).thenReturn(array);
+            when(rs2.next()).thenReturn(true, false);
+            when(rs2.getObject(1)).thenReturn("second");
+            doThrow(releaseVmError).when(array).free();
+
+            final PreparedQuery pq = new PreparedQuery(ps);
+            final InternalError thrown = assertThrows(InternalError.class,
+                    () -> pq.query2ResultSets(Jdbc.BiResultExtractor.toList(Object.class), Jdbc.BiResultExtractor.toList(Object.class)));
+
+            assertSame(releaseVmError, thrown);
+            assertArrayEquals(new Throwable[] { drainFailure }, thrown.getSuppressed());
+            assertTrue(pq.isClosed);
+            final InOrder order = inOrder(array, ps);
+            order.verify(array).free();
+            order.verify(ps).close();
+        }
+    }
+
+    public static class SkippableRowBean {
+        private int id;
+        private String name;
+
+        public int getId() {
+            return id;
+        }
+
+        public void setId(final int id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    @Test
+    void asResultExtractorAdaptsSkippableBiResultExtractorForReadAndSkip() throws SQLException {
+        final PreparedStatement ps = mock(PreparedStatement.class);
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData md = mock(ResultSetMetaData.class);
+        when(ps.executeQuery()).thenReturn(rs);
+        when(rs.getMetaData()).thenReturn(md);
+        when(md.getColumnCount()).thenReturn(2);
+        when(md.getColumnLabel(1)).thenReturn("id");
+        when(md.getColumnLabel(2)).thenReturn("name");
+        when(rs.next()).thenReturn(true, false);
+        when(rs.getInt(1)).thenReturn(7);
+        when(rs.getString(2)).thenReturn("seven");
+
+        final Jdbc.BiResultExtractor<List<SkippableRowBean>> biExtractor = Jdbc.BiResultExtractor.toList(SkippableRowBean.class);
+        assertTrue(biExtractor instanceof Jdbc.SkippableBiResultExtractor<?>);
+
+        final List<SkippableRowBean> rows = new PreparedQuery(ps).query(biExtractor);
+        assertEquals(1, rows.size());
+        assertEquals(7, rows.getFirst().getId());
+        assertEquals("seven", rows.getFirst().getName());
+
+        final ResultSet rsSkip = mock(ResultSet.class);
+        when(rsSkip.getMetaData()).thenReturn(md);
+        when(rsSkip.next()).thenReturn(true, true, false);
+        final Jdbc.ResultExtractor<List<SkippableRowBean>> adapted = AbstractQuery.asResultExtractor(biExtractor);
+        assertTrue(adapted instanceof Jdbc.SkippableResultExtractor<?>);
+        final List<SkippableRowBean> skipped = ((Jdbc.SkippableResultExtractor<List<SkippableRowBean>>) adapted).read(rsSkip, true);
+        assertTrue(skipped.isEmpty());
+        verify(rsSkip, times(3)).next();
+        verify(rsSkip, never()).getInt(1);
+    }
+
+    @Test
+    void extractTupleResultKeepsSingleColumnNonListValueDirectly() throws SQLException {
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData md = mock(ResultSetMetaData.class);
+        when(rs.getMetaData()).thenReturn(md);
+        when(md.getColumnCount()).thenReturn(1);
+        when(md.getColumnLabel(1)).thenReturn("val");
+        when(rs.next()).thenReturn(true, false);
+        when(rs.getString(1)).thenReturn("scalar");
+
+        final Jdbc.BiResultExtractor<String> singleScalar = (Jdbc.OwnedBiResultExtractor<String> & Jdbc.SingleColumn) (r, labels) -> r.next() ? r.getString(1)
+                : null;
+        final List<Object> owned = new ArrayList<>();
+        final String extracted = AbstractQuery.extractTupleResult(rs, singleScalar, owned);
+
+        assertEquals("scalar", extracted);
+        assertEquals(1, owned.size());
+        assertSame(extracted, owned.getFirst());
+        verify(rs).close();
+    }
+
+    @Test
+    void readMappedRowFinishesActiveBatchProjectionScopeOnSuccessAndFailure() throws SQLException {
+        final PreparedStatement psOk = mock(PreparedStatement.class);
+        final ResultSet rsOk = mock(ResultSet.class);
+        when(psOk.executeQuery()).thenReturn(rsOk);
+        when(rsOk.next()).thenReturn(true, false);
+        when(rsOk.getString(1)).thenReturn("ok");
+
+        final PreparedStatement psFail = mock(PreparedStatement.class);
+        final ResultSet rsFail = mock(ResultSet.class);
+        final SQLException readFailure = new SQLException("boom");
+        when(psFail.executeQuery()).thenReturn(rsFail);
+        when(rsFail.next()).thenReturn(true);
+        when(rsFail.getString(1)).thenThrow(readFailure);
+
+        try (BatchProjection.Handles handles = new BatchProjection.Handles();
+             BatchProjection projection = new BatchProjection(null, ParserUtil.getBeanInfo(SkippableRowBean.class), new PropInfo[0], handles)) {
+            assertEquals("ok", new PreparedQuery(psOk).findFirst(r -> r.getString(1)).orElseThrow());
+            assertSame(readFailure, assertThrows(SQLException.class, () -> new PreparedQuery(psFail).findFirst(r -> r.getString(1))));
+        }
+
+        verify(rsOk).close();
+        verify(psOk).close();
+        verify(rsFail).close();
+        verify(psFail).close();
     }
 }

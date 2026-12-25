@@ -4287,4 +4287,910 @@ class JdbcHandleOwnershipTest extends TestBase {
             verify(sharedBlob, times(1)).free();
         }
     }
+
+    @SuppressWarnings("rawtypes")
+    public static final class NullElementListHandleType extends AbstractType<List> {
+        public NullElementListHandleType() {
+            super("NullElementListHandle");
+        }
+
+        @Override
+        public Class<List> javaType() {
+            return List.class;
+        }
+
+        @Override
+        public com.landawn.abacus.type.Type<?> elementType() {
+            return null;
+        }
+
+        @Override
+        public String stringOf(final List x) {
+            return x == null ? null : x.toString();
+        }
+
+        @Override
+        public List valueOf(final String str) {
+            return null;
+        }
+    }
+
+    public static final class FinalResultSet extends org.h2.tools.SimpleResultSet {
+    }
+
+    public static final class FinalBlob extends SerialBlob {
+        public FinalBlob(final byte[] bytes) throws SQLException {
+            super(bytes);
+        }
+    }
+
+    public static final class FinalClob extends javax.sql.rowset.serial.SerialClob {
+        public FinalClob(final char[] chars) throws SQLException {
+            super(chars);
+        }
+    }
+
+    public static final class FinalArray extends javax.sql.rowset.serial.SerialArray {
+        public FinalArray(final Array array) throws SQLException {
+            super(array);
+        }
+    }
+
+    public static final class FinalResultSetType extends AbstractType<FinalResultSet> {
+        public FinalResultSetType() {
+            super("FinalResultSetHandle");
+        }
+
+        @Override
+        public Class<FinalResultSet> javaType() {
+            return FinalResultSet.class;
+        }
+
+        @Override
+        public FinalResultSet get(final ResultSet rs, final int columnIndex) throws SQLException {
+            return (FinalResultSet) rs.getObject(columnIndex);
+        }
+
+        @Override
+        public String stringOf(final FinalResultSet x) {
+            return null;
+        }
+
+        @Override
+        public FinalResultSet valueOf(final String str) {
+            return null;
+        }
+    }
+
+    public static final class FinalBlobType extends AbstractType<FinalBlob> {
+        public FinalBlobType() {
+            super("FinalBlobHandle");
+        }
+
+        @Override
+        public Class<FinalBlob> javaType() {
+            return FinalBlob.class;
+        }
+
+        @Override
+        public FinalBlob get(final ResultSet rs, final int columnIndex) throws SQLException {
+            return (FinalBlob) rs.getBlob(columnIndex);
+        }
+
+        @Override
+        public String stringOf(final FinalBlob x) {
+            return null;
+        }
+
+        @Override
+        public FinalBlob valueOf(final String str) {
+            return null;
+        }
+    }
+
+    public static final class FinalClobType extends AbstractType<FinalClob> {
+        public FinalClobType() {
+            super("FinalClobHandle");
+        }
+
+        @Override
+        public Class<FinalClob> javaType() {
+            return FinalClob.class;
+        }
+
+        @Override
+        public FinalClob get(final ResultSet rs, final int columnIndex) throws SQLException {
+            return (FinalClob) rs.getClob(columnIndex);
+        }
+
+        @Override
+        public String stringOf(final FinalClob x) {
+            return null;
+        }
+
+        @Override
+        public FinalClob valueOf(final String str) {
+            return null;
+        }
+    }
+
+    public static final class FinalArrayType extends AbstractType<FinalArray> {
+        public FinalArrayType() {
+            super("FinalArrayHandle");
+        }
+
+        @Override
+        public Class<FinalArray> javaType() {
+            return FinalArray.class;
+        }
+
+        @Override
+        public FinalArray get(final ResultSet rs, final int columnIndex) throws SQLException {
+            return (FinalArray) rs.getArray(columnIndex);
+        }
+
+        @Override
+        public String stringOf(final FinalArray x) {
+            return null;
+        }
+
+        @Override
+        public FinalArray valueOf(final String str) {
+            return null;
+        }
+    }
+
+    public static class FinalHandleSubtypesRow {
+        @Type(clazz = FinalResultSetType.class)
+        private FinalResultSet rs;
+        @Type(clazz = FinalBlobType.class)
+        private FinalBlob blob;
+        @Type(clazz = FinalClobType.class)
+        private FinalClob clob;
+        @Type(clazz = FinalArrayType.class)
+        private FinalArray arr;
+        private Blob ownedBlob;
+        private String text;
+
+        public FinalResultSet getRs() {
+            return rs;
+        }
+
+        public void setRs(final FinalResultSet rs) {
+            this.rs = rs;
+        }
+
+        public FinalBlob getBlob() {
+            return blob;
+        }
+
+        public void setBlob(final FinalBlob blob) {
+            this.blob = blob;
+        }
+
+        public FinalClob getClob() {
+            return clob;
+        }
+
+        public void setClob(final FinalClob clob) {
+            this.clob = clob;
+        }
+
+        public FinalArray getArr() {
+            return arr;
+        }
+
+        public void setArr(final FinalArray arr) {
+            this.arr = arr;
+        }
+
+        public Blob getOwnedBlob() {
+            return ownedBlob;
+        }
+
+        public void setOwnedBlob(final Blob ownedBlob) {
+            this.ownedBlob = ownedBlob;
+        }
+
+        public String getText() {
+            return text;
+        }
+
+        public void setText(final String text) {
+            this.text = text;
+        }
+    }
+
+    public static class LobStreamTargetBean {
+        private long id;
+        private java.io.PushbackReader pushbackReader;
+        private java.io.FilterReader filterReader;
+        private StringReader stringReader;
+        private BufferedInputStream bufferedInput;
+        private java.io.FilterInputStream filterInput;
+        private ByteArrayInputStream byteArrayInput;
+
+        public long getId() {
+            return id;
+        }
+
+        public void setId(final long id) {
+            this.id = id;
+        }
+
+        public java.io.PushbackReader getPushbackReader() {
+            return pushbackReader;
+        }
+
+        public void setPushbackReader(final java.io.PushbackReader pushbackReader) {
+            this.pushbackReader = pushbackReader;
+        }
+
+        public java.io.FilterReader getFilterReader() {
+            return filterReader;
+        }
+
+        public void setFilterReader(final java.io.FilterReader filterReader) {
+            this.filterReader = filterReader;
+        }
+
+        public StringReader getStringReader() {
+            return stringReader;
+        }
+
+        public void setStringReader(final StringReader stringReader) {
+            this.stringReader = stringReader;
+        }
+
+        public BufferedInputStream getBufferedInput() {
+            return bufferedInput;
+        }
+
+        public void setBufferedInput(final BufferedInputStream bufferedInput) {
+            this.bufferedInput = bufferedInput;
+        }
+
+        public java.io.FilterInputStream getFilterInput() {
+            return filterInput;
+        }
+
+        public void setFilterInput(final java.io.FilterInputStream filterInput) {
+            this.filterInput = filterInput;
+        }
+
+        public ByteArrayInputStream getByteArrayInput() {
+            return byteArrayInput;
+        }
+
+        public void setByteArrayInput(final ByteArrayInputStream byteArrayInput) {
+            this.byteArrayInput = byteArrayInput;
+        }
+    }
+
+    public static class ContainerLocatorBean {
+        private List<String> stringList;
+        private String[] stringArray;
+        @Type(clazz = NullElementListHandleType.class)
+        private List<?> nullElemList;
+        private List<Object> objectList;
+        private Object[] objectArray;
+
+        public List<String> getStringList() {
+            return stringList;
+        }
+
+        public void setStringList(final List<String> stringList) {
+            this.stringList = stringList;
+        }
+
+        public String[] getStringArray() {
+            return stringArray;
+        }
+
+        public void setStringArray(final String[] stringArray) {
+            this.stringArray = stringArray;
+        }
+
+        public List<?> getNullElemList() {
+            return nullElemList;
+        }
+
+        public void setNullElemList(final List<?> nullElemList) {
+            this.nullElemList = nullElemList;
+        }
+
+        public List<Object> getObjectList() {
+            return objectList;
+        }
+
+        public void setObjectList(final List<Object> objectList) {
+            this.objectList = objectList;
+        }
+
+        public Object[] getObjectArray() {
+            return objectArray;
+        }
+
+        public void setObjectArray(final Object[] objectArray) {
+            this.objectArray = objectArray;
+        }
+    }
+
+    public static class MergeEdgeParent {
+        @Id
+        private long id;
+        private Array ownedArr;
+
+        public long getId() {
+            return id;
+        }
+
+        public void setId(final long id) {
+            this.id = id;
+        }
+
+        public Array getOwnedArr() {
+            return ownedArr;
+        }
+
+        public void setOwnedArr(final Array ownedArr) {
+            this.ownedArr = ownedArr;
+        }
+    }
+
+    public static class MergeLeaf {
+        @Id
+        private long id;
+        private Array data;
+
+        public long getId() {
+            return id;
+        }
+
+        public void setId(final long id) {
+            this.id = id;
+        }
+
+        public Array getData() {
+            return data;
+        }
+
+        public void setData(final Array data) {
+            this.data = data;
+        }
+    }
+
+    public static class MergeNestedChild {
+        @Id
+        private long id;
+        private List<MergeLeaf> leaves;
+
+        public long getId() {
+            return id;
+        }
+
+        public void setId(final long id) {
+            this.id = id;
+        }
+
+        public List<MergeLeaf> getLeaves() {
+            return leaves;
+        }
+
+        public void setLeaves(final List<MergeLeaf> leaves) {
+            this.leaves = leaves;
+        }
+    }
+
+    public static class MergeGrandParent {
+        @Id
+        private long id;
+        private MergeNestedChild child;
+
+        public long getId() {
+            return id;
+        }
+
+        public void setId(final long id) {
+            this.id = id;
+        }
+
+        public MergeNestedChild getChild() {
+            return child;
+        }
+
+        public void setChild(final MergeNestedChild child) {
+            this.child = child;
+        }
+    }
+
+    public static class FilterFailBlobRow {
+        private long id;
+        private Blob payload;
+        private String name;
+
+        public long getId() {
+            return id;
+        }
+
+        public void setId(final long id) {
+            this.id = id;
+        }
+
+        public Blob getPayload() {
+            return payload;
+        }
+
+        public void setPayload(final Blob payload) {
+            this.payload = payload;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    public static class MergeSharedHandlesEntity {
+        @Id
+        private long id;
+        private Optional<Array> first;
+        private Array second;
+        private Array third;
+
+        public long getId() {
+            return id;
+        }
+
+        public void setId(final long id) {
+            this.id = id;
+        }
+
+        public Optional<Array> getFirst() {
+            return first;
+        }
+
+        public void setFirst(final Optional<Array> first) {
+            this.first = first;
+        }
+
+        public Array getSecond() {
+            return second;
+        }
+
+        public void setSecond(final Array second) {
+            this.second = second;
+        }
+
+        public Array getThird() {
+            return third;
+        }
+
+        public void setThird(final Array third) {
+            this.third = third;
+        }
+    }
+
+    @Nested
+    class RemainingOwnershipAndStreamPaths {
+
+        @Test
+        void mixedReadRowMapperPreservesSingleColumnShape() throws SQLException {
+            final RowMapper<String> mapper = BiRowMapper.builder().get("col", (rs, i) -> rs.getString(i)).to(String.class).toRowMapper();
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            final ResultSet rs = mock(ResultSet.class);
+            final ResultSetMetaData md = metaData("col");
+            when(stmt.executeQuery()).thenReturn(rs);
+            when(rs.getMetaData()).thenReturn(md);
+            when(rs.next()).thenReturn(true, false);
+            when(rs.getString(1)).thenReturn("ok");
+
+            final u.Optional<String> result = new PreparedQuery(stmt).findFirst(mapper);
+            assertEquals("ok", result.orElseNull());
+        }
+
+        @Test
+        void openLobStreamCoversConcreteReaderInputStreamTypesAndNullStream() throws Exception {
+            final Clob clob1 = mock(Clob.class);
+            final Clob clob2 = mock(Clob.class);
+            final Clob clob3 = mock(Clob.class);
+            final Blob blob1 = mock(Blob.class);
+            final Blob blob2 = mock(Blob.class);
+            final Blob blob3 = mock(Blob.class);
+
+            when(clob1.getCharacterStream()).thenReturn(new StringReader("r1"));
+            when(clob2.getCharacterStream()).thenReturn(new StringReader("r2"));
+            // CharArrayReader is not a StringReader so openLobStream falls through to L1371 (lambda$openLobStream$0)
+            when(clob3.getCharacterStream()).thenReturn(new java.io.CharArrayReader("r3".toCharArray()));
+            when(blob1.getBinaryStream()).thenReturn(new ByteArrayInputStream("b1".getBytes()));
+            when(blob2.getBinaryStream()).thenReturn(new ByteArrayInputStream("b2".getBytes()));
+            // BufferedInputStream is not a ByteArrayInputStream so openLobStream falls through to L1371 (lambda$openLobStream$0)
+            when(blob3.getBinaryStream()).thenReturn(new BufferedInputStream(new ByteArrayInputStream("b3".getBytes())));
+
+            final ResultSet rs = mock(ResultSet.class);
+            final List<String> labels = List.of("pushbackReader", "filterReader", "stringReader", "bufferedInput", "filterInput", "byteArrayInput");
+            final ResultSetMetaData md = metaData(labels.toArray(new String[0]));
+            when(rs.getMetaData()).thenReturn(md);
+            when(rs.next()).thenReturn(true, false);
+            when(rs.getClob(1)).thenReturn(clob1);
+            when(rs.getClob(2)).thenReturn(clob2);
+            when(rs.getClob(3)).thenReturn(clob3);
+            when(rs.getBlob(4)).thenReturn(blob1);
+            when(rs.getBlob(5)).thenReturn(blob2);
+            when(rs.getBlob(6)).thenReturn(blob3);
+
+            final BiRowMapper<LobStreamTargetBean> mapper = BiRowMapper.builder()
+                    .get("pushbackReader", ColumnGetter.GET_CLOB)
+                    // Borrowed getters return raw StringReader / ByteArrayInputStream so openLobStream hits L1350 & L1359
+                    .get("filterReader", (r, i) -> r.getClob(i))
+                    .get("stringReader", ColumnGetter.GET_CLOB)
+                    .get("bufferedInput", ColumnGetter.GET_BLOB)
+                    .get("filterInput", (r, i) -> r.getBlob(i))
+                    .get("byteArrayInput", ColumnGetter.GET_BLOB)
+                    .to(LobStreamTargetBean.class);
+
+            final List<LobStreamTargetBean> list = BiResultExtractor.toList(mapper).apply(rs, labels);
+            assertEquals(1, list.size());
+            final LobStreamTargetBean bean = list.get(0);
+            assertTrue(bean.getPushbackReader() instanceof java.io.PushbackReader);
+            assertTrue(bean.getFilterReader() instanceof java.io.FilterReader);
+            assertTrue(bean.getStringReader() instanceof StringReader);
+            assertTrue(bean.getBufferedInput() instanceof BufferedInputStream);
+            assertTrue(bean.getFilterInput() instanceof java.io.FilterInputStream);
+            assertTrue(bean.getByteArrayInput() instanceof ByteArrayInputStream);
+            assertEquals('r', bean.getStringReader().read());
+            assertEquals('b', bean.getByteArrayInput().read());
+            bean.getPushbackReader().close();
+            bean.getFilterReader().close();
+            bean.getBufferedInput().close();
+            bean.getFilterInput().close();
+            verify(clob3).free();
+            verify(blob3).free();
+
+            // Null stream from a borrowed Clob inside an active BatchProjection exercises L1286 (row != null && stream == null)
+            final Clob nullStreamClob = mock(Clob.class);
+            when(nullStreamClob.getCharacterStream()).thenReturn(null);
+            final ResultSet rsNull = mock(ResultSet.class);
+            when(rsNull.getLong(1)).thenReturn(1L);
+            when(rsNull.getClob(2)).thenReturn(nullStreamClob);
+
+            final var beanInfo = ParserUtil.getBeanInfo(LobStreamTargetBean.class);
+            try (var handles = new BatchProjection.Handles();
+                 var scope = new BatchProjection(null, beanInfo, new PropInfo[] { beanInfo.getPropInfo("id") }, handles)) {
+                final LobStreamTargetBean row = BiRowMapper.builder()
+                        .get("pushbackReader", (r, i) -> r.getClob(i))
+                        .to(LobStreamTargetBean.class)
+                        .apply(rsNull, List.of("id", "pushbackReader"));
+                assertEquals(1L, row.getId());
+                assertEquals(null, row.getPushbackReader());
+                handles.capture(scope, List.of(row));
+                handles.deliver(List.of(row));
+            }
+        }
+
+        @Test
+        void setBeanPropertyContainerAndArrayLocatorWrappingBranches() throws SQLException {
+            // Clob -> List<String> (element not assignable from Clob) & NullElementListHandleType (element == null)
+            final Clob clobForStringList = mock(Clob.class);
+            when(clobForStringList.length()).thenReturn(2L);
+            when(clobForStringList.getSubString(1L, 2)).thenReturn("hi");
+            final Clob clobForNullElem = mock(Clob.class);
+
+            final ResultSet rs1 = mock(ResultSet.class);
+            when(rs1.getClob(1)).thenReturn(clobForStringList);
+            when(rs1.getClob(2)).thenReturn(clobForNullElem);
+            final BiRowMapper<ContainerLocatorBean> mapper1 = BiRowMapper.builder()
+                    .get("stringList", ColumnGetter.GET_CLOB)
+                    .get("nullElemList", ColumnGetter.GET_CLOB)
+                    .to(ContainerLocatorBean.class);
+            final ContainerLocatorBean b1 = mapper1.apply(rs1, List.of("stringList", "nullElemList"));
+            assertEquals(List.of("hi"), b1.getStringList());
+            verify(clobForStringList).free();
+
+            // Blob -> List<Object> and Object[] (wrapped locator == value)
+            final Blob blobForList = mock(Blob.class);
+            final Blob blobForArr = mock(Blob.class);
+            final ResultSet rs2 = mock(ResultSet.class);
+            when(rs2.getBlob(1)).thenReturn(blobForList);
+            when(rs2.getBlob(2)).thenReturn(blobForArr);
+            final BiRowMapper<ContainerLocatorBean> mapper2 = BiRowMapper.builder()
+                    .get("objectList", ColumnGetter.GET_BLOB)
+                    .get("objectArray", ColumnGetter.GET_BLOB)
+                    .to(ContainerLocatorBean.class);
+            final ContainerLocatorBean b2 = mapper2.apply(rs2, List.of("objectList", "objectArray"));
+            assertSame(blobForList, b2.getObjectList().get(0));
+            assertSame(blobForArr, b2.getObjectArray()[0]);
+            verify(blobForList, never()).free();
+            verify(blobForArr, never()).free();
+
+            // 2-element SQLXML -> List<String> (size != 1) and String[] (length != 1)
+            final SQLXML twoElemListXml = mock(SQLXML.class);
+            when(twoElemListXml.getString()).thenReturn("[\"a\",\"b\"]");
+            final SQLXML twoElemArrXml = mock(SQLXML.class);
+            when(twoElemArrXml.getString()).thenReturn("[\"c\",\"d\"]");
+            final ResultSet rs3 = mock(ResultSet.class);
+            when(rs3.getSQLXML(1)).thenReturn(twoElemListXml);
+            when(rs3.getSQLXML(2)).thenReturn(twoElemArrXml);
+            final ColumnGetter<SQLXML> xmlGetter = ColumnGetter.forType(SQLXML.class);
+            final BiRowMapper<ContainerLocatorBean> mapper3 = BiRowMapper.builder()
+                    .get("stringList", xmlGetter)
+                    .get("stringArray", xmlGetter)
+                    .to(ContainerLocatorBean.class);
+            final ContainerLocatorBean b3 = mapper3.apply(rs3, List.of("stringList", "stringArray"));
+            assertEquals(List.of("a", "b"), b3.getStringList());
+            assertArrayEquals(new String[] { "c", "d" }, b3.getStringArray());
+            verify(twoElemListXml).free();
+            verify(twoElemArrXml).free();
+
+            // 1-element SQLXML -> List<String> (size == 1, elem != value) and String[] (length == 1, arr[0] != value)
+            final SQLXML oneElemListXml = mock(SQLXML.class);
+            when(oneElemListXml.getString()).thenReturn("[\"only1\"]");
+            final SQLXML oneElemArrXml = mock(SQLXML.class);
+            when(oneElemArrXml.getString()).thenReturn("[\"only2\"]");
+            final ResultSet rs4 = mock(ResultSet.class);
+            when(rs4.getSQLXML(1)).thenReturn(oneElemListXml);
+            when(rs4.getSQLXML(2)).thenReturn(oneElemArrXml);
+            final BiRowMapper<ContainerLocatorBean> mapper4 = BiRowMapper.builder()
+                    .get("stringList", xmlGetter)
+                    .get("stringArray", xmlGetter)
+                    .to(ContainerLocatorBean.class);
+            final ContainerLocatorBean b4 = mapper4.apply(rs4, List.of("stringList", "stringArray"));
+            assertEquals(List.of("only1"), b4.getStringList());
+            assertArrayEquals(new String[] { "only2" }, b4.getStringArray());
+            verify(oneElemListXml).free();
+            verify(oneElemArrXml).free();
+        }
+
+        @Test
+        void canLendHandleRecognizesFinalHandleSubclassesAndReleasePartialRowRespectsLendingFlags() throws SQLException {
+            final List<String> allLabels = List.of("rs", "blob", "clob", "arr", "ownedBlob", "text");
+            final RowExtractor extractor = RowExtractor.forType(FinalHandleSubtypesRow.class, allLabels);
+            final FinalResultSet finalRs = new FinalResultSet();
+            final FinalBlob finalBlob = new FinalBlob(new byte[] { 1 });
+            final FinalClob finalClob = new FinalClob(new char[] { 'a' });
+            final Array backing = mock(Array.class);
+            when(backing.getBaseType()).thenReturn(java.sql.Types.VARCHAR);
+            when(backing.getBaseTypeName()).thenReturn("VARCHAR");
+            when(backing.getArray()).thenReturn(new Object[] { "x" });
+            final FinalArray finalArr = new FinalArray(backing);
+            final Blob ownedBlob = mock(Blob.class);
+
+            final ResultSet rs = mock(ResultSet.class);
+            when(rs.getObject(1)).thenReturn(finalRs);
+            when(rs.getBlob(2)).thenReturn(finalBlob);
+            when(rs.getClob(3)).thenReturn(finalClob);
+            when(rs.getArray(4)).thenReturn(finalArr);
+            when(rs.getBlob(5)).thenReturn(ownedBlob);
+            when(rs.getString(6)).thenReturn("ok");
+
+            final Object[] values = new Object[6];
+            extractor.accept(rs, values);
+            assertSame(finalRs, values[0]);
+            assertSame(finalBlob, values[1]);
+            assertSame(finalClob, values[2]);
+            assertSame(finalArr, values[3]);
+            assertSame(ownedBlob, values[4]);
+            assertEquals("ok", values[5]);
+
+            // releasePartialRow with pending != null && lending != null && lending[i] == true (ArrayStoreException on String[])
+            final RowExtractor lendingFirst = RowExtractor.forType(FinalHandleSubtypesRow.class, List.of("blob", "ownedBlob"));
+            final ResultSet rsLendFail = mock(ResultSet.class);
+            final FinalBlob lentPending = new FinalBlob(new byte[] { 2 });
+            when(rsLendFail.getBlob(1)).thenReturn(lentPending);
+            assertThrows(ArrayStoreException.class, () -> lendingFirst.accept(rsLendFail, new String[2]));
+            assertEquals(1L, lentPending.length());
+
+            // releasePartialRow with pending != null && lending != null && !lending[i] == true (lending[0] null, owned[1] rejected by String[])
+            final ResultSet rsOwnedFail = mock(ResultSet.class);
+            final Blob ownedPending = mock(Blob.class);
+            when(rsOwnedFail.getBlob(1)).thenReturn(null);
+            when(rsOwnedFail.getBlob(2)).thenReturn(ownedPending);
+            assertThrows(ArrayStoreException.class, () -> lendingFirst.accept(rsOwnedFail, new String[2]));
+            verify(ownedPending).free();
+        }
+
+        @Test
+        void biRowMapperToMapWithOwnedRowExtractorReleasesPartialRowOnFailure() throws SQLException {
+            final SQLException boom = new SQLException("owned extractor boom");
+            final Blob blob = mock(Blob.class);
+            final Jdbc.OwnedRowExtractor owned = (rs, out) -> {
+                out[0] = rs.getBlob(1);
+                throw boom;
+            };
+
+            final BiRowMapper<Map<String, Object>> mapper = BiRowMapper.toMap(owned);
+            assertTrue(mapper instanceof Jdbc.OwnedRowMapper<?>);
+
+            final ResultSet rs = mock(ResultSet.class);
+            when(rs.getBlob(1)).thenReturn(blob);
+            assertSame(boom, assertThrows(SQLException.class, () -> mapper.apply(rs, List.of("a", "b"))));
+            verify(blob).free();
+        }
+
+        @Test
+        void mergedEntitiesHandlePathsAndRetainedHandleWalkEdgeCases() throws SQLException {
+            // Case A: unmatched handle columns ("extra", "extra.") exercise L3090 and L3106-3107
+            final Array kept = mock(Array.class);
+            final Array unmatched1 = mock(Array.class);
+            final Array unmatched2 = mock(Array.class);
+
+            final ResultSet rsA = mock(ResultSet.class);
+            final ResultSetMetaData mdA = metaData("id", "extra", "extra.", "ownedArr");
+            when(rsA.getMetaData()).thenReturn(mdA);
+            when(rsA.next()).thenReturn(true, false);
+            when(rsA.getLong(1)).thenReturn(1L);
+            when(rsA.getObject(2)).thenReturn(unmatched1);
+            when(rsA.getObject(3)).thenReturn(unmatched2);
+            when(rsA.getArray(4)).thenReturn(kept);
+
+            final List<MergeEdgeParent> mergedA = ResultExtractor.toMergedList(MergeEdgeParent.class).apply(rsA);
+            assertEquals(1, mergedA.size());
+            assertSame(kept, mergedA.get(0).getOwnedArr());
+            verify(kept, never()).free();
+            verify(unmatched1).free();
+            verify(unmatched2).free();
+
+            // Case B: top-level (start == 0) AND 2-level (start > 0) singular-to-plural inference (L3100)
+            final Array topLeafArr = mock(Array.class);
+            final ResultSet rsTop = mock(ResultSet.class);
+            final ResultSetMetaData mdTop = metaData("id", "leave.id", "leave.data");
+            when(rsTop.getMetaData()).thenReturn(mdTop);
+            when(rsTop.next()).thenReturn(true, false);
+            when(rsTop.getLong(1)).thenReturn(10L);
+            when(rsTop.getLong(2)).thenReturn(100L);
+            when(rsTop.getArray(3)).thenReturn(topLeafArr);
+
+            final List<MergeNestedChild> mergedTop = ResultExtractor.toMergedList(MergeNestedChild.class).apply(rsTop);
+            assertEquals(1, mergedTop.size());
+            assertSame(topLeafArr, mergedTop.get(0).getLeaves().get(0).getData());
+            verify(topLeafArr, never()).free();
+
+            final Array leafArr = mock(Array.class);
+            final ResultSet rsB = mock(ResultSet.class);
+            final ResultSetMetaData mdB = metaData("id", "child.id", "child.leave.id", "child.leave.data");
+            when(rsB.getMetaData()).thenReturn(mdB);
+            when(rsB.next()).thenReturn(true, false);
+            when(rsB.getLong(1)).thenReturn(1L);
+            when(rsB.getLong(2)).thenReturn(10L);
+            when(rsB.getLong(3)).thenReturn(100L);
+            when(rsB.getArray(4)).thenReturn(leafArr);
+
+            final List<MergeGrandParent> mergedB = ResultExtractor.toMergedList(MergeGrandParent.class).apply(rsB);
+            assertEquals(1, mergedB.size());
+            assertSame(leafArr, mergedB.get(0).getChild().getLeaves().get(0).getData());
+            verify(leafArr, never()).free();
+
+            // Case C: Optional.empty() (L3125 value==null) and unmerged.isEmpty() at entry (L3121)
+            final Array shared1 = mock(Array.class);
+            final ResultSet rsC = mock(ResultSet.class);
+            final ResultSetMetaData mdC = metaData("id", "first", "second");
+            when(rsC.getMetaData()).thenReturn(mdC);
+            when(rsC.next()).thenReturn(true, true, false);
+            when(rsC.getLong(1)).thenReturn(1L, 2L);
+            when(rsC.getArray(2)).thenReturn(null, shared1);
+            when(rsC.getArray(3)).thenReturn(shared1, (Array) null);
+
+            final List<MergeSharedHandlesEntity> mergedC = ResultExtractor.toMergedList(MergeSharedHandlesEntity.class).apply(rsC);
+            assertEquals(2, mergedC.size());
+            assertTrue(mergedC.get(0).getFirst().isEmpty());
+            assertSame(shared1, mergedC.get(0).getSecond());
+            verify(shared1, never()).free();
+
+            // Case D: two handle properties sharing the same handle so unmerged becomes empty mid-loop (L3131-3132)
+            final Array shared2 = mock(Array.class);
+            final ResultSet rsD = mock(ResultSet.class);
+            final ResultSetMetaData mdD = metaData("id", "first", "second");
+            when(rsD.getMetaData()).thenReturn(mdD);
+            when(rsD.next()).thenReturn(true, false);
+            when(rsD.getLong(1)).thenReturn(1L);
+            when(rsD.getArray(2)).thenReturn(shared2);
+            when(rsD.getArray(3)).thenReturn(shared2);
+
+            final List<MergeSharedHandlesEntity> mergedD = ResultExtractor.toMergedList(MergeSharedHandlesEntity.class).apply(rsD);
+            assertEquals(1, mergedD.size());
+            assertSame(shared2, mergedD.get(0).getFirst().orElseThrow());
+            assertSame(shared2, mergedD.get(0).getSecond());
+            verify(shared2, never()).free();
+
+            // Case E: three properties referencing the same handle while an extra unmatched handle keeps unmerged non-empty (L3125 visited.put != null)
+            final Array shared3 = mock(Array.class);
+            final Array extraUnmerged = mock(Array.class);
+            final ResultSet rsE = mock(ResultSet.class);
+            final ResultSetMetaData mdE = metaData("id", "first", "second", "third", "extra");
+            when(rsE.getMetaData()).thenReturn(mdE);
+            when(rsE.next()).thenReturn(true, false);
+            when(rsE.getLong(1)).thenReturn(1L);
+            when(rsE.getArray(2)).thenReturn(shared3);
+            when(rsE.getArray(3)).thenReturn(shared3);
+            when(rsE.getArray(4)).thenReturn(shared3);
+            when(rsE.getObject(5)).thenReturn(extraUnmerged);
+
+            final List<MergeSharedHandlesEntity> mergedE = ResultExtractor.toMergedList(MergeSharedHandlesEntity.class).apply(rsE);
+            assertEquals(1, mergedE.size());
+            assertSame(shared3, mergedE.get(0).getThird());
+            verify(shared3, never()).free();
+            verify(extraUnmerged).free();
+        }
+
+        @Test
+        void setDuplicatesStandaloneListCleanupMapCaptureAndFilteredMapBranches() throws SQLException {
+            // L4355: Set with duplicate non-handle ("dup") and duplicate handle (same Array instance)
+            final Array dupArr = mock(Array.class);
+            final ResultSet rsSet = mock(ResultSet.class);
+            final ResultSetMetaData mdSet = metaData("a", "b", "c", "d");
+            when(rsSet.getMetaData()).thenReturn(mdSet);
+            when(rsSet.getObject(1)).thenReturn("dup");
+            when(rsSet.getObject(2)).thenReturn("dup");
+            when(rsSet.getObject(3)).thenReturn(dupArr);
+            when(rsSet.getObject(4)).thenReturn(dupArr);
+            final Set<?> setRow = RowMapper.toCollection(ColumnGetter.GET_OBJECT, HashSet::new).apply(rsSet);
+            assertEquals(Set.of("dup", dupArr), setRow);
+            verify(dupArr, never()).free();
+
+            // L5709-5710: BiRowMapper.readListRow standalone with borrowed handle (collection == null && cleanup != null)
+            final Array borrowedArr = mock(Array.class);
+            final ResultSet rsList = mock(ResultSet.class);
+            final List<?> listRow = BiRowMapper.builder().get("a", (rs, i) -> borrowedArr).to(List.class).apply(rsList, List.of("a"));
+            assertEquals(List.of(borrowedArr), listRow);
+            verify(borrowedArr, never()).free();
+
+            // L5754-5755: BiRowMapper.fillMapRow with capture != null && getters != null via AbstractQuery.extractResults (ResultCapture active)
+            final ResultSet rsMap = mock(ResultSet.class);
+            final ResultSetMetaData mdMap = metaData("a");
+            when(rsMap.getMetaData()).thenReturn(mdMap);
+            when(rsMap.next()).thenReturn(true, false);
+            when(rsMap.getString(1)).thenReturn("v1");
+            @SuppressWarnings("rawtypes")
+            final List<List<Map>> mapResults = AbstractQuery
+                    .extractResults(Stream.of(rsMap), BiResultExtractor.toList(BiRowMapper.builder().get("a", ColumnGetter.GET_STRING).to(Map.class)))
+                    .toList();
+            assertEquals(List.of(List.of(Map.of("a", "v1"))), mapResults);
+
+            // L6073: owned empty map with duplicate key and identical handle (oldHandle == pendingHandle)
+            final Array sameArr = mock(Array.class);
+            final ResultSet rsDupKey = mock(ResultSet.class);
+            when(rsDupKey.getObject(1)).thenReturn(sameArr);
+            when(rsDupKey.getObject(2)).thenReturn(sameArr);
+            final Map<String, Object> dupKeyMap = BiRowMapper.toMap((k, v) -> true, HashMap::new).apply(rsDupKey, List.of("a", "a"));
+            assertSame(sameArr, dupKeyMap.get("a"));
+            verify(sameArr, never()).free();
+
+            // L6074: pre-populated (!owned) map covering non-handle old, same-handle old, different-handle old, and absent key
+            final Array preSame = mock(Array.class);
+            final Array preDiff = mock(Array.class);
+            final ResultSet rsPre = mock(ResultSet.class);
+            when(rsPre.getObject(1)).thenReturn("newStr");
+            when(rsPre.getObject(2)).thenReturn(preSame);
+            when(rsPre.getObject(3)).thenReturn("replaced");
+            when(rsPre.getObject(4)).thenReturn("freshVal");
+            final Map<String, Object> prePopulated = new HashMap<>();
+            prePopulated.put("str", "oldStr");
+            prePopulated.put("same", preSame);
+            prePopulated.put("diff", preDiff);
+            final Map<String, Object> outPre = BiRowMapper.toMap((k, v) -> true, size -> prePopulated).apply(rsPre, List.of("str", "same", "diff", "fresh"));
+            assertEquals("newStr", outPre.get("str"));
+            assertSame(preSame, outPre.get("same"));
+            assertEquals("replaced", outPre.get("diff"));
+            assertEquals("freshVal", outPre.get("fresh"));
+            verify(preSame, never()).free();
+            verify(preDiff, never()).free();
+
+            // L6097: fillFilteredMapRow catch block with values != null containing both non-handle and handle
+            final Blob extractedBlob = mock(Blob.class);
+            final ResultSet rsFilterFail = mock(ResultSet.class);
+            when(rsFilterFail.getLong(1)).thenReturn(1L);
+            when(rsFilterFail.getBlob(2)).thenReturn(extractedBlob);
+            when(rsFilterFail.getString(3)).thenReturn("n");
+            final IllegalStateException filterBoom = new IllegalStateException("filter boom");
+            final BiRowMapper<Map<String, Object>> failingMap = BiRowMapper
+                    .toMap(RowExtractor.forType(FilterFailBlobRow.class, List.of("id", "payload", "name")), (k, v) -> {
+                        throw filterBoom;
+                    }, HashMap::new);
+            assertSame(filterBoom, assertThrows(IllegalStateException.class, () -> failingMap.apply(rsFilterFail, List.of("id", "payload", "name"))));
+            verify(extractedBlob).free();
+        }
+    }
 }

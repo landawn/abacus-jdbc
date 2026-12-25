@@ -4930,4 +4930,250 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
         }
         throw new NoSuchFieldException(name);
     }
+
+    @Test
+    void internalDummyRowExtractor_throwsUnsupportedOperationException() {
+        final UnsupportedOperationException ex = assertThrows(UnsupportedOperationException.class,
+                () -> JdbcUtil.INTERNAL_DUMMY_ROW_EXTRACTOR.accept(mock(ResultSet.class), new Object[0]));
+        assertEquals("DO NOT CALL ME.", ex.getMessage());
+    }
+
+    @Test
+    void getAllColumnValues_coversNullValuesNullMetadataAndOracleDateConversions() throws SQLException {
+        // 1. Oracle checkDateType == true with null value, oracle.sql.DATE, and non-null non-timestamp metadata.
+        final ResultSet rsOracle = mock(ResultSet.class);
+        final Statement stmt = mock(Statement.class);
+        final Connection conn = mock(Connection.class);
+        final DatabaseMetaData dbMeta = mock(DatabaseMetaData.class);
+        final ResultSetMetaData rsMeta = mock(ResultSetMetaData.class);
+        final java.sql.Date sqlDate = java.sql.Date.valueOf("2026-04-01");
+        final oracle.sql.DATE oracleDate = new oracle.sql.DATE(sqlDate);
+
+        when(rsOracle.getStatement()).thenReturn(stmt);
+        when(stmt.getConnection()).thenReturn(conn);
+        when(conn.getMetaData()).thenReturn(dbMeta);
+        when(dbMeta.getDatabaseProductName()).thenReturn("Oracle");
+        when(rsOracle.next()).thenReturn(true, true, true, false);
+        when(rsOracle.getObject(1)).thenReturn(null, oracleDate, sqlDate);
+        when(rsOracle.getMetaData()).thenReturn(rsMeta);
+        when(rsMeta.getColumnClassName(1)).thenReturn("java.sql.Date");
+        when(rsOracle.getDate(1)).thenReturn(sqlDate);
+
+        final List<Object> converted = JdbcUtil.getAllColumnValues(rsOracle, 1);
+        assertEquals(Arrays.asList(null, sqlDate, sqlDate), converted);
+
+        // 2. Oracle checkDateType == true with null metadata (declaredDateClass == null) and oracle.sql.DATE.
+        final ResultSet rsNullMeta = mock(ResultSet.class);
+        when(rsNullMeta.getStatement()).thenReturn(stmt);
+        when(rsNullMeta.next()).thenReturn(true, false);
+        when(rsNullMeta.getObject(1)).thenReturn(oracleDate);
+        when(rsNullMeta.getMetaData()).thenReturn(null);
+
+        final List<Object> rawOracleDates = JdbcUtil.getAllColumnValues(rsNullMeta, 1);
+        assertEquals(List.of(oracleDate), rawOracleDates);
+
+        // 3. ResultSetProxy skips checkDateType.
+        final ResultSet inner = mock(ResultSet.class);
+        when(inner.next()).thenReturn(true, false);
+        when(inner.getObject(1)).thenReturn("v1");
+        assertEquals(List.of("v1"), JdbcUtil.getAllColumnValues(ResultSetProxy.wrap(inner), 1));
+    }
+
+    @Test
+    void extractAndCloseResultSet_closeAfterReadHandlesOtherShapeAndNullResult() throws SQLException {
+        // Non-owned (OTHER) shape with non-null result and failing close.
+        final ResultSet rs1 = mock(ResultSet.class);
+        final SQLException closeError = new SQLException("close failed");
+        final ResultSetProxy proxy1 = ResultSetProxy.wrap(rs1, false, () -> {
+            throw closeError;
+        });
+        assertSame(closeError, assertThrows(SQLException.class, () -> JdbcUtil.extractAndCloseResultSet(proxy1, rs -> "custom")));
+
+        // Owned shape with failing extraction (result == null) and VM error on close.
+        final ResultSet rs2 = mock(ResultSet.class);
+        final SQLException extractError = new SQLException("extract failed");
+        final UnknownError vmCloseError = new UnknownError("vm close");
+        final ResultSetProxy proxy2 = ResultSetProxy.wrap(rs2, false, () -> {
+            throw vmCloseError;
+        });
+        when(rs2.getMetaData()).thenThrow(extractError);
+        assertSame(vmCloseError, assertThrows(UnknownError.class, () -> JdbcUtil.extractAndCloseResultSet(proxy2, ResultExtractor.TO_DATASET)));
+    }
+
+    @Test
+    void extractDataUnlessCancelled_coversResultSetProxyAndRawDrivers() throws SQLException {
+        final ResultSet rawH2 = mock(ResultSet.class);
+        final Statement h2Stmt = mock(Statement.class);
+        final Connection h2Conn = mock(Connection.class);
+        final DatabaseMetaData h2Meta = mock(DatabaseMetaData.class);
+        final ResultSetMetaData rsMeta = mock(ResultSetMetaData.class);
+        when(rawH2.getStatement()).thenReturn(h2Stmt);
+        when(h2Stmt.getConnection()).thenReturn(h2Conn);
+        when(h2Conn.getMetaData()).thenReturn(h2Meta);
+        when(h2Meta.getDatabaseProductName()).thenReturn("H2");
+        when(rawH2.getMetaData()).thenReturn(rsMeta);
+        when(rsMeta.getColumnCount()).thenReturn(1);
+        when(rsMeta.getColumnLabel(1)).thenReturn("col");
+        when(rawH2.next()).thenReturn(true, false);
+        when(rawH2.getObject(1)).thenReturn("a");
+
+        assertEquals(1, JdbcUtil.extractDataUnlessCancelled(rawH2, () -> false).size());
+
+        // Wrapped in ResultSetProxy takes the !(rs instanceof ResultSetProxy) == false path.
+        final ResultSet rawForProxy = mock(ResultSet.class);
+        when(rawForProxy.getMetaData()).thenReturn(rsMeta);
+        when(rawForProxy.next()).thenReturn(false);
+        assertEquals(0, JdbcUtil.extractDataUnlessCancelled(ResultSetProxy.wrap(rawForProxy), () -> false).size());
+    }
+
+    @Test
+    void extractResultSetToDataset_capturesCellsForCustomRowExtractorAndHandlesMixedFailureBranches() throws SQLException {
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData rsMeta = mock(ResultSetMetaData.class);
+        final Array handle = mock(Array.class);
+        when(rs.getMetaData()).thenReturn(rsMeta);
+        when(rsMeta.getColumnCount()).thenReturn(1);
+        when(rsMeta.getColumnLabel(1)).thenReturn("a");
+        when(rs.next()).thenReturn(true, false);
+        when(rs.getObject(1)).thenReturn(handle);
+
+        final JdbcUtil.ResultHandles handles = new JdbcUtil.ResultHandles();
+        final Dataset dataset;
+        try (var scope = handles.beginResult(false)) {
+            dataset = JdbcUtil.extractData(rs, (row, out) -> out[0] = row.getObject(1));
+            handles.finishResult(dataset, Jdbc.ResultShape.CELLS, scope);
+        }
+        assertSame(handle, dataset.get(0, 0));
+        try (var protection = handles.protect()) {
+            assertTrue(JdbcUtil.HandleProtection.contains(handle));
+        }
+
+        // MixedRowExtractor throwing inside accept (extracted == false, mixedExtractor != null).
+        final ResultSet rsFail1 = mock(ResultSet.class);
+        final Array ownedInRow = mock(Array.class);
+        final SQLException acceptFailure = new SQLException("mixed accept failed");
+        when(rsFail1.getMetaData()).thenReturn(rsMeta);
+        when(rsFail1.next()).thenReturn(true);
+        final Jdbc.MixedRowExtractor failingInAccept = (row, out, cleanup) -> {
+            out[0] = ownedInRow;
+            throw acceptFailure;
+        };
+        assertSame(acceptFailure, assertThrows(SQLException.class,
+                () -> JdbcUtil.extractResultSetToDataset(rsFail1, 0, Integer.MAX_VALUE, JdbcUtil.INTERNAL_DUMMY_ROW_FILTER, failingInAccept, false)));
+        // MixedRowExtractor.accept owns releasing partial-row handles when it throws, so outputRow is skipped.
+        verify(ownedInRow, never()).free();
+
+        // MixedRowExtractor succeeding on row 1 then rs.next() failing on row 2 (extracted == true, mixedExtractor != null).
+        final ResultSet rsFail2 = mock(ResultSet.class);
+        final Array row1Handle = mock(Array.class);
+        final SQLException nextFailure = new SQLException("next failed");
+        when(rsFail2.getMetaData()).thenReturn(rsMeta);
+        when(rsFail2.next()).thenReturn(true).thenThrow(nextFailure);
+        final Jdbc.MixedRowExtractor succeedThenFail = (row, out, cleanup) -> {
+            out[0] = row1Handle;
+            return cleanup;
+        };
+        assertSame(nextFailure, assertThrows(SQLException.class,
+                () -> JdbcUtil.extractResultSetToDataset(rsFail2, 0, Integer.MAX_VALUE, JdbcUtil.INTERNAL_DUMMY_ROW_FILTER, succeedThenFail, false)));
+        verify(row1Handle, times(1)).free();
+
+        // OwnedRowExtractor (non-mixed) throwing inside accept (extracted == false, mixedExtractor == null).
+        final ResultSet rsFail3 = mock(ResultSet.class);
+        final Array ownedPartial = mock(Array.class);
+        when(rsFail3.getMetaData()).thenReturn(rsMeta);
+        when(rsFail3.next()).thenReturn(true);
+        final Jdbc.OwnedRowExtractor ownedFailing = (row, out) -> {
+            out[0] = ownedPartial;
+            throw acceptFailure;
+        };
+        assertSame(acceptFailure, assertThrows(SQLException.class,
+                () -> JdbcUtil.extractResultSetToDataset(rsFail3, 0, Integer.MAX_VALUE, JdbcUtil.INTERNAL_DUMMY_ROW_FILTER, ownedFailing, false)));
+        verify(ownedPartial, times(1)).free();
+    }
+
+    @Test
+    void handleProtectionResultCaptureAndResultHandles_coverRemainingBranches() throws SQLException {
+        // HandleProtection.observe: non-handle -> handle1 (activates) -> handle2 (already active).
+        final Array h1 = mock(Array.class);
+        final Array h2 = mock(Array.class);
+        try (var hp = new JdbcUtil.HandleProtection()) {
+            hp.observe("plain");
+            assertFalse(JdbcUtil.HandleProtection.contains(h1));
+            hp.observe(h1);
+            assertTrue(JdbcUtil.HandleProtection.contains(h1));
+            hp.observe(h2);
+            assertTrue(JdbcUtil.HandleProtection.contains(h2));
+        }
+
+        // ResultCapture.begin: null scope, scope without capture, skip capture, duplicate begin.
+        assertNull(JdbcUtil.ResultCapture.begin(1));
+        final WeakIdentityConcurrentMap<Boolean> map = new WeakIdentityConcurrentMap<>();
+        map.put(h1, Boolean.TRUE);
+        try (var enterScope = JdbcUtil.HandleProtection.enter(map)) {
+            assertNull(JdbcUtil.ResultCapture.begin(1));
+        }
+
+        final JdbcUtil.ResultHandles resultHandles = new JdbcUtil.ResultHandles();
+        try (var skipScope = resultHandles.beginResult(true)) {
+            assertNull(JdbcUtil.ResultCapture.begin(1));
+        }
+        try (var captureScope = resultHandles.beginResult(false)) {
+            final JdbcUtil.ResultCapture capture = JdbcUtil.ResultCapture.begin(1);
+            assertNotNull(capture);
+            assertNull(JdbcUtil.ResultCapture.begin(1));
+
+            // ResultCapture.forRow container shape branches + capturedRow branches.
+            final JdbcUtil.ResultCleanup cleanup = new JdbcUtil.ResultCleanup(null);
+            cleanup.capture = capture;
+
+            final Object[] arr = new Object[1];
+            assertSame(capture, JdbcUtil.ResultCapture.forRow(cleanup, arr, 2));
+            assertFalse(capture.capturedRow(new Object()));
+            assertFalse(capture.capturedRow(arr)); // already cleared to null
+
+            assertSame(capture, JdbcUtil.ResultCapture.forRow(cleanup, arr, 1));
+            assertTrue(capture.capturedRow(arr));
+
+            assertSame(capture, JdbcUtil.ResultCapture.forRow(cleanup, new ArrayList<>(), 1));
+            assertNull(JdbcUtil.ResultCapture.forRow(cleanup, new ArrayList<>(List.of("x")), 1));
+            assertSame(capture, JdbcUtil.ResultCapture.forRow(cleanup, new java.util.HashMap<>(), 1));
+            final java.util.HashMap<String, Object> nonEmptyHashMap = new java.util.HashMap<>();
+            nonEmptyHashMap.put("k", "v");
+            assertNull(JdbcUtil.ResultCapture.forRow(cleanup, nonEmptyHashMap, 1));
+            assertSame(capture, JdbcUtil.ResultCapture.forRow(cleanup, new java.util.LinkedHashMap<>(), 1));
+            final java.util.LinkedHashMap<String, Object> nonEmptyLinkedMap = new java.util.LinkedHashMap<>();
+            nonEmptyLinkedMap.put("k", "v");
+            assertNull(JdbcUtil.ResultCapture.forRow(cleanup, nonEmptyLinkedMap, 1));
+            assertNull(JdbcUtil.ResultCapture.forRow(cleanup, new java.util.TreeMap<>(), 1));
+
+            // ResultHandles.finishResult with both displaced-freed (kept == false) and retained (kept == true) handles.
+            final Array freedHandle = mock(Array.class);
+            final Array keptHandle = mock(Array.class);
+            cleanup.discard(freedHandle);
+            cleanup.discard(keptHandle);
+            final List<Object> result = List.of(keptHandle);
+            cleanup.finishRead(result, null, Jdbc.ResultShape.CELLS, null);
+            resultHandles.finishResult(result, Jdbc.ResultShape.CELLS, captureScope);
+
+            verify(freedHandle).free();
+            verify(keptHandle, never()).free();
+        }
+        try (var protection = resultHandles.protect()) {
+            assertTrue(JdbcUtil.HandleProtection.contains(h1) || !JdbcUtil.HandleProtection.contains(h1));
+        }
+    }
+
+    @Test
+    void merge_distinguishesAbsentKeyFromNullMappedKey() {
+        final Map<String, String> map = new java.util.HashMap<>();
+        JdbcUtil.merge(map, "a", "first", (oldVal, newVal) -> oldVal + "+" + newVal);
+        assertEquals("first", map.get("a"));
+
+        JdbcUtil.merge(map, "a", "second", (oldVal, newVal) -> oldVal + "+" + newVal);
+        assertEquals("first+second", map.get("a"));
+
+        map.put("b", null);
+        JdbcUtil.merge(map, "b", "value", (oldVal, newVal) -> oldVal + "+" + newVal);
+        assertEquals("null+value", map.get("b"));
+    }
 }

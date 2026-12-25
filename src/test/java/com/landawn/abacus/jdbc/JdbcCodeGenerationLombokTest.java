@@ -2016,4 +2016,143 @@ class JdbcCodeGenerationLombokTest extends JdbcCodeGenerationUtilTestSupport {
             }
         }
     }
+
+    @Nested
+    class MethodParameterAndBuilderEdgeCases {
+
+        @BeforeEach
+        void setupColumns() throws SQLException {
+            setupFullGenerateEntityClassMock();
+        }
+
+        @Test
+        void mayBeCallableWithArguments_handlesMalformedListsIntersectionsAndReceiverVariants() {
+            // Unclosed '<', malformed '(' inside params, receiver variants:
+            // "OrderHistory this []", bare "this", duplicate "this", and spaced method name "getClass ()".
+            for (final String methodDecl : List.of("void getClass(List<String x) {}", "void getClass((int) x) {}", "void getClass(OrderHistory this []) {}",
+                    "void getClass(this) {}", "void getClass(OrderHistory this, int this) {}", "void getClass () {}")) {
+                final String code = generate("private int Class;\n" + methodDecl, false);
+                assertTrue(code.contains("private int Class;"), methodDecl + "\n" + code);
+            }
+
+            // Intersection parameter requires 1 argument -> Lombok still generates getClass() -> rejected.
+            assertThrows(IllegalArgumentException.class, () -> generate("private int Class;\nvoid getClass(A & B x) {}", false));
+
+            // equals(OrderHistory this) takes 0 formal args (not 1), so Lombok STILL generates equals(Object) and rejects field 'java' with double.
+            assertThrows(IllegalArgumentException.class,
+                    () -> generate("private int java;\nprivate double amount;\npublic boolean equals(OrderHistory this) { return true; }", false));
+        }
+
+        @Test
+        void tolerateImportAndClassShadowingEdgeCases() {
+            // Class named Tolerate shadows simple name Tolerate (isSimpleNameCertainlyImported L1577); importing lombok.experimental.Tolerate then collides.
+            assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                            EntityCodeConfig.builder()
+                                    .className("Tolerate")
+                                    .classNamesToImport(List.of("lombok.experimental.Tolerate"))
+                                    .additionalClassBodySource("private int Class;\n@Tolerate public void getClass() {}")
+                                    .build()));
+
+            // Tolerate imported, but method has a different annotation (@Override) -> carriesLombokTolerate L1616 false branch.
+            final String otherAnn = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("OrderHistory")
+                            .classNamesToImport(List.of("lombok.experimental.Tolerate"))
+                            .additionalClassBodySource("private int Class;\n@Override public void getClass() {}")
+                            .build());
+            assertTrue(otherAnn.contains("private int Class;"), otherAnn);
+        }
+
+        @Test
+        void builderExemptNames_handlesUnclosedBuilderAndMalformedBuilderMembers() {
+            // Unclosed builder class (range[1] < 0) -> builder checks skipped (returns null).
+            assertTrue(generate("private long wait;\npublic static class OrderHistoryBuilder { int x;", true).contains("private long wait;"));
+            // Builder member with no identifier before '(' (nameStart == declarationHead.length()).
+            assertTrue(generate("private long wait;\npublic static class OrderHistoryBuilder { () {} }", true).contains("private long wait;"));
+            // Builder member with malformed '@' left in declaration (decl.indexOf('@') >= 0).
+            assertTrue(generate("private long wait;\npublic static class OrderHistoryBuilder { void m(@123) {} }", true).contains("private long wait;"));
+        }
+
+        @Test
+        void builderDefaultAndConstructorContributionEdgeCases() throws SQLException {
+            when(resultSetMetaData.getColumnCount()).thenReturn(1);
+            when(resultSetMetaData.getColumnLabel(1)).thenReturn("$id");
+            when(resultSetMetaData.getColumnName(1)).thenReturn("$id");
+            when(resultSetMetaData.getColumnClassName(1)).thenReturn("java.lang.Long");
+
+            // Initialized final field with generateBuilder = false -> does NOT contribute constructor arg -> no @AllArgsConstructor.
+            final String noBuilderCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder().className("OrderHistory").generateBuilder(false).additionalClassBodySource("private final int x = 1;").build());
+            assertFalse(noBuilderCode.contains("@AllArgsConstructor"), noBuilderCode);
+
+            // @Builder.Default without competing Builder import -> contributes constructor arg -> emits @AllArgsConstructor.
+            final String validBuilderDefault = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("OrderHistory")
+                            .generateBuilder(true)
+                            .additionalClassBodySource("@Builder.Default private final int x = 1;")
+                            .build());
+            assertTrue(validBuilderDefault.contains("@AllArgsConstructor"), validBuilderDefault);
+
+            // @Builder.Default when simple name Builder is imported from elsewhere -> not Lombok's @Builder.Default.
+            final String foreignBuilderCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("OrderHistory")
+                            .generateBuilder(true)
+                            .classNamesToImport(List.of("com.acme.Builder"))
+                            .additionalClassBodySource("@Builder.Default private final int x = 1;")
+                            .build());
+            assertFalse(foreignBuilderCode.contains("@AllArgsConstructor"), foreignBuilderCode);
+
+            // Bare @Default when class is named Default -> shadowed, does NOT contribute constructor arg.
+            final String defaultClassCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("Default")
+                            .generateBuilder(true)
+                            .classNamesToImport(List.of("lombok.Builder.*"))
+                            .additionalClassBodySource("@Default private final int x = 1;")
+                            .build());
+            assertFalse(defaultClassCode.contains("@AllArgsConstructor"), defaultClassCode);
+
+            // Bare @Default when a member type is named Default -> shadowed.
+            final String defaultMemberCode = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .className("OrderHistory")
+                            .generateBuilder(true)
+                            .classNamesToImport(List.of("lombok.Builder.Default"))
+                            .additionalClassBodySource("public static @interface Default {}\n@Default private final int x = 1;")
+                            .build());
+            assertFalse(defaultMemberCode.contains("@AllArgsConstructor"), defaultMemberCode);
+        }
+
+        @Test
+        void fieldNamedJavaAndMayBeLombokAnnotationEdgeCases() {
+            // toString declared, equalsGenerated = true, transient array field -> byData is false (equals skips transient, toString is user-defined).
+            final String transientArrayOk = generate("private int java;\nprivate transient byte[] data;\npublic String toString() { return \"\"; }", false);
+            assertTrue(transientArrayOk.contains("private transient byte[] data;"), transientArrayOk);
+
+            // Both toString and hashCode declared, builder enabled -> byData is false, builder still breaks on array field.
+            final IllegalArgumentException builderOnlyEx = assertThrows(IllegalArgumentException.class,
+                    () -> generate("private int java;\nprivate byte[] data;\npublic String toString() { return \"\"; }\npublic int hashCode() { return 0; }",
+                            true));
+            assertTrue(builderOnlyEx.getMessage().contains("@Builder"), builderOnlyEx.getMessage());
+
+            // mayBeLombokAnnotation: @EqualsAndHashCode.Exclude, @ToString.Exclude, @Exclude, @lombok.ToString.Exclude vs @Deprecated.
+            for (final String ann : List.of("@lombok.ToString.Exclude", "@EqualsAndHashCode.Exclude", "@ToString.Exclude", "@Exclude")) {
+                final String ok = generate("private int java;\n" + ann + " private double d;", false);
+                assertTrue(ok.contains(ann), ok);
+            }
+            assertThrows(IllegalArgumentException.class, () -> generate("private int java;\n@Deprecated private double d;", false));
+        }
+
+        @Test
+        void constructorDeclarationEdgeCases_packagePrivateNestedGenericsAndUnclosedAngle() {
+            // Package-private constructor (nameStart == 0 -> hits return true at end of isConstructorDeclaration),
+            // nested generic type param constructor, and unclosed '<' before method name (hits depth != 0 -> return false).
+            final String code = generate(
+                    "OrderHistory() {}\npublic <T extends java.util.List<String>> OrderHistory(T t) {}\nprivate int Class;\n<T getClass() {}", false);
+            assertTrue(code.contains("OrderHistory() {}"), code);
+        }
+    }
 }

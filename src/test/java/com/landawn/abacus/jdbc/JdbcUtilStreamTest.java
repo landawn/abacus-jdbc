@@ -2505,4 +2505,179 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
         when(metadata.getDriverName()).thenReturn(driverName);
         return statement;
     }
+
+    @Test
+    void skipAndRowIterator_coverCancellationDuringNextGetRowIsAfterLastAndFailedAbsolute() throws SQLException {
+        // 1. skip(rs, 1, owner) where rs.next() cancels the iterator (second !rowsReleased(owner) == false).
+        final ResultSet rs1 = mock(ResultSet.class);
+        final var iter1 = JdbcUtil.iterate(rs1, rs -> rs.getObject(1), null);
+        when(rs1.next()).thenAnswer(inv -> {
+            JdbcUtil.cancelRows(iter1);
+            return true;
+        });
+        iter1.advance(1);
+        assertFalse(iter1.hasNext());
+
+        // 2. skip(rs, 2, owner) where rs.getRow() cancels the iterator and throws SQLException (!rowsReleased false at catch).
+        final ResultSet rs2 = mock(ResultSet.class);
+        final var iter2 = JdbcUtil.iterate(rs2, rs -> rs.getObject(1), null);
+        when(rs2.getRow()).thenAnswer(inv -> {
+            JdbcUtil.cancelRows(iter2);
+            throw new SQLException("getRow failed");
+        });
+        iter2.advance(2);
+        assertFalse(iter2.hasNext());
+
+        // 3. skip(rs, 2, owner) where getRow() == 0 and isAfterLast() cancels and returns false (rowsReleased true before forward check).
+        final ResultSet rs3 = mock(ResultSet.class);
+        final var iter3 = JdbcUtil.iterate(rs3, rs -> rs.getObject(1), null);
+        when(rs3.getRow()).thenReturn(0);
+        when(rs3.isAfterLast()).thenAnswer(inv -> {
+            JdbcUtil.cancelRows(iter3);
+            return false;
+        });
+        iter3.advance(2);
+        assertFalse(iter3.hasNext());
+
+        // 4. Direct skip(rs, 2) where getRow() returns -1 (currentRow < 0 fallback).
+        final ResultSet rs4 = mock(ResultSet.class);
+        when(rs4.getRow()).thenReturn(-1);
+        when(rs4.next()).thenReturn(true, true, false);
+        assertEquals(2L, JdbcUtil.skip(rs4, 2));
+
+        // 5. skipAfterFailedAbsolute: position < 0 AND position == 0 with isAfterLast() closing stream.
+        final ResultSet rs5 = mock(ResultSet.class);
+        when(rs5.getType()).thenReturn(ResultSet.TYPE_SCROLL_INSENSITIVE);
+        when(rs5.getRow()).thenReturn(1, -1);
+        when(rs5.absolute(3)).thenThrow(new SQLException("absolute failed"));
+        when(rs5.next()).thenReturn(true, true, false);
+        assertEquals(2L, JdbcUtil.skip(rs5, 2));
+
+        final ResultSet rs6 = mock(ResultSet.class);
+        final var iter6 = JdbcUtil.iterate(rs6, rs -> rs.getObject(1), null);
+        when(rs6.getType()).thenReturn(ResultSet.TYPE_SCROLL_INSENSITIVE);
+        when(rs6.getRow()).thenReturn(1, 0);
+        when(rs6.absolute(3)).thenThrow(new SQLException("absolute failed"));
+        when(rs6.isAfterLast()).thenAnswer(inv -> {
+            JdbcUtil.cancelRows(iter6);
+            return false;
+        });
+        iter6.advance(2);
+        assertFalse(iter6.hasNext());
+
+        // 6. advance(2) where skip returns 2 (< rowsToSkip is FALSE) but getRow() after absolute cancels iterator (|| cancelled TRUE).
+        final ResultSet rs7 = mock(ResultSet.class);
+        final var iter7 = JdbcUtil.iterate(rs7, rs -> rs.getObject(1), null);
+        when(rs7.getType()).thenReturn(ResultSet.TYPE_SCROLL_INSENSITIVE);
+        when(rs7.getRow()).thenReturn(1).thenAnswer(inv -> {
+            JdbcUtil.cancelRows(iter7);
+            return 3;
+        });
+        when(rs7.absolute(3)).thenReturn(true);
+        iter7.advance(2);
+        assertFalse(iter7.hasNext());
+    }
+
+    @Test
+    void rowIteratorCount_stopsWhenNextCancelsOrClosesResource() throws SQLException {
+        // 1. rs.next() calls cancelRows(iter) -> hits 4th operand (!cancelled) in count() while loop.
+        final ResultSet rs1 = mock(ResultSet.class);
+        final var iter1 = JdbcUtil.iterate(rs1, rs -> rs.getObject(1), null);
+        when(rs1.next()).thenAnswer(inv -> {
+            JdbcUtil.cancelRows(iter1);
+            return true;
+        });
+        assertEquals(0L, iter1.count());
+
+        // 2. rs.next() calls closeResource() -> hits 3rd operand (resultSet != null) in count() while loop.
+        final ResultSet rs2 = mock(ResultSet.class);
+        final var iter2 = JdbcUtil.iterate(rs2, rs -> rs.getObject(1), null);
+        when(rs2.next()).thenAnswer(inv -> {
+            iter2.closeResource();
+            return true;
+        });
+        assertEquals(0L, iter2.count());
+    }
+
+    @Test
+    void columnStream_coversNullMetadataCancellationInMetadataAndCheckDateType() throws SQLException {
+        // 1. findColumn fails and getMetaData returns null -> column not found.
+        final ResultSet rs1 = mock(ResultSet.class);
+        when(rs1.next()).thenReturn(true, false);
+        when(rs1.findColumn("col")).thenThrow(new SQLException("not found"));
+        when(rs1.getMetaData()).thenReturn(null);
+        try (var stream = JdbcUtil.stream(rs1, "col")) {
+            assertThrows(IllegalArgumentException.class, stream::toList);
+        }
+
+        // 2. findColumn fails and getMetaData closes the stream while returning non-null metadata (rowsReleased(owner) == true).
+        final ResultSet rs2 = mock(ResultSet.class);
+        final ResultSetMetaData md2 = mock(ResultSetMetaData.class);
+        final AtomicReference<com.landawn.abacus.util.stream.Stream<Object>> streamRef2 = new AtomicReference<>();
+        when(rs2.next()).thenReturn(true, false);
+        when(rs2.findColumn("col")).thenThrow(new SQLException("not found"));
+        when(rs2.getMetaData()).thenAnswer(inv -> {
+            streamRef2.get().close();
+            return md2;
+        });
+        try (var stream = JdbcUtil.stream(rs2, "col")) {
+            streamRef2.set(stream);
+            final Iterator<Object> it = com.landawn.abacus.util.stream.Stream.iteratorWithoutCloseWarning(stream);
+            assertTrue(it.hasNext());
+            assertThrows(NoSuchElementException.class, it::next);
+        }
+
+        // 3. ColumnIterator cancelled (not closed) inside getObject -> hits requireOpen() if (cancelled) { releaseRows(); }.
+        final ResultSet rs3 = mock(ResultSet.class);
+        final var stream3 = JdbcUtil.stream(rs3, 1);
+        final var iter3 = (com.landawn.abacus.util.stream.ObjIteratorEx<Object>) com.landawn.abacus.util.stream.Stream.iteratorWithoutCloseWarning(stream3);
+        when(rs3.next()).thenReturn(true, false);
+        when(rs3.getObject(1)).thenAnswer(inv -> {
+            JdbcUtil.cancelRows(iter3);
+            return "discarded";
+        });
+        try (stream3) {
+            assertTrue(iter3.hasNext());
+            assertThrows(NoSuchElementException.class, iter3::next);
+        }
+
+        // 4. ColumnIterator with ResultSetProxy (skips checkDateType) and raw Oracle ResultSet (checkDateType == true).
+        final ResultSet rawProxyTarget = mock(ResultSet.class);
+        when(rawProxyTarget.next()).thenReturn(true, false);
+        when(rawProxyTarget.getObject(1)).thenReturn("proxied");
+        try (var s = JdbcUtil.stream(ResultSetProxy.wrap(rawProxyTarget), 1)) {
+            assertEquals(List.of("proxied"), s.toList());
+        }
+
+        final ResultSet oracleRs = mock(ResultSet.class);
+        final Statement stmt = mock(Statement.class);
+        final Connection conn = mock(Connection.class);
+        final DatabaseMetaData dbMeta = mock(DatabaseMetaData.class);
+        when(oracleRs.getStatement()).thenReturn(stmt);
+        when(stmt.getConnection()).thenReturn(conn);
+        when(conn.getMetaData()).thenReturn(dbMeta);
+        when(dbMeta.getDatabaseProductName()).thenReturn("Oracle");
+        when(oracleRs.next()).thenReturn(true, false);
+        when(oracleRs.getObject(1)).thenReturn("ora");
+        try (var s = JdbcUtil.stream(oracleRs, 1)) {
+            assertEquals(List.of("ora"), s.toList());
+        }
+    }
+
+    @Test
+    void queryByPage_handlesCustomNonOwnedExtractorAndNullPage() throws SQLException {
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        final java.sql.PreparedStatement ps = mock(java.sql.PreparedStatement.class);
+        final ResultSet rs = mock(ResultSet.class);
+        when(ds.getConnection()).thenReturn(conn);
+        when(conn.prepareStatement("SELECT 1")).thenReturn(ps);
+        when(ps.executeQuery()).thenReturn(rs);
+
+        final AtomicInteger calls = new AtomicInteger();
+        try (var pages = JdbcUtil.queryByPage(ds, "SELECT 1", 1, (q, prev) -> {
+        }, resultSet -> calls.incrementAndGet() == 1 ? "custom-page" : null)) {
+            assertEquals(List.of("custom-page"), pages.toList());
+        }
+    }
 }

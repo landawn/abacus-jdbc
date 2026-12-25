@@ -2814,4 +2814,342 @@ public class DaoCacheJsonGenericTypeSerializationTest extends TestBase {
             }
         }
     }
+
+    @Nested
+    @TestInstance(Lifecycle.PER_CLASS)
+    class GenericTypeResolutionAndErasureBranches {
+
+        public static class GenEntity {
+            @Id
+            private long id;
+            private List<Long> tags;
+            private List<?> wildcardTags;
+
+            public long getId() {
+                return id;
+            }
+
+            public void setId(final long id) {
+                this.id = id;
+            }
+
+            public List<Long> getTags() {
+                return tags;
+            }
+
+            public void setTags(final List<Long> tags) {
+                this.tags = tags;
+            }
+
+            public List<?> getWildcardTags() {
+                return wildcardTags;
+            }
+
+            public void setWildcardTags(final List<?> wildcardTags) {
+                this.wildcardTags = wildcardTags;
+            }
+        }
+
+        public static abstract class AbstractBox<T> {
+            private T value;
+
+            public T getValue() {
+                return value;
+            }
+
+            public void setValue(final T value) {
+                this.value = value;
+            }
+        }
+
+        public static class ConcreteBox<T> extends AbstractBox<T> {
+        }
+
+        public interface MarkerInterface<T> {
+            T marker();
+        }
+
+        public static abstract class AbstractNonBean<T> {
+            abstract T raw();
+        }
+
+        public static class OuterGeneric<T> {
+            public class InnerGeneric<U> {
+            }
+        }
+
+        public static class StaticOuter {
+            public static class StaticInner<T> {
+            }
+        }
+
+        private static final ThreadLocal<Map<String, Object>> GEN_RESULTS = new ThreadLocal<>();
+
+        public interface GenericContainerBase<M, S, L, C, LO> extends UncheckedNonUpdateCrudDao<GenEntity, Long, GenericContainerDao> {
+            @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+            @SuppressWarnings("unchecked")
+            default List<M> listMaps(final String key) {
+                return (List<M>) GEN_RESULTS.get().get(key);
+            }
+
+            @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+            @SuppressWarnings("unchecked")
+            default List<S> listSets(final String key) {
+                return (List<S>) GEN_RESULTS.get().get(key);
+            }
+
+            @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+            @SuppressWarnings("unchecked")
+            default List<L> listLists(final String key) {
+                return (List<L>) GEN_RESULTS.get().get(key);
+            }
+
+            @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+            @SuppressWarnings("unchecked")
+            default List<C> listCollections(final String key) {
+                return (List<C>) GEN_RESULTS.get().get(key);
+            }
+
+            @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+            @SuppressWarnings("unchecked")
+            default List<LO> listObjectLists(final String key) {
+                return (List<LO>) GEN_RESULTS.get().get(key);
+            }
+        }
+
+        public interface GenericContainerDao extends GenericContainerBase<Map<String, Object>, Set<String>, List<String>, Collection<String>, List<Object>> {
+            @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+            @com.landawn.abacus.jdbc.annotation.MappedByKey("tags")
+            @com.landawn.abacus.jdbc.annotation.Query("SELECT id FROM gen_entity")
+            Map<List<Long>, GenEntity> mappedByParameterizedTags();
+
+            @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+            @com.landawn.abacus.jdbc.annotation.MappedByKey("tags")
+            @com.landawn.abacus.jdbc.annotation.Query("SELECT id FROM gen_entity")
+            Map<Collection<Long>, GenEntity> mappedBySuperTags();
+
+            @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+            @com.landawn.abacus.jdbc.annotation.MappedByKey("tags")
+            @com.landawn.abacus.jdbc.annotation.Query("SELECT id FROM gen_entity")
+            Map<Object, GenEntity> mappedByObjectTags();
+
+            @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+            @com.landawn.abacus.jdbc.annotation.MappedByKey("wildcardTags")
+            @com.landawn.abacus.jdbc.annotation.Query("SELECT id FROM gen_entity")
+            Map<Object, GenEntity> mappedByWildcardTags();
+        }
+
+        @SuppressWarnings("unused")
+        interface TypeSamples<T> {
+            List<AbstractBox<String>> listAbstractBox();
+
+            AbstractBox<String> topAbstractBox();
+
+            List<ConcreteBox<String>> listConcreteBox();
+
+            List<MarkerInterface<String>> listMarker();
+
+            MarkerInterface<String>[] arrayMarker();
+
+            AbstractNonBean<String>[] arrayAbstractNonBean();
+
+            ConcreteBox<String>[] arrayConcreteBox();
+
+            List<? super T> wildcardSuper();
+
+            List<? extends T[]> wildcardArray();
+
+            List<? extends T> wildcardT();
+
+            List<? extends List<AbstractBox<String>>> wildcardNestedAbstract();
+
+            List<? extends AbstractBox<String>> wildcardDirectAbstract();
+
+            OuterGeneric<T>.InnerGeneric<Long> ownedInner();
+
+            StaticOuter.StaticInner<T> staticInner();
+
+            T[] genericArray();
+        }
+
+        @Test
+        void boundRuntimeContainers_defaultsNullsAndObjectOnlyContainerBindings() {
+            final DataSource ds = org.mockito.Mockito.mock(DataSource.class);
+            final GenericContainerDao dao = JdbcUtil.createDao(GenericContainerDao.class, ds);
+
+            final Map<String, Object> data = new HashMap<>();
+            data.put("hashMap", new ArrayList<>(List.of(new HashMap<>(Map.of("a", 1)))));
+            data.put("hashSet", new ArrayList<>(List.of(new java.util.HashSet<>(List.of("x")))));
+            data.put("arrayList", new ArrayList<>(List.of(new ArrayList<>(List.of("y")))));
+            data.put("arrayListAsColl", new ArrayList<>(List.of(new ArrayList<>(List.of("z")))));
+            data.put("singletonList", new ArrayList<>(List.of(Collections.singletonList("s"))));
+            final List<Object> nullList = new ArrayList<>();
+            nullList.add(null);
+            data.put("onlyNull", nullList);
+            data.put("objectList", new ArrayList<>(List.of(new LinkedList<>(List.of("obj")))));
+
+            GEN_RESULTS.set(data);
+            try {
+                assertEquals(HashMap.class, dao.listMaps("hashMap").getFirst().getClass());
+                assertEquals(HashMap.class, dao.listMaps("hashMap").getFirst().getClass());
+                assertEquals(java.util.HashSet.class, dao.listSets("hashSet").getFirst().getClass());
+                assertEquals(java.util.HashSet.class, dao.listSets("hashSet").getFirst().getClass());
+                assertEquals(ArrayList.class, dao.listLists("arrayList").getFirst().getClass());
+                assertEquals(ArrayList.class, dao.listLists("arrayList").getFirst().getClass());
+                assertEquals(ArrayList.class, dao.listCollections("arrayListAsColl").getFirst().getClass());
+                assertEquals(ArrayList.class, dao.listCollections("arrayListAsColl").getFirst().getClass());
+                assertEquals(List.of("s"), dao.listLists("singletonList").getFirst());
+                assertEquals(List.of("s"), dao.listLists("singletonList").getFirst());
+                assertNull(dao.listLists("onlyNull").getFirst());
+                assertNull(dao.listLists("onlyNull").getFirst());
+                // T = List<Object> exercises JsonBoundTypes.isEmpty() with empty classes and non-empty containerTypes
+                assertEquals(LinkedList.class, dao.listObjectLists("objectList").getFirst().getClass());
+                assertEquals(LinkedList.class, dao.listObjectLists("objectList").getFirst().getClass());
+            } finally {
+                GEN_RESULTS.remove();
+            }
+        }
+
+        @Test
+        void eraseUninstantiableAndResolvedTypes_coverAllTypeAndToStringBranches() throws Exception {
+            final TypeVariable<?> tVar = TypeSamples.class.getTypeParameters()[0];
+
+            // eraseUninstantiableBoundBeanClasses branches (L9366, 9390-9391, 9401, 9412, 9420)
+            final Type listAbstract = TypeSamples.class.getMethod("listAbstractBox").getGenericReturnType();
+            final Type topAbstract = TypeSamples.class.getMethod("topAbstractBox").getGenericReturnType();
+            final Type listConcrete = TypeSamples.class.getMethod("listConcreteBox").getGenericReturnType();
+            final Type listMarker = TypeSamples.class.getMethod("listMarker").getGenericReturnType();
+            final Type arrMarker = TypeSamples.class.getMethod("arrayMarker").getGenericReturnType();
+            final Type arrAbstractNonBean = TypeSamples.class.getMethod("arrayAbstractNonBean").getGenericReturnType();
+            final Type arrConcrete = TypeSamples.class.getMethod("arrayConcreteBox").getGenericReturnType();
+            final Type wcSuper = TypeSamples.class.getMethod("wildcardSuper").getGenericReturnType();
+            final Type wcArray = TypeSamples.class.getMethod("wildcardArray").getGenericReturnType();
+            final Type wcT = TypeSamples.class.getMethod("wildcardT").getGenericReturnType();
+            final Type wcNestedAbstract = TypeSamples.class.getMethod("wildcardNestedAbstract").getGenericReturnType();
+            final Type wcDirectAbstract = TypeSamples.class.getMethod("wildcardDirectAbstract").getGenericReturnType();
+
+            final Set<Class<?>> boundAll = Set.of(AbstractBox.class, ConcreteBox.class, MarkerInterface.class, AbstractNonBean.class, String.class);
+            assertEquals(Object.class, ((ParameterizedType) DaoImpl.eraseUninstantiableBoundBeanClasses(listAbstract, boundAll)).getActualTypeArguments()[0]);
+            assertSame(topAbstract, DaoImpl.eraseUninstantiableBoundBeanClasses(topAbstract, boundAll));
+            assertSame(listConcrete, DaoImpl.eraseUninstantiableBoundBeanClasses(listConcrete, boundAll));
+            assertSame(listMarker, DaoImpl.eraseUninstantiableBoundBeanClasses(listMarker, boundAll));
+            assertEquals(Object[].class, DaoImpl.eraseUninstantiableBoundBeanClasses(arrMarker, boundAll));
+            assertEquals(Object[].class, DaoImpl.eraseUninstantiableBoundBeanClasses(arrAbstractNonBean, boundAll));
+            assertSame(arrConcrete, DaoImpl.eraseUninstantiableBoundBeanClasses(arrConcrete, boundAll));
+            assertSame(arrMarker, DaoImpl.eraseUninstantiableBoundBeanClasses(arrMarker, Set.of(String.class)));
+
+            final Type resolvedSuper = DaoImpl.resolveBoundTypeDeeply(wcSuper, Map.of(tVar, AbstractBox.class));
+            assertSame(resolvedSuper, DaoImpl.eraseUninstantiableBoundBeanClasses(resolvedSuper, boundAll));
+
+            final Type resolvedArrayWc = DaoImpl.resolveBoundTypeDeeply(wcArray, Map.of(tVar, ConcreteBox.class));
+            assertSame(resolvedArrayWc, DaoImpl.eraseUninstantiableBoundBeanClasses(resolvedArrayWc, boundAll));
+
+            final Type resolvedNonBeanWc = DaoImpl.resolveBoundTypeDeeply(wcT, Map.of(tVar, String.class));
+            assertSame(resolvedNonBeanWc, DaoImpl.eraseUninstantiableBoundBeanClasses(resolvedNonBeanWc, boundAll));
+
+            final Type resolvedUnboundClassWc = DaoImpl.resolveBoundTypeDeeply(wcT, Map.of(tVar, ConcreteBox.class));
+            assertSame(resolvedUnboundClassWc, DaoImpl.eraseUninstantiableBoundBeanClasses(resolvedUnboundClassWc, Set.of(String.class)));
+
+            final Type erasedNestedWc = DaoImpl.eraseUninstantiableBoundBeanClasses(wcNestedAbstract, boundAll);
+            assertTrue(erasedNestedWc.toString().contains("? extends java.util.List<java.lang.Object>"), erasedNestedWc.toString());
+            final Type erasedDirectWc = DaoImpl.eraseUninstantiableBoundBeanClasses(wcDirectAbstract, boundAll);
+            assertEquals(Object.class, ((ParameterizedType) erasedDirectWc).getActualTypeArguments()[0]);
+
+            // ResolvedParameterizedType / ResolvedGenericArrayType / ResolvedWildcardType equals & toString (L9516-9650)
+            final Type ownedResolved = DaoImpl.resolveBoundTypeDeeply(TypeSamples.class.getMethod("ownedInner").getGenericReturnType(),
+                    Map.of(tVar, String.class));
+            final Type staticResolved = DaoImpl.resolveBoundTypeDeeply(TypeSamples.class.getMethod("staticInner").getGenericReturnType(),
+                    Map.of(tVar, String.class));
+            assertTrue(ownedResolved.toString().contains("$InnerGeneric<java.lang.Long>"), ownedResolved.toString());
+            assertTrue(staticResolved.toString().contains("$StaticInner<java.lang.String>"), staticResolved.toString());
+            assertFalse(ownedResolved.equals("not-a-type"));
+            assertFalse(ownedResolved.equals(staticResolved));
+
+            final ParameterizedType syntheticNonClassRaw = new ParameterizedType() {
+                @Override
+                public Type[] getActualTypeArguments() {
+                    return new Type[] { tVar };
+                }
+
+                @Override
+                public Type getRawType() {
+                    return new Type() {
+                        @Override
+                        public String getTypeName() {
+                            return "SyntheticRaw";
+                        }
+                    };
+                }
+
+                @Override
+                public Type getOwnerType() {
+                    return null;
+                }
+            };
+            final Type resolvedSyntheticNoOwner = DaoImpl.resolveBoundTypeDeeply(syntheticNonClassRaw, Map.of(tVar, String.class));
+            assertEquals("SyntheticRaw<java.lang.String>", resolvedSyntheticNoOwner.toString());
+
+            final ParameterizedType syntheticWithOwner = new ParameterizedType() {
+                @Override
+                public Type[] getActualTypeArguments() {
+                    return new Type[] { tVar };
+                }
+
+                @Override
+                public Type getRawType() {
+                    return new Type() {
+                        @Override
+                        public String getTypeName() {
+                            return "SyntheticChild";
+                        }
+                    };
+                }
+
+                @Override
+                public Type getOwnerType() {
+                    return syntheticNonClassRaw;
+                }
+            };
+            final Type resolvedSyntheticWithOwner = DaoImpl.resolveBoundTypeDeeply(syntheticWithOwner, Map.of(tVar, String.class));
+            assertEquals("SyntheticRaw<java.lang.String>$SyntheticChild<java.lang.String>", resolvedSyntheticWithOwner.toString());
+
+            final Type resolvedArr1 = DaoImpl.resolveBoundTypeDeeply(TypeSamples.class.getMethod("genericArray").getGenericReturnType(),
+                    Map.of(tVar, listConcrete));
+            final Type resolvedArr2 = DaoImpl.resolveBoundTypeDeeply(TypeSamples.class.getMethod("genericArray").getGenericReturnType(),
+                    Map.of(tVar, listAbstract));
+            assertFalse(resolvedArr1.equals("not-an-array"));
+            assertFalse(resolvedArr1.equals(resolvedArr2));
+            assertEquals(resolvedArr1,
+                    DaoImpl.resolveBoundTypeDeeply(TypeSamples.class.getMethod("genericArray").getGenericReturnType(), Map.of(tVar, listConcrete)));
+
+            final Type resolvedObjectWc = ((ParameterizedType) DaoImpl.resolveBoundTypeDeeply(wcT, Map.of(tVar, Object.class))).getActualTypeArguments()[0];
+            assertEquals("?", resolvedObjectWc.toString());
+            final Type resolvedSuperWc = ((ParameterizedType) resolvedSuper).getActualTypeArguments()[0];
+            assertTrue(resolvedSuperWc.toString().startsWith("? super "), resolvedSuperWc.toString());
+
+            final java.lang.reflect.WildcardType multiBoundWc = new java.lang.reflect.WildcardType() {
+                @Override
+                public Type[] getUpperBounds() {
+                    return new Type[] { tVar, java.io.Serializable.class };
+                }
+
+                @Override
+                public Type[] getLowerBounds() {
+                    return new Type[0];
+                }
+            };
+            final Type resolvedMultiWc = DaoImpl.resolveBoundTypeDeeply(multiBoundWc, Map.of(tVar, String.class));
+            assertEquals("? extends java.lang.String & java.io.Serializable", resolvedMultiWc.toString());
+
+            // hasUnresolvedTypeArgument branches (L9127-9139)
+            final var hasUnresolved = DaoImpl.class.getDeclaredMethod("hasUnresolvedTypeArgument", Type.class);
+            hasUnresolved.setAccessible(true);
+            assertTrue((Boolean) hasUnresolved.invoke(null, tVar));
+            assertTrue((Boolean) hasUnresolved.invoke(null, multiBoundWc));
+            assertTrue((Boolean) hasUnresolved.invoke(null, TypeSamples.class.getMethod("ownedInner").getGenericReturnType()));
+            assertTrue((Boolean) hasUnresolved.invoke(null, TypeSamples.class.getMethod("genericArray").getGenericReturnType()));
+            assertFalse((Boolean) hasUnresolved.invoke(null, ownedResolved));
+            assertFalse((Boolean) hasUnresolved.invoke(null, resolvedArr1));
+        }
+    }
 }

@@ -815,6 +815,159 @@ class JdbcWorkerFactoryTest extends TestBase {
         }
     }
 
+    @Test
+    void forceOfferShutdownRaceWhenTaskAlreadyClaimedReturnsWithoutRejecting() throws Exception {
+        final CountDownLatch running = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final AtomicBoolean rejectOfferOnce = new AtomicBoolean();
+        final AtomicBoolean claimAndShutdown = new AtomicBoolean();
+        final AtomicInteger rejections = new AtomicInteger();
+        final AtomicReference<JdbcWorkerFactory.ElasticThreadPoolExecutor> poolRef = new AtomicReference<>();
+
+        final JdbcWorkerFactory.ElasticTaskQueue queue = new JdbcWorkerFactory.ElasticTaskQueue() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public boolean offer(final Runnable task) {
+                if (rejectOfferOnce.compareAndSet(true, false)) {
+                    return false;
+                }
+                return super.offer(task);
+            }
+
+            @Override
+            boolean forceOffer(final Runnable task) {
+                final boolean offered = super.forceOffer(task);
+                if (offered && claimAndShutdown.compareAndSet(true, false)) {
+                    // Simulate a worker claiming the queued task before shutdown() runs.
+                    assertSame(task, super.poll());
+                    poolRef.get().shutdown();
+                }
+                return offered;
+            }
+        };
+
+        final JdbcWorkerFactory.ElasticThreadPoolExecutor pool = new JdbcWorkerFactory.ElasticThreadPoolExecutor(1, 1, 60L, TimeUnit.SECONDS, queue);
+        queue.bind(pool);
+        poolRef.set(pool);
+        pool.setRejectedExecutionHandler((r, e) -> rejections.incrementAndGet());
+
+        try {
+            pool.execute(() -> {
+                running.countDown();
+                awaitSignal(release);
+            });
+            assertTrue(running.await(10, TimeUnit.SECONDS));
+
+            rejectOfferOnce.set(true);
+            claimAndShutdown.set(true);
+            pool.execute(() -> {
+            });
+            assertEquals(0, rejections.get(), "claimed task must not be passed to the rejection handler");
+            assertTrue(pool.isShutdown());
+
+            release.countDown();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void removeAndEnqueueRespectActiveExecuteFrameAndDuplicateIdentityAndPlainRunnables() throws Exception {
+        final CountDownLatch running = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final AtomicBoolean shutdownOnOffer = new AtomicBoolean();
+        final AtomicBoolean doubleOfferOnNext = new AtomicBoolean();
+        final AtomicReference<JdbcWorkerFactory.ElasticThreadPoolExecutor> poolRef = new AtomicReference<>();
+
+        final JdbcWorkerFactory.ElasticTaskQueue queue = new JdbcWorkerFactory.ElasticTaskQueue() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public boolean offer(final Runnable task) {
+                final boolean offered = super.offer(task);
+                if (offered && doubleOfferOnNext.compareAndSet(true, false)) {
+                    // Enqueue again while frame.queued is already true.
+                    assertTrue(forceOffer(task));
+                }
+                if (offered && shutdownOnOffer.compareAndSet(true, false)) {
+                    poolRef.get().shutdown();
+                }
+                return offered;
+            }
+        };
+
+        final JdbcWorkerFactory.ElasticThreadPoolExecutor pool = new JdbcWorkerFactory.ElasticThreadPoolExecutor(1, 1, 60L, TimeUnit.SECONDS, queue);
+        queue.bind(pool);
+        poolRef.set(pool);
+
+        final var otherQueue = new JdbcWorkerFactory.ElasticTaskQueue();
+        final var otherPool = new JdbcWorkerFactory.ElasticThreadPoolExecutor(1, 1, 60L, TimeUnit.SECONDS, otherQueue);
+        otherQueue.bind(otherPool);
+
+        try {
+            pool.execute(() -> {
+                running.countDown();
+                awaitSignal(release);
+            });
+            assertTrue(running.await(10, TimeUnit.SECONDS));
+
+            // 1. Plain Runnable alongside a cancelled Future in purge().
+            final AtomicInteger plainRan = new AtomicInteger();
+            final Runnable plain = plainRan::incrementAndGet;
+            pool.execute(plain);
+            final Future<String> cancelled = pool.submit(() -> "cancelled");
+            assertTrue(cancelled.cancel(false));
+            pool.purge();
+            assertEquals(1, queue.size());
+            assertSame(plain, queue.peek());
+
+            // 2. Enqueue same task while frame.queued == true (hits !frame.queued == false in enqueueLocked).
+            final Runnable dupTask = () -> {
+            };
+            doubleOfferOnNext.set(true);
+            pool.execute(dupTask);
+            assertEquals(3, queue.size());
+            assertTrue(pool.remove(dupTask)); // remove one of the duplicate copies
+
+            // 3. Shutdown race when the exact same Runnable instance is already queued once:
+            //    remove(task) must remove only ONE copy (matched.compareAndSet(false, true) false on 2nd copy).
+            shutdownOnOffer.set(true);
+            assertThrows(RejectedExecutionException.class, () -> pool.execute(dupTask));
+            assertEquals(2, queue.size(), "earlier accepted copy of dupTask and plain must remain queued");
+
+            // 4. Inside a rejection handler (with active ExecuteFrame where frame.queued == false):
+            //    - otherPool.remove(task) hits frame.pool != this
+            //    - pool.remove(otherTask) hits frame.command != task
+            //    - pool.remove(task) hits !frame.queued
+            //    - queue.forceOffer(otherTask) hits frame.command != task in enqueueLocked
+            final Runnable otherTask = () -> {
+            };
+            final AtomicBoolean handlerChecked = new AtomicBoolean();
+            pool.setRejectedExecutionHandler((task, executor) -> {
+                assertFalse(otherPool.remove(task));
+                assertFalse(pool.remove(otherTask));
+                assertFalse(pool.remove(task));
+                assertTrue(queue.forceOffer(otherTask));
+                assertTrue(queue.remove(otherTask));
+                handlerChecked.set(true);
+            });
+            pool.execute(() -> {
+            });
+            assertTrue(handlerChecked.get());
+
+            release.countDown();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+            assertEquals(1, plainRan.get());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            otherPool.shutdownNow();
+        }
+    }
+
     // =========================================================================
     // newLockSchedulerPool(), LockScheduler & LockTask (ScheduledFuture)
     // =========================================================================
@@ -1251,6 +1404,51 @@ class JdbcWorkerFactoryTest extends TestBase {
             assertSame(failure, assertThrows(RejectedExecutionException.class, () -> pool.schedule(() -> "never", 1, TimeUnit.DAYS)));
             assertTrue(pool.getQueue().isEmpty());
             assertEquals(1, pool.getCorePoolSize());
+        } finally {
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(20, TimeUnit.SECONDS));
+        }
+    }
+
+    @Timeout(30)
+    @Test
+    void oneShotCallableSkippedWhenWorkerClaimsTaskBeforeFailedSubmissionRollbacks() throws Exception {
+        final ScheduledThreadPoolExecutor pool = JdbcWorkerFactory.newLockSchedulerPool(2);
+        final ThreadFactory delegate = pool.getThreadFactory();
+        try {
+            // Start and keep one idle worker thread alive in the pool.
+            final Thread firstWorker = pool.schedule(Thread::currentThread, 0, TimeUnit.MILLISECONDS).get(10, TimeUnit.SECONDS);
+            awaitWorkerState(firstWorker, Thread.State.TIMED_WAITING);
+
+            // Hold one delayed task so the next schedule grows corePoolSize to 2.
+            final ScheduledFuture<?> holder = pool.schedule(() -> "hold", 1, TimeUnit.DAYS);
+            final AtomicInteger calls = new AtomicInteger();
+            final AtomicInteger factoryCalls = new AtomicInteger();
+            final RejectedExecutionException workerFailure = new RejectedExecutionException("second worker failed");
+
+            pool.setThreadFactory(worker -> {
+                if (factoryCalls.incrementAndGet() == 1) {
+                    // First call happens inside resize(++liveTasks) -> setCorePoolSize(2) before super.schedule() enqueues
+                    // our due Callable. Return null so corePoolSize stays 2 with poolSize == 1.
+                    return null;
+                }
+                // Second call happens inside super.schedule() -> ensurePrestart() AFTER our due Callable is queued
+                // while submit() still holds the reservation monitor. Wait until firstWorker claims the task and
+                // blocks in reservation.start(), then fail worker creation so submit() rolls back and releases.
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (firstWorker.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                    Thread.yield();
+                }
+                assertEquals(Thread.State.BLOCKED, firstWorker.getState(), "firstWorker should block in reservation.start()");
+                throw workerFailure;
+            });
+
+            assertSame(workerFailure, assertThrows(RejectedExecutionException.class, () -> pool.schedule(calls::incrementAndGet, 0, TimeUnit.MILLISECONDS)));
+            // Let firstWorker finish returning null from call() after reservation.start() returns false.
+            awaitWorkerState(firstWorker, Thread.State.TIMED_WAITING);
+            assertEquals(0, calls.get(), "rolled-back one-shot callable must not execute");
+            holder.cancel(false);
+            pool.setThreadFactory(delegate);
         } finally {
             pool.shutdownNow();
             assertTrue(pool.awaitTermination(20, TimeUnit.SECONDS));
