@@ -21,6 +21,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.lang.management.ManagementFactory;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.UndeclaredThrowableException;
@@ -478,8 +479,7 @@ class JoinTasksTest extends TestBase {
                     // The cancelled future has already completed. Only the final wait for the
                     // running action can park the caller now.
                     awaitWaiting(callerThread.get());
-                    callerThread.get().interrupt();
-                    awaitWaiting(callerThread.get());
+                    interruptAndAwaitWaiting(callerThread.get());
                 }
                 assertThrows(TimeoutException.class, () -> caller.get(150, TimeUnit.MILLISECONDS));
             } finally {
@@ -640,8 +640,7 @@ class JoinTasksTest extends TestBase {
             try {
                 assertTrue(rejecting.await(10, TimeUnit.SECONDS));
                 awaitWaiting(callerThread.get());
-                callerThread.get().interrupt();
-                awaitWaiting(callerThread.get());
+                interruptAndAwaitWaiting(callerThread.get());
                 assertFalse(caller.isDone());
             } finally {
                 release.countDown();
@@ -1628,11 +1627,8 @@ class JoinTasksTest extends TestBase {
                 try {
                     awaitLatch(taskStarted);
                     awaitWaiting(caller);
+                    interruptAndAwaitWaiting(caller);
                     caller.interrupt();
-                    awaitWaiting(caller);
-                    caller.interrupt();
-                } catch (final InterruptedException e) {
-                    Thread.currentThread().interrupt();
                 } finally {
                     releaseTask.countDown();
                 }
@@ -1676,13 +1672,22 @@ class JoinTasksTest extends TestBase {
         assertTrue(thrown.getSuppressed()[0] instanceof CancellationException);
     }
 
-    private static void awaitWaiting(final Thread thread) throws InterruptedException {
-        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while ((thread.getState() != Thread.State.WAITING || thread.isInterrupted()) && System.nanoTime() < deadline) {
-            Thread.sleep(1);
-        }
-        assertEquals(Thread.State.WAITING, thread.getState());
-        assertFalse(thread.isInterrupted());
+    private static void awaitWaiting(final Thread thread) {
+        assertTrue(awaitCondition(() -> !thread.isInterrupted() && thread.getState() == Thread.State.WAITING, 5_000),
+                () -> "The thread should wait but is " + thread.getState());
+    }
+
+    // WHY its state isn't enough: a thread that leaves a wait because of the interruption still reports WAITING for a moment,
+    // also when its interrupt flag is already cleared. Only a higher number of waits shows that it waits again.
+    private static void interruptAndAwaitWaiting(final Thread thread) {
+        final long waits = waitCount(thread);
+        thread.interrupt();
+        assertTrue(awaitCondition(() -> waitCount(thread) > waits, 5_000), () -> "The thread should wait again but is " + thread.getState());
+        awaitWaiting(thread);
+    }
+
+    private static long waitCount(final Thread thread) {
+        return ManagementFactory.getThreadMXBean().getThreadInfo(thread.threadId()).getWaitedCount();
     }
 
     private static void awaitLatch(final CountDownLatch latch) {
