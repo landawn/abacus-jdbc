@@ -248,7 +248,7 @@ public final class BatchProjection implements AutoCloseable {
         return false;
     }
 
-    private static boolean mayReadHandle(final PropInfo property) {
+    static boolean mayReadHandle(final PropInfo property) {
         if (property.dbType == null) {
             return false;
         }

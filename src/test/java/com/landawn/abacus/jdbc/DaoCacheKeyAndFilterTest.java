@@ -743,6 +743,47 @@ class DaoCacheKeyAndFilterTest extends TestBase {
         }
 
         @Test
+        void uuidArguments_getDistinctKeysWithoutJavaUtilOpenedToReflection() {
+            // Kryo installs no serializer for UUID, and its field serializer needs java.util opened to reflection: no key was
+            // built (a warning per call, and the call was never cached), also for a UUID in a list, a map or a condition.
+            final UUID first = new UUID(1, 2);
+            final UUID second = new UUID(1, 3);
+
+            assertDistinctKeys(first, second);
+            assertEquals(key(first), key(new UUID(1, 2)));
+            assertDistinctKeys(List.of(first), List.of(second));
+            assertDistinctKeys(new ArrayList<>(List.of(first, second)), new ArrayList<>(List.of(second, first)));
+            assertDistinctKeys(Map.of("id", first), Map.of("id", second));
+            assertDistinctKeys(Optional.of(first), Optional.of(second));
+            assertDistinctKeys(new Object[] { first }, new Object[] { second });
+            assertDistinctKeys(Filters.eq("id", first), Filters.eq("id", second));
+            assertDistinctKeys(Filters.in("id", List.of(first, second)), Filters.in("id", List.of(second, first)));
+            assertDistinctKeys(new ArbitraryValue(first), new ArbitraryValue(second));
+            // A UUID and its text are different JDBC parameters.
+            assertDistinctKeys(first, first.toString());
+        }
+
+        @Test
+        void uuidAdapter_roundTripsAndKeepsAnApplicationSerializer() {
+            final com.esotericsoftware.kryo.Kryo kryo = new com.esotericsoftware.kryo.Kryo();
+            final UUID value = new UUID(-1, Long.MIN_VALUE);
+            assertNotNull(DaoImpl.serializeCacheKey(parserFor(kryo), new Object[] { value }));
+
+            try (com.esotericsoftware.kryo.io.Output output = new com.esotericsoftware.kryo.io.Output(32)) {
+                kryo.writeObject(output, value);
+                try (com.esotericsoftware.kryo.io.Input input = new com.esotericsoftware.kryo.io.Input(output.toBytes())) {
+                    assertEquals(value, kryo.readObject(input, UUID.class));
+                }
+            }
+
+            final com.esotericsoftware.kryo.Kryo registered = new com.esotericsoftware.kryo.Kryo();
+            final var custom = new com.esotericsoftware.kryo.serializers.DefaultSerializers.UUIDSerializer();
+            registered.register(UUID.class, custom);
+            assertNotNull(DaoImpl.serializeCacheKey(parserFor(registered), new Object[] { value }));
+            assertSame(custom, registered.getSerializer(UUID.class));
+        }
+
+        @Test
         void keyAdapters_preserveCustomBindingAndNullAwareDateSerializers() {
             final com.esotericsoftware.kryo.Kryo kryo = new com.esotericsoftware.kryo.Kryo();
             final com.esotericsoftware.kryo.serializers.DefaultSerializers.DateSerializer dates = new com.esotericsoftware.kryo.serializers.DefaultSerializers.DateSerializer();

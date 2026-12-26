@@ -34,13 +34,13 @@ import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.util.u.Optional;
 
 /**
- * End-to-end integration coverage for the <i>non-crud</i> join-entity helper bodies that the existing
- * {@link JoinEntityHelperIntegrationTest} (which only wires <i>Crud</i> DAOs) never executes.
+ * End-to-end integration coverage for the join-entity helper bodies ({@link UncheckedJoinEntityDeleteOps},
+ * {@link UncheckedJoinEntityReadOps} and {@link JoinEntityReadOps}) on <i>non-crud</i> DAOs; the existing
+ * {@link JoinEntityHelperIntegrationTest} only wires <i>Crud</i> DAOs.
  *
- * <p>The Crud join helpers ({@code CrudJoinEntityHelper} / {@code UncheckedCrudJoinEntityHelper}) re-declare
- * and override the delete / load methods, so a Crud DAO never runs the bodies declared in
- * {@link UncheckedJoinEntityDeleteOps}, {@link UncheckedJoinEntityReadOps} and
- * {@link JoinEntityReadOps}. To execute those bodies this test uses genuinely non-crud DAOs:</p>
+ * <p>The Crud join helpers ({@code CrudJoinEntityHelper} / {@code UncheckedCrudJoinEntityHelper}) inherit the same
+ * delete / load bodies and only add the ID-based reads, so this test runs them through DAOs that are not
+ * {@code CrudDao}s:</p>
  * <ul>
  *   <li>{@link DJUserDao} {@code = UncheckedDao + UncheckedJoinEntityHelper} (covers the unchecked
  *       deletable + readable helper bodies).</li>

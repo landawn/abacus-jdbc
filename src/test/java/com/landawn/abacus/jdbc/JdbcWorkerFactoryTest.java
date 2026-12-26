@@ -3,6 +3,7 @@ package com.landawn.abacus.jdbc;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -32,6 +33,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Predicate;
 
@@ -41,6 +43,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
@@ -58,7 +61,7 @@ class JdbcWorkerFactoryTest extends TestBase {
     void defaultPoolCanRetireEveryWorker() {
         final ThreadPoolExecutor pool = assertInstanceOf(ThreadPoolExecutor.class, JdbcUtil.asyncExecutor.getExecutor());
         final int expectedMaxThreads = Math.max(128, IOUtil.CPU_CORES * 16);
-        assertInstanceOf(JdbcWorkerFactory.class, pool.getThreadFactory());
+        assertInstanceOf(JdbcWorkerFactory.class, originalThreadFactory(pool));
         assertEquals(1, pool.getCorePoolSize());
         assertEquals(expectedMaxThreads, pool.getMaximumPoolSize());
         assertTrue(pool.allowsCoreThreadTimeOut());
@@ -171,6 +174,395 @@ class JdbcWorkerFactoryTest extends TestBase {
             release.countDown();
             pool.shutdownNow();
             submitter.join(5_000);
+        }
+    }
+
+    // Both must be replaced, or two tasks that wait for each other never end.
+    @Test
+    void twoWorkersRetiringFromAShutDownPool_areBothReplacedForQueuedTasks() throws Exception {
+        final CountDownLatch timedOut = new CountDownLatch(2);
+        final CountDownLatch retire = new CountDownLatch(1);
+        final AtomicInteger pauses = new AtomicInteger();
+        final var queue = new JdbcWorkerFactory.ElasticTaskQueue() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public Runnable poll(final long timeout, final TimeUnit unit) throws InterruptedException {
+                final Runnable task = super.poll(timeout, unit);
+                if (task == null && pauses.getAndUpdate(left -> Math.max(0, left - 1)) > 0) {
+                    timedOut.countDown();
+                    awaitQuietly(retire);
+                }
+                return task;
+            }
+        };
+        final var pool = new JdbcWorkerFactory.ElasticThreadPoolExecutor(1, 3, 100, TimeUnit.MILLISECONDS, queue);
+        queue.bind(pool);
+        pool.allowCoreThreadTimeOut(true);
+        final AtomicBoolean slowThreadCreation = new AtomicBoolean();
+        pool.setThreadFactory(worker -> {
+            if (slowThreadCreation.get()) {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(300)); // The second worker leaves in the meantime.
+            }
+            return new Thread(worker);
+        });
+        final CountDownLatch busyRunning = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        try {
+            pool.submit(() -> {
+                busyRunning.countDown();
+                awaitSignal(release);
+            });
+            assertTrue(busyRunning.await(5, TimeUnit.SECONDS));
+            pauses.set(2);
+            final CountDownLatch bothStarted = new CountDownLatch(2);
+            for (int i = 0; i < 2; i++) {
+                pool.submit(() -> {
+                    bothStarted.countDown();
+                    awaitSignal(bothStarted);
+                });
+            }
+            assertTrue(timedOut.await(10, TimeUnit.SECONDS), "the keep-alive time of the two workers did not run out");
+            assertEquals(3, pool.getPoolSize(), "the retiring workers have not left the pool yet");
+
+            final CountDownLatch bothRunning = new CountDownLatch(2);
+            final List<Future<Boolean>> dependent = new ArrayList<>();
+            for (int i = 0; i < 2; i++) {
+                dependent.add(pool.submit(() -> {
+                    bothRunning.countDown();
+                    return bothRunning.await(5, TimeUnit.SECONDS);
+                }));
+            }
+            pool.shutdown();
+            slowThreadCreation.set(true);
+            retire.countDown();
+            for (final Future<Boolean> task : dependent) {
+                assertTrue(task.get(10, TimeUnit.SECONDS), "it waited for the other task in vain");
+            }
+        } finally {
+            retire.countDown();
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    // The pool still counts a worker whose keep-alive wait has run out until that worker has left it. A task queued for
+    // such a worker has nobody to run it while the remaining workers are busy. At the maximum pool size (2) another worker
+    // can only be started once the retiring one has left.
+    // So must it be if the pool is shut down in between, or while that worker is created: its queued tasks still run.
+    @ParameterizedTest(name = "maximum = {0}, shutdown = {1}")
+    @CsvSource({ "2, never", "3, never", "2, before", "2, during" })
+    void submissionWhileAnIdleWorkerRetires_startsAnotherWorker(final int maximumPoolSize, final String shutdown) throws Exception {
+        final CountDownLatch timedOut = new CountDownLatch(1);
+        final CountDownLatch retire = new CountDownLatch(1);
+        final AtomicBoolean pauseAfterTimeout = new AtomicBoolean();
+        final var queue = new JdbcWorkerFactory.ElasticTaskQueue() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public Runnable poll(final long timeout, final TimeUnit unit) throws InterruptedException {
+                final Runnable task = super.poll(timeout, unit);
+                if (task == null && pauseAfterTimeout.compareAndSet(true, false)) {
+                    // Like a worker preempted between its timed-out wait and leaving the pool.
+                    timedOut.countDown();
+                    awaitQuietly(retire);
+                }
+                return task;
+            }
+        };
+        final var pool = new JdbcWorkerFactory.ElasticThreadPoolExecutor(1, maximumPoolSize, 200, TimeUnit.MILLISECONDS, queue);
+        queue.bind(pool);
+        pool.allowCoreThreadTimeOut(true);
+        final AtomicInteger rejections = new AtomicInteger();
+        pool.setRejectedExecutionHandler((task, executor) -> rejections.incrementAndGet());
+        final AtomicBoolean shutdownWithNextThread = new AtomicBoolean();
+        pool.setThreadFactory(worker -> {
+            if (shutdownWithNextThread.compareAndSet(true, false)) {
+                pool.shutdown();
+            }
+            return new Thread(worker);
+        });
+        final CountDownLatch busyRunning = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        try {
+            final Future<?> busy = pool.submit(() -> {
+                busyRunning.countDown();
+                awaitSignal(release);
+            });
+            assertTrue(busyRunning.await(5, TimeUnit.SECONDS));
+            pauseAfterTimeout.set(true);
+            assertEquals(42, pool.submit(() -> 42).get(5, TimeUnit.SECONDS));
+            assertTrue(timedOut.await(10, TimeUnit.SECONDS), "the second worker's keep-alive time did not run out");
+            assertEquals(2, pool.getPoolSize(), "the retiring worker has not left the pool yet");
+
+            final Future<Integer> queuedForRetiringWorker = pool.submit(() -> 43);
+            if ("before".equals(shutdown)) {
+                pool.shutdown();
+            }
+            shutdownWithNextThread.set("during".equals(shutdown));
+            retire.countDown();
+            assertEquals(43, queuedForRetiringWorker.get(5, TimeUnit.SECONDS));
+            assertFalse(busy.isDone());
+            assertEquals(!"never".equals(shutdown), pool.isShutdown());
+
+            release.countDown();
+            busy.get(5, TimeUnit.SECONDS);
+            awaitIdle(pool);
+            assertEquals(0, pool.submittedTaskCount());
+            assertEquals(0, rejections.get());
+        } finally {
+            retire.countDown();
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    // The marker submitted to start a worker is no task: when the free place has been taken in the meantime, it is dropped.
+    @Test
+    void markerThatStartsAWorker_isNeverQueued() throws Exception {
+        final var queue = new JdbcWorkerFactory.ElasticTaskQueue();
+        final var pool = new JdbcWorkerFactory.ElasticThreadPoolExecutor(1, 1, 200, TimeUnit.MILLISECONDS, queue);
+        queue.bind(pool);
+        final AtomicInteger rejections = new AtomicInteger();
+        pool.setRejectedExecutionHandler((task, executor) -> rejections.incrementAndGet());
+        final Field markerField = JdbcWorkerFactory.ElasticThreadPoolExecutor.class.getDeclaredField("START_WORKER");
+        markerField.setAccessible(true);
+        final CountDownLatch running = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        try {
+            pool.execute(() -> {
+                running.countDown();
+                awaitSignal(release);
+            });
+            assertTrue(running.await(5, TimeUnit.SECONDS));
+
+            pool.execute((Runnable) markerField.get(null));
+
+            assertTrue(queue.isEmpty());
+            assertEquals(1, pool.submittedTaskCount());
+            assertEquals(0, rejections.get());
+        } finally {
+            release.countDown();
+            assertEquals(List.of(), pool.shutdownNow());
+        }
+    }
+
+    // An ended thread keeps the context class loader a task may have given it, so an idle pool must not hold one.
+    @Test
+    void retiredWorkers_areNotRetainedByTheIdlePool() throws Exception {
+        final var queue = new JdbcWorkerFactory.ElasticTaskQueue();
+        final var pool = new JdbcWorkerFactory.ElasticThreadPoolExecutor(1, 3, 50, TimeUnit.MILLISECONDS, queue);
+        queue.bind(pool);
+        pool.allowCoreThreadTimeOut(true);
+        final Field retiringField = JdbcWorkerFactory.ElasticTaskQueue.class.getDeclaredField("retiringWorkers");
+        retiringField.setAccessible(true);
+        final var workers = java.util.concurrent.ConcurrentHashMap.<Thread> newKeySet();
+        final CountDownLatch allRunning = new CountDownLatch(3);
+        try {
+            for (int i = 0; i < 3; i++) {
+                pool.execute(() -> {
+                    workers.add(Thread.currentThread());
+                    allRunning.countDown();
+                    awaitSignal(allRunning);
+                });
+            }
+            assertTrue(allRunning.await(5, TimeUnit.SECONDS));
+            assertEquals(3, workers.size());
+            for (final Thread worker : workers) {
+                worker.join(10_000);
+                assertFalse(worker.isAlive(), "the worker did not retire");
+            }
+
+            assertEquals(0, pool.getPoolSize());
+            assertEquals(java.util.Set.of(), retiringField.get(queue));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void threadFactory_isWrappedOnce() {
+        final var queue = new JdbcWorkerFactory.ElasticTaskQueue();
+        final var pool = new JdbcWorkerFactory.ElasticThreadPoolExecutor(1, 1, 1, TimeUnit.SECONDS, queue);
+        queue.bind(pool);
+        final ThreadFactory factory = Thread::new;
+        try {
+            assertNotNull(pool.originalThreadFactory());
+            pool.setThreadFactory(factory);
+            assertSame(factory, pool.originalThreadFactory());
+            pool.setThreadFactory(pool.getThreadFactory());
+            assertSame(factory, pool.originalThreadFactory());
+            assertThrows(NullPointerException.class, () -> pool.setThreadFactory(null));
+            assertSame(factory, pool.originalThreadFactory());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    // Waking the longest-idle worker hands every worker of a burst a task before its keep-alive time elapses, so none of
+    // them ever retires while even sequential traffic continues. The most recently idle worker must be reused instead.
+    @Test
+    void workersOfABurstRetireWhileSequentialTrafficContinues() throws Exception {
+        final var queue = new JdbcWorkerFactory.ElasticTaskQueue();
+        final var pool = new JdbcWorkerFactory.ElasticThreadPoolExecutor(1, 4, 1, TimeUnit.SECONDS, queue);
+        queue.bind(pool);
+        pool.allowCoreThreadTimeOut(true);
+        final int burst = 4;
+        final CountDownLatch allRunning = new CountDownLatch(burst);
+        final CountDownLatch release = new CountDownLatch(1);
+        try {
+            final var blocked = new java.util.ArrayList<Future<?>>(burst);
+            for (int i = 0; i < burst; i++) {
+                blocked.add(pool.submit(() -> {
+                    allRunning.countDown();
+                    awaitSignal(release);
+                }));
+            }
+            assertTrue(allRunning.await(10, TimeUnit.SECONDS));
+            assertEquals(burst, pool.getPoolSize());
+            release.countDown();
+            for (final Future<?> task : blocked) {
+                task.get(10, TimeUnit.SECONDS);
+            }
+            awaitIdle(pool);
+
+            // Several keep-alive periods of sequential traffic, each task well within the keep-alive time of the previous one.
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(6);
+            while (pool.getPoolSize() > 2 && System.nanoTime() < deadline) {
+                assertEquals(1, pool.submit(() -> 1).get(10, TimeUnit.SECONDS));
+                awaitIdle(pool);
+                Thread.sleep(10);
+            }
+            assertTrue(pool.getPoolSize() <= 2, "idle workers of the burst did not retire: poolSize=" + pool.getPoolSize());
+            assertEquals(0, pool.submittedTaskCount());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    // A worker interrupted in its wait reports the interrupt even when it was chosen for a task in the meantime, and may
+    // then leave without polling (a worker above a lowered maximum pool size does). Another idle worker must get the task.
+    @Test
+    void wakeUpOfAnInterruptedWorker_isPassedToAnotherIdleWorker() throws Exception {
+        final var queue = new JdbcWorkerFactory.ElasticTaskQueue();
+        final Field lockField = queue.getClass().getDeclaredField("handoff");
+        lockField.setAccessible(true);
+        final ReentrantLock handoff = (ReentrantLock) lockField.get(queue);
+        final FutureTask<Runnable> earlier = new FutureTask<>(queue::take);
+        final FutureTask<Runnable> latest = new FutureTask<>(queue::take);
+        final Thread earlierIdle = new Thread(earlier);
+        final Thread latestIdle = new Thread(latest);
+        try {
+            earlierIdle.start();
+            awaitWorkerState(earlierIdle, Thread.State.WAITING);
+            latestIdle.start();
+            awaitWorkerState(latestIdle, Thread.State.WAITING);
+
+            final Runnable task = () -> {
+            };
+            handoff.lock();
+            try {
+                // The most recently idle worker is the next to be woken. Its interrupt arrives first, but it cannot report
+                // it before the lock is released, after the task has been queued for it.
+                latestIdle.interrupt();
+                awaitHandoff(handoff, latestIdle);
+                queue.put(task);
+            } finally {
+                handoff.unlock();
+            }
+
+            assertInstanceOf(InterruptedException.class, assertThrows(ExecutionException.class, () -> latest.get(5, TimeUnit.SECONDS)).getCause());
+            assertSame(task, earlier.get(5, TimeUnit.SECONDS));
+            assertTrue(queue.isEmpty());
+        } finally {
+            earlierIdle.interrupt();
+            latestIdle.interrupt();
+            earlierIdle.join(5_000);
+            latestIdle.join(5_000);
+        }
+    }
+
+    // Keep-alive times that run out between submissions exercise every wake-up, timeout and retirement path at once:
+    // no task may be left without a worker.
+    @Test
+    void concurrentSubmissionsWithExpiringWorkers_runEveryTask() throws Exception {
+        final var queue = new JdbcWorkerFactory.ElasticTaskQueue();
+        final var pool = new JdbcWorkerFactory.ElasticThreadPoolExecutor(1, 8, 1, TimeUnit.MILLISECONDS, queue);
+        queue.bind(pool);
+        pool.allowCoreThreadTimeOut(true);
+        final int submitters = 4;
+        final int tasksPerSubmitter = 1_500;
+        final AtomicInteger executed = new AtomicInteger();
+        final CountDownLatch done = new CountDownLatch(submitters * tasksPerSubmitter);
+        final ExecutorService producers = Executors.newFixedThreadPool(submitters);
+        try {
+            final var submissions = new java.util.ArrayList<Future<?>>(submitters);
+            for (int s = 0; s < submitters; s++) {
+                final int seed = s;
+                submissions.add(producers.submit(() -> {
+                    for (int i = 0; i < tasksPerSubmitter; i++) {
+                        pool.execute(() -> {
+                            executed.incrementAndGet();
+                            done.countDown();
+                        });
+                        if ((i + seed) % 64 == 0) {
+                            Thread.sleep(2); // let idle workers expire while the other submitters continue
+                        }
+                    }
+                    return null;
+                }));
+            }
+            for (final Future<?> submission : submissions) {
+                submission.get(60, TimeUnit.SECONDS);
+            }
+            assertTrue(done.await(60, TimeUnit.SECONDS), "tasks left without a worker: " + done.getCount());
+            assertEquals(submitters * tasksPerSubmitter, executed.get());
+            awaitIdle(pool);
+            assertEquals(0, pool.submittedTaskCount());
+            assertTrue(queue.isEmpty());
+        } finally {
+            producers.shutdownNow();
+            pool.shutdownNow();
+        }
+    }
+
+    // Submissions spaced about one keep-alive time apart meet the idle workers in every state between the end of their wait
+    // and their exit. While the pool can grow, none of these tasks may wait for the workers that never become free.
+    @Test
+    void submissionsAtTheEndOfTheKeepAliveTime_neverWaitForABusyWorker() throws Exception {
+        final var queue = new JdbcWorkerFactory.ElasticTaskQueue();
+        final var pool = new JdbcWorkerFactory.ElasticThreadPoolExecutor(1, 32, 1, TimeUnit.MILLISECONDS, queue);
+        queue.bind(pool);
+        pool.allowCoreThreadTimeOut(true);
+        final int busyWorkers = 2;
+        final CountDownLatch busyRunning = new CountDownLatch(busyWorkers);
+        final CountDownLatch release = new CountDownLatch(1);
+        try {
+            for (int i = 0; i < busyWorkers; i++) {
+                pool.execute(() -> {
+                    busyRunning.countDown();
+                    awaitQuietly(release);
+                });
+            }
+            assertTrue(busyRunning.await(10, TimeUnit.SECONDS));
+
+            for (int i = 0; i < 150; i++) {
+                assertEquals(42, pool.submit(() -> 42).get(10, TimeUnit.SECONDS));
+                LockSupport.parkNanos(900_000L + i % 16 * 25_000L);
+            }
+
+            release.countDown();
+            awaitIdle(pool);
+            assertEquals(0, pool.submittedTaskCount());
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (pool.getPoolSize() > 0 && System.nanoTime() < deadline) {
+                Thread.sleep(5);
+            }
+            assertEquals(0, pool.getPoolSize());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
         }
     }
 
@@ -1751,7 +2143,11 @@ class JdbcWorkerFactoryTest extends TestBase {
     private static Thread hook(final ThreadPoolExecutor pool) throws ReflectiveOperationException {
         final Field field = JdbcWorkerFactory.class.getDeclaredField("shutdownHook");
         field.setAccessible(true);
-        return (Thread) field.get(pool.getThreadFactory());
+        return (Thread) field.get(originalThreadFactory(pool));
+    }
+
+    private static ThreadFactory originalThreadFactory(final ThreadPoolExecutor pool) {
+        return pool instanceof final JdbcWorkerFactory.ElasticThreadPoolExecutor elastic ? elastic.originalThreadFactory() : pool.getThreadFactory();
     }
 
     private static int submittedTaskCount(final ThreadPoolExecutor pool) throws ReflectiveOperationException {

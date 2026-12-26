@@ -299,6 +299,151 @@ class CallableQueryExecutionTest extends CallableQueryTestSupport {
         inOrder.verify(callableStatement).getInt(1);
     }
 
+    // H2 has no OUT parameters of its own: its getters read the first row of the call's open result set, so discarding
+    // that result first left every OUT getter with "No data is available".
+    @Test
+    void executeAndGetOutParameters_h2FunctionCall_returnsOutParameter() throws SQLException {
+        final org.h2.jdbcx.JdbcDataSource ds = new org.h2.jdbcx.JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:callable_query_h2_out_parameter");
+
+        try (Connection conn = ds.getConnection()) {
+            try (CallableQuery query = JdbcUtil.prepareCallableQuery(conn, "{? = call ABS(?)}")) {
+                final Jdbc.OutParamResult result = query.registerOutParameter(1, Types.INTEGER).setInt(2, -5).executeAndGetOutParameters();
+
+                assertEquals(Integer.valueOf(5), result.getOutParamValue(1));
+                assertTrue(query.isClosed);
+            }
+
+            // A reusable query is left ready for its next execution.
+            try (CallableQuery query = JdbcUtil.prepareCallableQuery(conn, "{? = call UPPER(?)}").closeAfterExecution(false)) {
+                query.registerOutParameter(1, Types.VARCHAR);
+
+                assertEquals("A", query.setString(2, "a").executeAndGetOutParameters().getOutParamValue(1));
+                assertEquals("B", query.setString(2, "b").executeAndGetOutParameters().getOutParamValue(1));
+                assertEquals(List.of("C"), query.setString(2, "c").list(String.class));
+            }
+        }
+    }
+
+    /** A call whose first result is a result set, on a database of the given product, with an INTEGER OUT parameter. */
+    private static CallableStatement outParamStatementWithResultSet(final String productName) throws SQLException {
+        final CallableStatement cstmt = Mockito.mock(CallableStatement.class);
+        final Connection conn = Mockito.mock(Connection.class);
+        final DatabaseMetaData metadata = Mockito.mock(DatabaseMetaData.class);
+        when(cstmt.execute()).thenReturn(true);
+        when(cstmt.getMoreResults()).thenReturn(false);
+        when(cstmt.getUpdateCount()).thenReturn(-1);
+        when(cstmt.getInt(1)).thenReturn(123);
+        when(cstmt.getConnection()).thenReturn(conn);
+        when(conn.getMetaData()).thenReturn(metadata);
+        when(metadata.getDatabaseProductName()).thenReturn(productName);
+        return cstmt;
+    }
+
+    @Test
+    void executeAndGetOutParameters_h2ResultSet_readsOutParametersBeforeDiscardingResults() throws SQLException {
+        for (final boolean reusable : new boolean[] { false, true }) {
+            final CallableStatement cstmt = outParamStatementWithResultSet("H2");
+            final CallableQuery query = new CallableQuery(cstmt).closeAfterExecution(!reusable);
+            query.registerOutParameter(1, Types.INTEGER);
+
+            assertEquals(Integer.valueOf(123), query.executeAndGetOutParameters().getOutParamValue(1));
+
+            final org.mockito.InOrder inOrder = Mockito.inOrder(cstmt);
+            inOrder.verify(cstmt).execute();
+            inOrder.verify(cstmt).getInt(1);
+            // The results are still discarded, so that a reusable statement can be executed again.
+            inOrder.verify(cstmt).getMoreResults();
+            verify(cstmt).getInt(1);
+            assertEquals(!reusable, query.isClosed);
+            query.close();
+        }
+    }
+
+    // The database of a statement never changes: a reusable query looks the product up once.
+    @Test
+    void executeAndGetOutParameters_reusableQuery_looksUpProductOnce() throws SQLException {
+        for (final String productName : new String[] { "H2", "Oracle" }) {
+            final CallableStatement cstmt = outParamStatementWithResultSet(productName);
+            final DatabaseMetaData metadata = cstmt.getConnection().getMetaData();
+
+            try (CallableQuery query = new CallableQuery(cstmt).closeAfterExecution(false)) {
+                query.registerOutParameter(1, Types.INTEGER);
+
+                assertEquals(Integer.valueOf(123), query.executeAndGetOutParameters().getOutParamValue(1), productName);
+                assertEquals(Integer.valueOf(123), query.executeAndGetOutParameters().getOutParamValue(1), productName);
+            }
+
+            verify(metadata).getDatabaseProductName();
+            verify(cstmt, times(2)).getInt(1);
+        }
+    }
+
+    @Test
+    void executeAndGetOutParameters_otherDatabaseWithResultSet_discardsResultsBeforeReadingOutParameters() throws SQLException {
+        final CallableStatement cstmt = outParamStatementWithResultSet("Microsoft SQL Server");
+        final CallableQuery query = new CallableQuery(cstmt);
+        query.registerOutParameter(1, Types.INTEGER);
+
+        assertEquals(Integer.valueOf(123), query.executeAndGetOutParameters().getOutParamValue(1));
+
+        final org.mockito.InOrder inOrder = Mockito.inOrder(cstmt);
+        inOrder.verify(cstmt).getMoreResults();
+        inOrder.verify(cstmt).getInt(1);
+    }
+
+    // The product lookup is an optional probe after the procedure has executed: its failure must not fail the call.
+    @Test
+    void executeAndGetOutParameters_failedProductLookup_discardsResultsBeforeReadingOutParameters() throws SQLException {
+        for (final Throwable lookupFailure : detectionFailures()) {
+            final CallableStatement cstmt = outParamStatementWithResultSet("H2");
+            when(cstmt.getConnection()).thenAnswer(inv -> {
+                throw lookupFailure;
+            });
+            final CallableQuery query = new CallableQuery(cstmt);
+            query.registerOutParameter(1, Types.INTEGER);
+
+            assertEquals(Integer.valueOf(123), query.executeAndGetOutParameters().getOutParamValue(1), lookupFailure.toString());
+
+            final org.mockito.InOrder inOrder = Mockito.inOrder(cstmt);
+            inOrder.verify(cstmt).getMoreResults();
+            inOrder.verify(cstmt).getInt(1);
+        }
+    }
+
+    // Without a result set or a registered OUT parameter there is nothing H2 could serve: the product is not looked up.
+    @Test
+    void executeAndGetOutParameters_noResultSetOrNoOutParameter_skipsProductLookup() throws SQLException {
+        final CallableStatement updateOnly = outParamStatementWithResultSet("H2");
+        when(updateOnly.execute()).thenReturn(false);
+        final CallableQuery updateQuery = new CallableQuery(updateOnly);
+        updateQuery.registerOutParameter(1, Types.INTEGER);
+
+        assertEquals(Integer.valueOf(123), updateQuery.executeAndGetOutParameters().getOutParamValue(1));
+        verify(updateOnly, never()).getConnection();
+
+        final CallableStatement noOutParameter = outParamStatementWithResultSet("H2");
+
+        assertTrue(new CallableQuery(noOutParameter).executeAndGetOutParameters().getOutParamValues().isEmpty());
+        verify(noOutParameter, never()).getConnection();
+        verify(noOutParameter).getMoreResults();
+    }
+
+    // A reusable statement must not keep the results of a call whose OUT parameters could not be read.
+    @Test
+    void executeAndGetOutParameters_h2OutParameterReadFails_discardsResultsOfReusableStatement() throws SQLException {
+        final SQLException readFailure = new SQLException("No data is available");
+        final CallableStatement cstmt = outParamStatementWithResultSet("H2");
+        when(cstmt.getInt(1)).thenThrow(readFailure);
+        final CallableQuery query = new CallableQuery(cstmt).closeAfterExecution(false);
+        query.registerOutParameter(1, Types.INTEGER);
+
+        assertSame(readFailure, assertThrows(SQLException.class, query::executeAndGetOutParameters));
+        verify(cstmt).getMoreResults();
+        assertFalse(query.isClosed);
+        query.close();
+    }
+
     // ============================================================================
     // Streaming detection failure handling
     // ============================================================================

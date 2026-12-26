@@ -3820,6 +3820,10 @@ public final class JdbcUtil {
      * column for each row, and collects them into a {@link List}. The {@code ResultSet} will be
      * fully consumed after this method is called.
      *
+     * <p>As by {@link #getColumnValue(ResultSet, int)}, a {@link Blob} is returned as {@code byte[]} and a {@link Clob}
+     * as {@code String}. Unlike that method, which always does it, this one normalizes database-specific date/time values
+     * to standard Java types only for an Oracle database, or when the database of the result set cannot be determined.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Get a list of all user emails from the 'users' table
@@ -3899,7 +3903,7 @@ public final class JdbcUtil {
      * <p>The label is resolved to the column that {@link ResultSet#getObject(String)} reads, through
      * {@link ResultSet#findColumn(String)}. If the driver cannot resolve it, column labels are searched before column
      * names, case-insensitively, so an earlier column's name never shadows a later column's label (unlike
-     * {@link #getColumnIndex(ResultSet, String)}).</p>
+     * {@link #getColumnIndex(ResultSet, String)}). Values are converted as by {@link #getAllColumnValues(ResultSet, int)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4066,7 +4070,10 @@ public final class JdbcUtil {
      *
      * <p>The query borrows the connection of the current thread's transaction for {@code ds}, if any.
      * Otherwise it obtains one through {@link #getConnection(javax.sql.DataSource)} and releases it when
-     * the query closes. A transaction manager retains ownership of its own connection.</p>
+     * the query closes. A transaction manager retains ownership of its own connection. A query that borrowed the
+     * connection of a transaction started through this class runs only on that transaction's thread and until the
+     * transaction completes; executing it afterwards, or on another thread, throws {@link IllegalStateException}
+     * (see {@link AbstractQuery}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6078,6 +6085,8 @@ public final class JdbcUtil {
      *            placeholders, must not be {@code null} or empty.
      * @param parameters Variable number of parameters to bind to the SQL statement, matching the placeholders in order. For named
      *                   placeholders a single entity, {@link Map}, or {@link EntityId} may instead supply the values by name.
+     *                   A single {@code Object[]} or {@link Collection} argument supplies the values with its elements instead of
+     *                   being bound itself (see {@link #executeQuery(Connection, String, Object...)}).
      *                   Can be empty if the SQL has no parameters. Supports primitive types, Strings, Dates, and other JDBC-compatible types.
      * @return A {@link Dataset} object containing all query results loaded into memory with row and column access methods.
      * @throws IllegalArgumentException if {@code ds} is {@code null}; {@code sql} is {@code null}, empty, or blank, mixes parameter styles, or
@@ -6133,7 +6142,8 @@ public final class JdbcUtil {
      *
      * <p>The supplied connection remains open; its caller or transaction manager owns its lifecycle. The
      * internally created {@link PreparedStatement} and its {@link ResultSet} are closed before this method
-     * returns.</p>
+     * returns. The columns of the dataset are named as by {@link #extractData(ResultSet)}, which renames a column
+     * whose label is empty or already taken (for example to {@code ID_2}).</p>
      *
      * <p>Blob and Clob values are materialized as byte arrays and strings. Other JDBC values such as
      * {@link java.sql.Array} and {@link java.sql.SQLXML} may still depend on the connection or transaction.
@@ -6143,7 +6153,14 @@ public final class JdbcUtil {
      *
      * <p>The SQL string may use either positional ({@code ?}) or named ({@code :paramName})
      * parameter placeholders. When named parameters are used, a single entity, {@link Map}, or
-     * {@link EntityId} may be passed in {@code parameters} to bind them by name.</p>
+     * {@link EntityId} may be passed in {@code parameters} to bind them by name. For an entity, a name may also be a
+     * nested property path such as {@code address.street}; every name must match a property or an entry.</p>
+     *
+     * <p>A single {@code Object[]} or {@link Collection} argument is not bound as one value: its elements are bound to the
+     * placeholders in order. Elements beyond the number of placeholders are not read, and fewer elements than placeholders are
+     * rejected. Only an empty one passed for the SQL's only placeholder is bound as that value. A primitive array such as
+     * {@code byte[]} is always one value. To bind an array or collection as the value of one placeholder, prepare the statement
+     * with {@link #prepareQuery(Connection, String)} and bind it with one of its {@code setObject} methods.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6161,7 +6178,8 @@ public final class JdbcUtil {
      *             by this method.
      * @param sql The SQL SELECT statement to execute; must not be {@code null} or empty.
      * @param parameters Optional parameters bound to {@code ?} placeholders (or named parameters) in
-     *                   the SQL; may be empty if the SQL has no parameters.
+     *                   the SQL, or the single argument described above that supplies them; may be empty if
+     *                   the SQL has no parameters.
      * @return A {@link Dataset} containing all rows of the result set.
      * @throws IllegalArgumentException if {@code conn} is {@code null}; {@code sql} is {@code null}, empty, or blank, mixes parameter styles, or
      *         contains a malformed parameter placeholder; or a supplied parameter set cannot satisfy the SQL's required positional or named
@@ -6282,6 +6300,8 @@ public final class JdbcUtil {
      *            parameter placeholders, must not be {@code null} or empty.
      * @param parameters Variable number of parameters to bind to the SQL statement, matching the placeholders in order. For named
      *                   placeholders a single entity, {@link Map}, or {@link EntityId} may instead supply the values by name.
+     *                   A single {@code Object[]} or {@link Collection} argument supplies the values with its elements instead of
+     *                   being bound itself (see {@link #executeQuery(Connection, String, Object...)}).
      *                   Can be empty if the SQL has no parameters. Supports primitive types, Strings, Dates, and other JDBC-compatible types.
      * @return The number of rows affected by the statement. Returns 0 for DDL statements or when no rows match the WHERE clause.
      * @throws IllegalArgumentException if {@code ds} is {@code null}; {@code sql} is {@code null}, empty, or blank, mixes parameter styles, or
@@ -6326,7 +6346,9 @@ public final class JdbcUtil {
      * internally created {@link PreparedStatement} is closed before this method returns.</p>
      *
      * <p>The SQL string may use either positional ({@code ?}) or named ({@code :paramName})
-     * parameter placeholders.</p>
+     * parameter placeholders. As for {@link #executeQuery(Connection, String, Object...)}, a single entity, {@link Map}, or
+     * {@link EntityId} may supply the values of named parameters by name, and a single {@code Object[]} or {@link Collection}
+     * argument supplies the values with its elements instead of being bound itself.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6613,6 +6635,10 @@ public final class JdbcUtil {
      * during rollback or cleanup takes precedence over an ordinary failure.
      * If rollback also fails, the connection remains in manual-commit mode so restoring auto-commit cannot
      * accidentally commit pending changes; the caller must recover or discard the connection.</p>
+     *
+     * <p>A connection that is not in auto-commit mode is neither committed nor rolled back by this method: the batches run
+     * in the caller's transaction, and after a failure everything the driver executed until then (the earlier batches, and
+     * possibly part of the failed one) remains pending in it.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6921,6 +6947,10 @@ public final class JdbcUtil {
      * If rollback also fails, the connection remains in manual-commit mode so restoring auto-commit cannot
      * accidentally commit pending changes; the caller must recover or discard the connection.</p>
      *
+     * <p>A connection that is not in auto-commit mode is neither committed nor rolled back by this method: the batches run
+     * in the caller's transaction, and after a failure everything the driver executed until then (the earlier batches, and
+     * possibly part of the failed one) remains pending in it.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * List<List<?>> rows = Arrays.asList(
@@ -7019,7 +7049,10 @@ public final class JdbcUtil {
      * @param ds The {@link javax.sql.DataSource} to obtain a connection from; must not be {@code null}.
      * @param sql The SQL statement to execute; must not be {@code null} or empty.
      * @param parameters Optional parameters bound to {@code ?} placeholders (or named parameters) in
-     *                   the SQL; may be empty.
+     *                   the SQL; may be empty. As for {@link #executeQuery(Connection, String, Object...)}, a single
+     *                   entity, {@link Map}, or {@link EntityId} may supply the values of named parameters by name, and
+     *                   a single {@code Object[]} or {@link Collection} argument supplies the values with its elements
+     *                   instead of being bound itself.
      * @return {@code true} if the statement's first result is a {@link ResultSet}; {@code false} if it is an
      *         update count or there is no result. This mirrors {@link java.sql.PreparedStatement#execute()} and is
      *         <b>not</b> a success indicator &mdash; a failed statement throws {@link SQLException} instead.
@@ -7095,7 +7128,10 @@ public final class JdbcUtil {
      * @param conn The {@link Connection} to use; must not be {@code null} and not closed by this method.
      * @param sql The SQL statement to execute; must not be {@code null} or empty.
      * @param parameters Optional parameters bound to {@code ?} placeholders (or named parameters) in
-     *                   the SQL; may be empty.
+     *                   the SQL; may be empty. As for {@link #executeQuery(Connection, String, Object...)}, a single
+     *                   entity, {@link Map}, or {@link EntityId} may supply the values of named parameters by name, and
+     *                   a single {@code Object[]} or {@link Collection} argument supplies the values with its elements
+     *                   instead of being bound itself.
      * @return {@code true} if the statement's first result is a {@link ResultSet}; {@code false} if it is an
      *         update count or there is no result. This mirrors {@link java.sql.PreparedStatement#execute()} and is
      *         <b>not</b> a success indicator &mdash; a failed statement throws {@link SQLException} instead.
@@ -7811,7 +7847,9 @@ public final class JdbcUtil {
      * What the rows of one batch share when they are bound by
      * {@link #setParameters(ParsedSql, PositionalBindings, Object[], BatchBindingState)}: the repeated-name layout of the
      * (immutable) SQL, analyzed once, and the resolved property plan of the last entity/map class bound, because the rows of
-     * a batch are in practice all of one class. It lives only as long as one batch call, so it pins no class loader.
+     * a batch are in practice all of one class. It also holds the snapshot of the row references that validation, transaction
+     * selection and binding all use, and the value and type arrays reused for every row bound by name or from a collection.
+     * It lives only as long as one batch call, so it pins no class loader.
      */
     static final class BatchBindingState {
         final int rowCount;
@@ -10692,7 +10730,10 @@ public final class JdbcUtil {
      * <p>The setter receives the previous page by reference. Preserve its paging keys until the
      * next query starts. Closing the stream or a failed page read ends iteration, even for an
      * iterator obtained earlier. Closing the stream from the setter skips execution of that page.
-     * A page returned after the stream closes is discarded without checking its contents (any query-owned JDBC handles in it are released).</p>
+     * A page returned after the stream closes is discarded without checking its contents (any query-owned JDBC handles in it are released).
+     * A direct {@code count()} of the stream likewise releases the query-owned JDBC handles in each page it counts, once the
+     * next query, whose setter receives that page as the previous one, has been read. A downstream {@code skip} or
+     * {@code filter} discards pages after their delivery, leaving JDBC handles in them unclaimed.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10744,7 +10785,10 @@ public final class JdbcUtil {
      * <p>The setter receives the previous page by reference. Preserve its paging keys until the
      * next query starts. Closing the stream or a failed page read ends iteration, even for an
      * iterator obtained earlier. Closing the stream from the setter skips execution of that page.
-     * A page returned after the stream closes is discarded without checking its contents (any query-owned JDBC handles in it are released).</p>
+     * A page returned after the stream closes is discarded without checking its contents (any query-owned JDBC handles in it are released).
+     * A direct {@code count()} of the stream likewise releases the query-owned JDBC handles in each page it counts, once the
+     * next query, whose setter receives that page as the previous one, has been read. A downstream {@code skip} or
+     * {@code filter} discards pages after their delivery, leaving JDBC handles in them unclaimed.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10820,7 +10864,10 @@ public final class JdbcUtil {
      * <p>The setter receives the previous page by reference. Preserve its paging keys until the
      * next query starts. Closing the stream or a failed page read ends iteration, even for an
      * iterator obtained earlier. Closing the stream from the setter skips execution of that page.
-     * A page returned after the stream closes is discarded without checking its contents (any query-owned JDBC handles in it are released).</p>
+     * A page returned after the stream closes is discarded without checking its contents (any query-owned JDBC handles in it are released).
+     * A direct {@code count()} of the stream likewise releases the query-owned JDBC handles in each page it counts, once the
+     * next query, whose setter receives that page as the previous one, has been read. A downstream {@code skip} or
+     * {@code filter} discards pages after their delivery, leaving JDBC handles in them unclaimed.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10890,7 +10937,10 @@ public final class JdbcUtil {
      * <p>The setter receives the previous page by reference. Preserve its paging keys until the
      * next query starts. Closing the stream or a failed page read ends iteration, even for an
      * iterator obtained earlier. Closing the stream from the setter skips execution of that page.
-     * A page returned after the stream closes is discarded without checking its contents (any query-owned JDBC handles in it are released).</p>
+     * A page returned after the stream closes is discarded without checking its contents (any query-owned JDBC handles in it are released).
+     * A direct {@code count()} of the stream likewise releases the query-owned JDBC handles in each page it counts, once the
+     * next query, whose setter receives that page as the previous one, has been read. A downstream {@code skip} or
+     * {@code filter} discards pages after their delivery, leaving JDBC handles in them unclaimed.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10945,7 +10995,10 @@ public final class JdbcUtil {
      * <p>The setter receives the previous page by reference. Preserve its paging keys until the
      * next query starts. Closing the stream or a failed page read ends iteration, even for an
      * iterator obtained earlier. Closing the stream from the setter skips execution of that page.
-     * A page returned after the stream closes is discarded without checking its contents (any query-owned JDBC handles in it are released).</p>
+     * A page returned after the stream closes is discarded without checking its contents (any query-owned JDBC handles in it are released).
+     * A direct {@code count()} of the stream likewise releases the query-owned JDBC handles in each page it counts, once the
+     * next query, whose setter receives that page as the previous one, has been read. A downstream {@code skip} or
+     * {@code filter} discards pages after their delivery, leaving JDBC handles in them unclaimed.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11021,7 +11074,10 @@ public final class JdbcUtil {
      * <p>The setter receives the previous page by reference. Preserve its paging keys until the
      * next query starts. Closing the stream or a failed page read ends iteration, even for an
      * iterator obtained earlier. Closing the stream from the setter skips execution of that page.
-     * A page returned after the stream closes is discarded without checking its contents (any query-owned JDBC handles in it are released).</p>
+     * A page returned after the stream closes is discarded without checking its contents (any query-owned JDBC handles in it are released).
+     * A direct {@code count()} of the stream likewise releases the query-owned JDBC handles in each page it counts, once the
+     * next query, whose setter receives that page as the previous one, has been read. A downstream {@code skip} or
+     * {@code filter} discards pages after their delivery, leaving JDBC handles in them unclaimed.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11109,6 +11165,7 @@ public final class JdbcUtil {
                     if (owner.isOpen()) {
                         query.settParameters(lastPage, parametersSetter);
                     }
+                    owner.inputs = query.boundHandles; // Closing the query clears its own reference.
                     // A failed read, cursor close or automatic query close can release cells
                     // before execute returns a page to the iterator.
                     try (var protection = owner.deliveredHandles.protect()) {
@@ -11341,6 +11398,32 @@ public final class JdbcUtil {
                 }
             }
         }
+
+        // Reports the handles of a result nobody will receive, except the protected and the lent ones, which belong to the
+        // caller or to a type handler. From then on only the caller of this method frees them. Later cleanup leaves all of them
+        // alone, like delivered ones: a driver can return the caller's handle again for a query it wasn't bound to.
+        private void takeHandles(final Object result, final ResultShape shape, final Consumer<Object> action) {
+            final ResultCleanup cleanup = new ResultCleanup(null);
+            cleanup.protectResult(result, shape);
+            try {
+                cleanup.discardRow(result, shape);
+            } finally {
+                // Also those found before a failure.
+                cleanup.forEachOwnedHandle(false, handle -> {
+                    final boolean owned = !isProtectedHandle(handle); // Asked first: remembering it can protect it.
+                    seen = HandleProtection.remember(seen, handle);
+                    if (owned) {
+                        action.accept(handle);
+                    }
+                });
+                final Collection<Object> borrowed = cleanup.borrowedHandles();
+                if (borrowed != null) {
+                    for (final Object handle : borrowed) {
+                        seen = HandleProtection.remember(seen, handle);
+                    }
+                }
+            }
+        }
     }
 
     // A retained iterator over a cycled stream could restart the first query after close cleared
@@ -11353,6 +11436,12 @@ public final class JdbcUtil {
         // Weakly remembers handles already delivered by next() so discarding a later prefetched or
         // aborted page never frees an identical handle still retained by a previously delivered page.
         private final ResultHandles deliveredHandles = new ResultHandles();
+        // The JDBC handles the caller bound to the query of the current page, or null. A driver can return one of them in
+        // the page, and it stays with the caller even if the page is never delivered.
+        private WeakIdentityConcurrentMap<Boolean> inputs;
+        // The JDBC handles of pages passed over without delivery, or null. WHY not freed at once: such a page is still the
+        // previous page of the next query, whose setter can bind a handle in it (keyset paging by an ARRAY column).
+        private IdentityHashMap<Object, Boolean> skippedHandles;
 
         PageIterator(final ResultShape shape, final BiFunction<PageIterator<R>, R, R> readPage) {
             this.shape = shape;
@@ -11371,7 +11460,8 @@ public final class JdbcUtil {
 
         void releasePageIfOwned(final R candidate, final Throwable failure) {
             if (candidate != null && shape != ResultShape.OTHER) {
-                try (var protection = deliveredHandles.protect()) {
+                try (var bound = HandleProtection.enter(inputs);
+                     var protection = deliveredHandles.protect()) {
                     releaseUndeliveredOutputs(List.of(), failure, candidate, shape);
                 }
             }
@@ -11385,10 +11475,18 @@ public final class JdbcUtil {
 
             R result = null;
             Throwable primaryFailure = null;
+            // Taken out of the field: a setter that closes the stream can still be using its previous page.
+            IdentityHashMap<Object, Boolean> usedHandles = skippedHandles;
+            skippedHandles = null;
             try {
                 final R previous = page;
                 page = null; // The iterator need not retain both pages while the next one is materialized.
                 result = readPage.apply(this, previous);
+                if (usedHandles != null) {
+                    final IdentityHashMap<Object, Boolean> handles = usedHandles;
+                    usedHandles = null;
+                    releaseSkippedHandles(handles, result);
+                }
                 // Checking emptiness can itself call user code, e.g. Iterable.iterator(), which can close the stream.
                 if (isOpen() && isNotEmptyResult(result) && isOpen()) {
                     page = result;
@@ -11400,8 +11498,14 @@ public final class JdbcUtil {
                 throw failure;
             } finally {
                 if (!ready) {
-                    closeResource();
-                    releasePageIfOwned(result, primaryFailure);
+                    if (usedHandles != null) {
+                        skippedHandles = usedHandles; // The read failed.
+                    }
+                    try {
+                        close(primaryFailure);
+                    } finally {
+                        releasePageIfOwned(result, primaryFailure);
+                    }
                 }
             }
         }
@@ -11414,18 +11518,112 @@ public final class JdbcUtil {
 
             ready = false;
             recordDeliveredHandles(page);
+            skippedHandles = null; // Only handles that this page returned again are left: they are the caller's now.
             return page;
+        }
+
+        // A direct count() of the stream, or an operation that advances it (such as step), consumes a page without
+        // handing it to the caller, who can then never free the JDBC handles in it. The inherited methods would record
+        // such a page as delivered, because they call next().
+        @Override
+        public void advance(final long n) {
+            for (long skipped = 0; skipped < n && hasNext(); skipped++) {
+                discardReadyPage();
+            }
+        }
+
+        @Override
+        public long count() {
+            long count = 0;
+            while (hasNext()) {
+                discardReadyPage();
+                count++;
+            }
+            return count;
+        }
+
+        // The page itself is kept: the parameter setter of the next query still receives it as the previous page.
+        private void discardReadyPage() {
+            ready = false;
+
+            if (shape != ResultShape.OTHER) {
+                try (var bound = HandleProtection.enter(inputs);
+                     var protection = deliveredHandles.protect()) {
+                    deliveredHandles.takeHandles(page, shape, this::keepSkippedHandle);
+                } catch (final Throwable failure) { // NOSONAR - a page that cannot be inspected ends the stream, as a failed read does
+                    close(failure);
+                    throw failure;
+                }
+            }
+        }
+
+        private void keepSkippedHandle(final Object handle) {
+            if (skippedHandles == null) {
+                skippedHandles = new IdentityHashMap<>(2);
+            }
+            skippedHandles.put(handle, Boolean.TRUE);
+        }
+
+        // Frees the handles of skipped pages now that the query following them has been read. A driver can return one of
+        // them again: it is kept with the next page, and freed only if that page is not delivered either.
+        private void releaseSkippedHandles(final IdentityHashMap<Object, Boolean> handles, final R next) {
+            if (next != null) {
+                final ResultCleanup cleanup = new ResultCleanup(null);
+                try {
+                    cleanup.protectResult(next, shape);
+                    cleanup.discardRow(next, shape);
+                } catch (final Throwable failure) { // NOSONAR - a failed inspection ends the stream, which then frees all of them
+                    skippedHandles = handles;
+                    throw failure;
+                }
+                cleanup.forEachOwnedHandle(false, handle -> {
+                    if (handles.remove(handle) != null) {
+                        keepSkippedHandle(handle);
+                    }
+                });
+                final Collection<Object> borrowed = cleanup.borrowedHandles();
+                if (borrowed != null) {
+                    borrowed.forEach(handles::remove); // Lent by a type handler for the next page: it belongs to that handler.
+                }
+            }
+
+            try {
+                releaseUndeliveredOutputs(handles.keySet(), null);
+            } catch (final Throwable failure) { // NOSONAR - an SQLException is thrown undeclared
+                if (failure instanceof final SQLException e) {
+                    throw new UncheckedSQLException(e);
+                }
+                throw failure;
+            }
         }
 
         @Override
         public void closeResource() {
+            close(null);
+        }
+
+        private void close(final Throwable failure) {
             // Release a prefetched page only if next() has not yet delivered it to the caller;
             // once ready is false, page is retained solely as the previous-page cursor for the next query.
             final R undelivered = ready ? page : null;
+            final IdentityHashMap<Object, Boolean> skipped = skippedHandles;
             readPage = null;
             page = null;
             ready = false;
-            releasePageIfOwned(undelivered, null);
+            skippedHandles = null;
+
+            Throwable primary = failure;
+            if (skipped != null) {
+                try {
+                    releaseUndeliveredOutputs(skipped.keySet(), failure);
+                } catch (final Throwable cleanupFailure) { // NOSONAR - the undelivered page must be released as well
+                    primary = cleanupFailure;
+                }
+            }
+            releasePageIfOwned(undelivered, primary);
+            if (primary != failure) {
+                throw JdbcFailures.rethrow(primary);
+            }
         }
     }
 
@@ -13028,7 +13226,8 @@ public final class JdbcUtil {
      * error can mention the same table and must propagate. A failure whose SQLState is of class
      * {@code 08} (connection), {@code 28} (authorization), {@code 3D} (catalog), {@code 57} (cancellation/shutdown) or
      * {@code HYT} (timeout) never counts as a missing table by its message (e.g. "Connection does not exist").
-     * The same applies to JDBC connection, authorization, timeout, and recoverable exceptions (whether or not they carry a non-matching SQLState).
+     * The same applies to JDBC connection, authorization, timeout, and recoverable exceptions (whether or not they carry a non-matching SQLState),
+     * and to any message containing {@code "permission denied"}, compared ignoring case.
      * Ambiguous SQLState {@code 42501} (without one of those error codes) counts only if the message, compared ignoring
      * case, contains {@code "object not found"} (HSQLDB's "user lacks privilege or object not found") and does not contain
      * {@code "permission denied"}; the other message phrases are not considered for it, so PostgreSQL
@@ -13100,9 +13299,7 @@ public final class JdbcUtil {
      *
      * @param value The value to check.
      * @return {@code true} if the value is a default ID property value, {@code false} otherwise.
-     * @deprecated This method is intended for internal use only and is not part of the public API.
      */
-    @Deprecated
     @Internal
     static boolean isDefaultIdPropValue(final Object value) {
         return isDefaultIdPropValue(value, null, null);
@@ -13866,6 +14063,19 @@ public final class JdbcUtil {
         return DaoImpl.BoundInputs.isCurrentInput(handle) || HandleProtection.contains(handle);
     }
 
+    /**
+     * Returns the JDBC handles in a query result that a custom type handler lent to it and that cleanup must not free.
+     *
+     * @param result the query result
+     * @param shape the shape of {@code result}
+     * @return the handles, compared by identity, or {@code null} if there is none
+     */
+    static Collection<Object> borrowedHandles(final Object result, final ResultShape shape) {
+        final ResultCleanup cleanup = new ResultCleanup(null);
+        cleanup.protectResult(result, shape);
+        return cleanup.borrowedHandles();
+    }
+
     static boolean isResultHandle(final Object value) {
         return value instanceof ResultSet || value instanceof Blob || value instanceof Clob || value instanceof java.sql.Array
                 || value instanceof java.sql.SQLXML;
@@ -13989,9 +14199,8 @@ public final class JdbcUtil {
                         }
                     }
                 }
-                for (int i = 0, count = cursor.columnNames().size(); i < count; i++) {
-                    protectCells(cursor.getColumn(i));
-                }
+                // The columns themselves need no pass: Dataset.getColumn returns an ImmutableList view, never a MixedRows,
+                // so the identities remembered above are the only record of what a Dataset borrowed.
                 return;
             } else if (result instanceof Map<?, ?> || result instanceof EntityId || result instanceof Object[]) {
                 return;
@@ -16146,7 +16355,11 @@ public final class JdbcUtil {
      * the action follows that transaction's outcome. A rollback to a savepoint ({@code PROPAGATION_NESTED}) runs
      * the actions registered since the savepoint was created, with Spring 6.2
      * or later (older versions report no savepoints to their synchronizations: the actions then follow the transaction's
-     * outcome, and a participating rollback leaves them to it as well instead of running them right away). For a tracked
+     * outcome, and a participating rollback leaves them to it as well instead of running them right away). A programmatic
+     * savepoint that an enclosing tracked transaction of another manager creates while the innermost transaction, tracked as
+     * well, runs belongs to the enclosing one, although Spring reports it to the innermost one's synchronizations without
+     * naming its creator. That is inferred from the savepoint counters of Spring's connection holders: if they can't be read,
+     * or a savepoint failed to be created in between, it is taken for one of the innermost transaction. For a tracked
      * {@code PROPAGATION_NESTED} scope, rollback actions run in {@link SpringTransactionTracker#afterRollback} only once the
      * database savepoint rollback succeeds (including any inserts made by lower-precedence {@code savepointRollback}
      * callbacks); for an untracked transaction or a manual savepoint, Spring reports {@code savepointRollback} before
@@ -16318,6 +16531,10 @@ public final class JdbcUtil {
             if (owner != null) {
                 actions.owner = owner;
                 owner.attachSynchronization(actions);
+                if (savepointsReported) {
+                    // For the savepoints created since the last count outside any synchronization, as in resume().
+                    actions.updateSavepointCounts(null);
+                }
             }
 
             if (!existing.isEmpty()) {
@@ -17246,6 +17463,9 @@ public final class JdbcUtil {
             return log;
         }
 
+        // The savepoints this transaction's connection holder had created when they were last counted (see updateSavepointCounts()).
+        private int savepointCount;
+
         @Override
         public void savepoint(final Object savepoint) {
             // Some drivers return null. Spring then starts the scope without a held
@@ -17255,12 +17475,78 @@ public final class JdbcUtil {
             }
 
             cancelAbandonedBegins();
+
+            final SpringRollbackActions creator = savepointCreator();
+            if (creator != this) {
+                // WHY not marked here: a rollback to an enclosing transaction's savepoint removed the IDs of this transaction's
+                // inserts, whose rows stay, and kept those of the enclosing transaction's inserts, whose rows are gone.
+                creator.rollbackLog().mark(savepoint);
+                return;
+            }
+
             final RollbackActionLog.SavepointMark mark = rollbackLog().mark(savepoint);
             // An aborted reentrant beforeBegin can leave a newer pending scope with a different manual savepoint.
             // Let each enclosing begin identify its own held savepoint at afterBegin.
             for (NestedBegin pending = nestedBegin; pending != null; pending = pending.enclosing) {
                 pending.latest = reserveForOwner(pending, savepoint, mark, pending.latest);
             }
+        }
+
+        /**
+         * Returns the synchronization of the transaction that created the savepoint being reported. Spring reports it to the
+         * innermost transaction's synchronizations without naming the creator, which can also be an enclosing transaction of
+         * another manager ({@code outerStatus.createSavepoint()} called inside the inner transaction). It is the one whose
+         * connection holder has counted another savepoint since the last count.
+         *
+         * @return the synchronization of the only tracked transaction that has created a savepoint since; this one if it can't
+         *         be told (a holder also counts a savepoint its driver failed to create, which isn't reported), if this
+         *         transaction is untracked, or if a nested scope of the creator begins, whose savepoints are assigned once Spring
+         *         confirms the begin. A savepoint that a listener of that begin creates in another transaction isn't one of them.
+         */
+        private SpringRollbackActions savepointCreator() {
+            final SpringRollbackActions creator = updateSavepointCounts(null);
+
+            if (creator == null || owner == null) {
+                return this;
+            }
+            for (NestedBegin pending = nestedBegin; pending != null; pending = pending.enclosing) {
+                if (pending.owner.get() == creator.owner) {
+                    return this;
+                }
+            }
+            return creator;
+        }
+
+        /**
+         * Counts the savepoints of all tracked transactions of this thread that own a connection holder, this one's included.
+         *
+         * @param increases receives each transaction that has created savepoints since the last count, and their number; may be
+         *        {@code null}
+         * @return the synchronization of the only one that has created a savepoint since the last count, this one if several
+         *         have, or {@code null} if none has
+         */
+        private SpringRollbackActions updateSavepointCounts(final BiConsumer<SpringRollbackActions, Integer> increases) {
+            SpringRollbackActions creator = null;
+
+            for (final Object resource : org.springframework.transaction.support.TransactionSynchronizationManager.getResourceMap().values()) {
+                final SpringTransactionOwners.Owner candidate = SpringTransactionOwners.of(resource);
+
+                if (candidate != null && resource instanceof final org.springframework.jdbc.datasource.ConnectionHolder holder
+                        && candidate.synchronization() instanceof final SpringRollbackActions actions) {
+                    // Update every count, so that this savepoint isn't taken for a new one at the next report.
+                    final int count = SpringConnectionHolderAccess.savepointCount(holder);
+
+                    if (count != actions.savepointCount) {
+                        if (increases != null) {
+                            increases.accept(actions, count - actions.savepointCount);
+                        }
+                        actions.savepointCount = count;
+                        creator = creator == null ? actions : this;
+                    }
+                }
+            }
+
+            return creator;
         }
 
         private SavepointCandidate reserveForOwner(final NestedBegin pending, final Object savepoint, final RollbackActionLog.SavepointMark local,
@@ -17349,17 +17635,40 @@ public final class JdbcUtil {
             deferredCommitActionError = runCommitActions();
         }
 
+        // The savepoints that were counted, but not reported yet, when this transaction was suspended, by creator; or null.
+        private Map<SpringRollbackActions, Integer> unreportedSavepoints;
+
         @Override
         public void suspend() {
             suspended = true;
             // Another transaction's synchronizations take over (or none): the holders watched must be looked at again there.
             stopWatching();
+            unreportedSavepoints = null;
+            if (savepointsReported) {
+                // WHY: Spring counts a savepoint before the driver creates it and reports it afterwards. A driver or a proxy of
+                // it can run another transaction in between, which must not make resume() forget that this report is to come.
+                updateSavepointCounts((creator, created) -> {
+                    if (unreportedSavepoints == null) {
+                        unreportedSavepoints = new IdentityHashMap<>(2);
+                    }
+                    unreportedSavepoints.put(creator, created);
+                });
+            }
         }
 
         @Override
         public void resume() {
             suspended = false;
             stopWatching();
+            if (savepointsReported) {
+                // WHY: a scope without synchronizations of its own (NOT_SUPPORTED) can create savepoints that Spring reports to
+                // nobody. Counted at the next report only, they would hide which transaction created the savepoint reported.
+                updateSavepointCounts(null);
+                if (unreportedSavepoints != null) {
+                    unreportedSavepoints.forEach((creator, created) -> creator.savepointCount -= created);
+                    unreportedSavepoints = null;
+                }
+            }
         }
 
         /**
@@ -17532,8 +17841,8 @@ public final class JdbcUtil {
      * Tells the connection holders that Spring's transaction managers bind apart from those bound for mere synchronization. A
      * nested class: a method whose signature names a Spring type would make reflection over {@code JdbcUtil}
      * ({@code getDeclaredMethods()}) fail without Spring on the class path. It reads the protected
-     * {@code ConnectionHolder.isTransactionActive()} flag; Spring's jars are used on the class path or as automatic modules,
-     * whose packages are open to reflection.
+     * {@code ConnectionHolder.isTransactionActive()} flag and the private savepoint counter; Spring's jars are used on the
+     * class path or as automatic modules, whose packages are open to reflection.
      */
     private static final class SpringConnectionHolderAccess {
         private static final Method IS_TRANSACTION_ACTIVE = findIsTransactionActive();
@@ -17554,8 +17863,40 @@ public final class JdbcUtil {
             }
         }
 
+        private static final class SavepointCounterHolder {
+            // Resolved lazily, by a savepoint or a resumed transaction: a missing one is logged then, not at every class initialization.
+            private static final java.lang.reflect.Field SAVEPOINT_COUNTER = findSavepointCounter();
+
+            private static java.lang.reflect.Field findSavepointCounter() {
+                try {
+                    final java.lang.reflect.Field field = org.springframework.jdbc.datasource.ConnectionHolder.class.getDeclaredField("savepointCounter");
+                    field.setAccessible(true);
+                    return field.getType() == int.class ? field : null;
+                } catch (final ReflectiveOperationException | RuntimeException e) {
+                    logSafely(() -> logger.warn("Cannot access ConnectionHolder.savepointCounter: {}", e.toString()));
+                    return null;
+                }
+            }
+        }
+
         private SpringConnectionHolderAccess() {
             // utility class
+        }
+
+        /**
+         * Returns the number of savepoints {@code holder} has created in its transaction, those released included.
+         *
+         * @param holder the connection holder of a transaction
+         * @return the count, or {@code 0} if it can't be read
+         */
+        static int savepointCount(final org.springframework.jdbc.datasource.ConnectionHolder holder) {
+            final java.lang.reflect.Field field = SavepointCounterHolder.SAVEPOINT_COUNTER;
+
+            try {
+                return field == null ? 0 : field.getInt(holder);
+            } catch (final IllegalAccessException e) {
+                return 0;
+            }
         }
 
         private static Method findIsTransactionActive() {
@@ -18502,9 +18843,10 @@ public final class JdbcUtil {
     }
 
     /**
-     * Disable {@code Spring Transactional} integration in the current thread.
+     * Disables or re-enables {@code Spring Transactional} integration in the current thread.
      *
-     * {@code Spring Transactional} won't be used when fetching a Connection if it's disabled.
+     * <p>{@code Spring Transactional} won't be used when fetching a Connection if it's disabled. Without Spring on the class
+     * path nothing is stored: the call only logs a debug message.</p>
      *
      * @param b {@code true} to disable, {@code false} to re-enable.
      */

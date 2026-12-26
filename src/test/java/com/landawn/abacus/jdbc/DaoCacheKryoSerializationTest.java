@@ -3,6 +3,7 @@ package com.landawn.abacus.jdbc;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
@@ -314,6 +315,41 @@ class DaoCacheKryoSerializationTest extends TestBase {
         }
 
         @Test
+        void uuidValuesInsideAResultAreCopiedWithoutJavaUtilOpenedToReflection() {
+            // Kryo installs no serializer for UUID, and its field serializer needs java.util opened to reflection: every call
+            // of a method whose result held a UUID failed.
+            final java.util.UUID id = new java.util.UUID(1, 2);
+            final List<java.util.UUID> ids = cached(new ArrayList<>(List.of(id)));
+            assertSame(id, ids.get(0), "an immutable UUID is shared");
+
+            final Map<java.util.UUID, List<java.util.UUID>> byId = cached(new HashMap<>(Map.of(id, new ArrayList<>(List.of(id)))));
+            assertEquals(Map.of(id, List.of(id)), byId);
+
+            // The result of a single-value query for a UUID column.
+            assertSame(id, cached(com.landawn.abacus.util.u.Nullable.of(id)).get());
+
+            final UuidRow row = new UuidRow();
+            row.setId(id);
+            final List<UuidRow> rows = cached(new ArrayList<>(List.of(row)));
+            assertNotSame(row, rows.get(0));
+            assertEquals(id, rows.get(0).getId());
+        }
+
+        @Test
+        void callWithAUuidArgumentIsServedFromTheCache() {
+            // No key could be built for a UUID argument without java.util opened to reflection: the call was never cached.
+            final java.util.UUID id = new java.util.UUID(1, 2);
+            viewResult = new ArrayList<>(List.of(1));
+
+            try (var scope = JdbcUtil.openDaoCacheScope()) {
+                assertEquals(List.of(1), dao.getResultById(id));
+                viewResult = null;
+                assertEquals(List.of(1), dao.getResultById(new java.util.UUID(1, 2)), "served from the cache");
+                assertNull(dao.getResultById(new java.util.UUID(1, 3)), "another ID is another key");
+            }
+        }
+
+        @Test
         void synchronizedMapIsCopied() {
             final Map<String, List<Integer>> source = Collections.synchronizedMap(new HashMap<>(Map.of("a", new ArrayList<>(List.of(1)))));
             final Map<String, List<Integer>> copy = cached(source);
@@ -339,8 +375,24 @@ class DaoCacheKryoSerializationTest extends TestBase {
         }
     }
 
+    public static class UuidRow {
+        private java.util.UUID id;
+
+        public java.util.UUID getId() {
+            return id;
+        }
+
+        public void setId(final java.util.UUID id) {
+            this.id = id;
+        }
+    }
+
     public interface ViewDao extends NonUpdateCrudDao<Row, Long, ViewDao> {
         default Object getResult() {
+            return viewResult;
+        }
+
+        default Object getResultById(final java.util.UUID id) {
             return viewResult;
         }
     }

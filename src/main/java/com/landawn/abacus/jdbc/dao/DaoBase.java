@@ -208,7 +208,14 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
     /**
      * Creates a PreparedQuery for the specified SQL query string.
      * The query can be any valid SQL statement (SELECT, INSERT, UPDATE, DELETE, etc.),
-     * unless this DAO is read-only (SELECT only) or non-update (SELECT/INSERT only).
+     * unless this DAO is read-only or non-update.
+     *
+     * <p>A read-only DAO accepts only a SELECT that does not write: {@code SELECT ... INTO new_table} and a
+     * data-modifying common table expression are rejected. A non-update DAO also accepts an INSERT that only adds
+     * rows. One that can overwrite a row ({@code ON DUPLICATE KEY UPDATE}, {@code ON CONFLICT ... DO UPDATE},
+     * {@code INSERT OR REPLACE}, {@code REPLACE}, {@code MERGE}) is rejected like an UPDATE, while
+     * {@code ON CONFLICT DO NOTHING} is accepted. The same rule applies to every {@code prepare} method of this
+     * interface that takes SQL text or a {@link ParsedSql}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -220,8 +227,8 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * @param sql the SQL query string
      * @return a PreparedQuery instance for the specified query
      * @throws IllegalArgumentException if {@code sql} is {@code null} or empty
-     * @throws UnsupportedOperationException if invoked on a read-only DAO with non-SELECT SQL,
-     *                                       or on a non-update DAO with SQL other than SELECT/INSERT
+     * @throws UnsupportedOperationException if invoked on a read-only DAO with SQL other than a SELECT that only reads,
+     *                                       or on a non-update DAO with SQL other than such a SELECT or an INSERT that only adds rows
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or configuring the SQL statement fails
@@ -302,8 +309,8 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * @param sql the SQL query string
      * @return a PreparedQuery configured for large results
      * @throws IllegalArgumentException if {@code sql} is {@code null} or empty
-     * @throws UnsupportedOperationException if invoked on a read-only DAO with non-SELECT SQL,
-     *                                       or on a non-update DAO with SQL other than SELECT/INSERT
+     * @throws UnsupportedOperationException if invoked on a read-only DAO with SQL other than a SELECT that only reads,
+     *                                       or on a non-update DAO with SQL other than such a SELECT or an INSERT that only adds rows
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or configuring the SQL statement fails
@@ -380,8 +387,8 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * @throws IllegalArgumentException if {@code namedSql} is {@code null}, empty, or blank,
      *                                  mixes parameter styles, contains a malformed parameter placeholder,
      *                                  or contains positional (unnamed) parameters
-     * @throws UnsupportedOperationException if invoked on a read-only DAO with non-SELECT SQL,
-     *                                       or on a non-update DAO with SQL other than SELECT/INSERT
+     * @throws UnsupportedOperationException if invoked on a read-only DAO with SQL other than a SELECT that only reads,
+     *                                       or on a non-update DAO with SQL other than such a SELECT or an INSERT that only adds rows
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or configuring the SQL statement fails
@@ -403,8 +410,8 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * @return a NamedQuery instance
      * @throws IllegalArgumentException if {@code namedSql} is {@code null},
      *                                  or if {@code namedSql} contains positional (unnamed) parameters
-     * @throws UnsupportedOperationException if invoked on a read-only DAO with non-SELECT SQL,
-     *                                       or on a non-update DAO with SQL other than SELECT/INSERT
+     * @throws UnsupportedOperationException if invoked on a read-only DAO with SQL other than a SELECT that only reads,
+     *                                       or on a non-update DAO with SQL other than such a SELECT or an INSERT that only adds rows
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or configuring the SQL statement fails
@@ -470,8 +477,8 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * @throws IllegalArgumentException if {@code namedSql} is {@code null}, empty, or blank,
      *                                  mixes parameter styles, contains a malformed parameter placeholder,
      *                                  or contains positional (unnamed) parameters
-     * @throws UnsupportedOperationException if invoked on a read-only DAO with non-SELECT SQL,
-     *                                       or on a non-update DAO with SQL other than SELECT/INSERT
+     * @throws UnsupportedOperationException if invoked on a read-only DAO with SQL other than a SELECT that only reads,
+     *                                       or on a non-update DAO with SQL other than such a SELECT or an INSERT that only adds rows
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or configuring the SQL statement fails
@@ -494,8 +501,8 @@ public sealed interface DaoBase<T, TD extends DaoBase<T, TD>> permits ReadOps, I
      * @return a NamedQuery configured for large results
      * @throws IllegalArgumentException if {@code namedSql} is {@code null},
      *                                  or if {@code namedSql} contains positional (unnamed) parameters
-     * @throws UnsupportedOperationException if invoked on a read-only DAO with non-SELECT SQL,
-     *                                       or on a non-update DAO with SQL other than SELECT/INSERT
+     * @throws UnsupportedOperationException if invoked on a read-only DAO with SQL other than a SELECT that only reads,
+     *                                       or on a non-update DAO with SQL other than such a SELECT or an INSERT that only adds rows
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing or configuring the SQL statement fails

@@ -116,7 +116,7 @@ public enum QueryOperation {
      * List<User> getActiveUsers() throws SQLException;
      * }</pre>
      *
-     * @see AbstractQuery#list()
+     * @see AbstractQuery#list(Class)
      */
     list,
 

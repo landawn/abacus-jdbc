@@ -5091,6 +5091,38 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
         verify(ownedPartial, times(1)).free();
     }
 
+    // A Dataset exposes its columns only as ImmutableList views, so the identities a mixed extractor borrowed travel
+    // beside the Dataset: discarding the undelivered Dataset must free what it owns and nothing it was lent.
+    @Test
+    void extractData_closeFailsAfterMixedExtractor_freesOwnedHandleAndKeepsBorrowedOne() throws SQLException {
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData rsMeta = mock(ResultSetMetaData.class);
+        final Array owned = mock(Array.class);
+        final Array borrowed = mock(Array.class);
+        final SQLException closeFailure = new SQLException("close failed");
+        when(rs.getMetaData()).thenReturn(rsMeta);
+        when(rsMeta.getColumnCount()).thenReturn(2);
+        when(rsMeta.getColumnLabel(1)).thenReturn("a");
+        when(rsMeta.getColumnLabel(2)).thenReturn("b");
+        when(rs.next()).thenReturn(true, true, false);
+        final ResultSetProxy proxy = ResultSetProxy.wrap(rs, false, () -> {
+            throw closeFailure;
+        });
+        final Jdbc.MixedRowExtractor extractor = (row, out, cleanup) -> {
+            out[0] = owned;
+            out[1] = borrowed;
+            cleanup.borrowHandle(borrowed);
+            return cleanup;
+        };
+
+        assertSame(closeFailure,
+                assertThrows(SQLException.class, () -> JdbcUtil.extractData(proxy, 0, Integer.MAX_VALUE, JdbcUtil.INTERNAL_DUMMY_ROW_FILTER, extractor, true)));
+
+        // Both rows hold the same two handles: each is visited twice, the owned one is freed once.
+        verify(owned, times(1)).free();
+        verify(borrowed, never()).free();
+    }
+
     @Test
     void handleProtectionResultCaptureAndResultHandles_coverRemainingBranches() throws SQLException {
         // HandleProtection.observe: non-handle -> handle1 (activates) -> handle2 (already active).

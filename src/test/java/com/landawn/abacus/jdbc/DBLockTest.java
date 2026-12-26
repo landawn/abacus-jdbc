@@ -1367,6 +1367,98 @@ public class DBLockTest extends TestBase {
         }
     }
 
+    // The unique constraint on target is how a held lock is detected, so the duplicate-key failure of the INSERT is the
+    // ordinary outcome of contention, not a failed acquisition to report with a warning and a stack trace.
+    @Test
+    void tryLock_targetHeldByAnotherOwner_isNotReportedAsAFailure() throws Exception {
+        final JdbcDataSource database = newDatabase("held_quiet");
+
+        try (Connection keepAlive = database.getConnection();
+             DBLock lock = new DBLock(database, "held_quiet_locks")) {
+            insertForeignLock(keepAlive, "held_quiet_locks", "resource", System.currentTimeMillis() + 60_000L);
+
+            final List<org.apache.logging.log4j.core.LogEvent> events = captureDBLockLogEvents(() -> assertNull(lock.tryLock("resource", 60_000L, 0L)));
+
+            assertTrue(events.stream().noneMatch(e -> e.getLevel().isMoreSpecificThan(org.apache.logging.log4j.Level.WARN)), events::toString);
+            assertTrue(events.stream().noneMatch(e -> e.getThrown() != null), events::toString);
+            assertTrue(events.stream()
+                    .anyMatch(e -> e.getLevel() == org.apache.logging.log4j.Level.DEBUG
+                            && e.getMessage().getFormattedMessage().startsWith("DB lock was not acquired(target=resource)")),
+                    events::toString);
+        }
+    }
+
+    // PostgreSQL and SQL Server report a duplicate key without a specific exception type. SQLState 23000 covers every kind of
+    // constraint, so the vendor code decides: MySQL/MariaDB, SQL Server, Oracle, SAP HANA, Informix, Sybase, Firebird.
+    @ParameterizedTest
+    @CsvSource({ "23505, 0", "23505, 7", "23000, 1062", "23000, 1586", "23000, 2601", "23000, 2627", "23000, 1", "23000, 301", "23000, -239", "23000, -268",
+            "23000, 1022", "23000, 2615", "23000, 2626", "23000, 335544665", "23000, 335544349" })
+    void tryLock_duplicateKeyReportedBySqlStateOrVendorCode_isNotReportedAsAFailure(final String sqlState, final int vendorCode) throws Exception {
+        final LockFixture fixture = newLockFixture();
+        when(fixture.preparedStatement.executeUpdate()).thenReturn(0).thenThrow(new SQLException("duplicate key", sqlState, vendorCode));
+
+        final List<org.apache.logging.log4j.core.LogEvent> events = captureDBLockLogEvents(() -> assertNull(fixture.lock.tryLock("held", 0L)));
+
+        assertTrue(events.stream().noneMatch(e -> e.getLevel().isMoreSpecificThan(org.apache.logging.log4j.Level.WARN)), events::toString);
+        assertTrue(events.stream().noneMatch(e -> e.getThrown() != null), events::toString);
+    }
+
+    // Another constraint of a hand-made lock table rejects every acquisition; hiding that would leave the caller without a
+    // hint. H2 reports it with the same exception type as a duplicate key, and a missing foreign-key parent as 23506. MySQL
+    // (1048, 1452), SQL Server (515, 547) and Oracle (1400, 2290, 2291) also use the SQLState of a duplicate key.
+    @ParameterizedTest
+    @CsvSource(value = { "23502, 0", "23503, 0", "23506, 0", "23513, 0", "23514, 0", "23000, 1048", "23000, 1452", "23000, 515", "23000, 547", "23000, 1400",
+            "23000, 2290", "23000, 2291", "23000, 0", "NULL, 0" }, nullValues = "NULL")
+    void tryLock_insertRejectedByAnotherConstraint_isStillWarned(final String sqlState, final int vendorCode) throws Exception {
+        final LockFixture fixture = newLockFixture();
+        final SQLException rejection = new java.sql.SQLIntegrityConstraintViolationException("rejected by another constraint", sqlState, vendorCode);
+        when(fixture.preparedStatement.executeUpdate()).thenReturn(0).thenThrow(rejection);
+
+        final List<org.apache.logging.log4j.core.LogEvent> events = captureDBLockLogEvents(() -> assertNull(fixture.lock.tryLock("rejected", 0L)));
+
+        assertTrue(events.stream().anyMatch(e -> e.getLevel() == org.apache.logging.log4j.Level.WARN && e.getThrown() == rejection), events::toString);
+    }
+
+    // The outcome is explained by the last attempt: once an attempt reaches the database and finds the target held, the
+    // failure of an earlier attempt is not the reason the lock was not acquired.
+    @Test
+    void tryLock_targetHeldAfterAnEarlierFailure_isNotReportedAsAFailure() throws Exception {
+        final LockFixture fixture = newLockFixture();
+        final SQLException unavailable = new SQLException("connection reset", "08006");
+        final AtomicInteger updates = new AtomicInteger();
+        when(fixture.preparedStatement.executeUpdate()).thenAnswer(call -> {
+            final int update = updates.incrementAndGet();
+
+            if (update % 2 == 1) {
+                return 0; // the expired-row cleanup of each attempt
+            }
+
+            throw update == 2 ? unavailable : new SQLException("duplicate key", "23505");
+        });
+
+        final List<org.apache.logging.log4j.core.LogEvent> events = captureDBLockLogEvents(
+                () -> assertNull(fixture.lock.tryLock("held-later", 60_000L, 200L, 1L)));
+
+        assertTrue(updates.get() >= 4, "the held target is found on a later attempt: " + updates.get());
+        assertTrue(events.stream().anyMatch(e -> e.getThrown() == unavailable && e.getLevel() == org.apache.logging.log4j.Level.DEBUG), events::toString);
+        assertTrue(events.stream().noneMatch(e -> e.getLevel().isMoreSpecificThan(org.apache.logging.log4j.Level.WARN)), events::toString);
+    }
+
+    // A failure that says nothing about the target being held is still reported.
+    @Test
+    void tryLock_failureOtherThanAHeldTarget_isStillWarned() throws Exception {
+        final LockFixture fixture = newLockFixture();
+        final SQLException unavailable = new SQLException("connection reset", "08006");
+        when(fixture.preparedStatement.executeUpdate()).thenReturn(0).thenThrow(unavailable);
+
+        final List<org.apache.logging.log4j.core.LogEvent> events = captureDBLockLogEvents(() -> assertNull(fixture.lock.tryLock("unavailable", 0L)));
+
+        assertTrue(events.stream()
+                .anyMatch(e -> e.getLevel() == org.apache.logging.log4j.Level.WARN && e.getThrown() == unavailable
+                        && e.getMessage().getFormattedMessage().startsWith("Failed to acquire DB lock(target=unavailable)")),
+                events::toString);
+    }
+
     @Test
     public void testTryLockRejectsEmptyTarget() throws Exception {
         final LockFixture fixture = newLockFixture(0, 1);

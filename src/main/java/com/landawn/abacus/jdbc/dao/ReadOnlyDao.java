@@ -25,8 +25,14 @@ import com.landawn.abacus.annotation.Beta;
  * <p>The generated DAO accepts only {@code SELECT} statements in the raw SQL preparation methods and
  * in annotated queries.
  * Other statement kinds raise {@link UnsupportedOperationException} at DAO creation for annotated
- * queries or when the method receives the SQL argument.
+ * queries or when the method receives the SQL argument. So does a {@code SELECT} that writes (for example
+ * {@code SELECT ... INTO new_table} or a data-modifying common table expression).
  * Enforce read-only access with database permissions and a suitable transaction policy.</p>
+ *
+ * <p>A DAO interface cannot combine this interface with {@link NonUpdateDao} or {@link Dao}:
+ * {@link com.landawn.abacus.jdbc.JdbcUtil#createDao(Class, javax.sql.DataSource) JdbcUtil.createDao} rejects it with
+ * {@link IllegalArgumentException}. Only read-only and non-update DAOs support result caching with
+ * {@link com.landawn.abacus.jdbc.annotation.CacheResult @CacheResult}.</p>
  *
  * <p>This {@link Beta} interface may change in a future release.</p>
  *

@@ -101,6 +101,32 @@ public class DataTransferCopyIntegrationTest extends TestBase {
         }
     }
 
+    // The default copy setter on a second real driver: typed values, a LOB, and a row of untyped SQL NULLs in both directions.
+    @Test
+    void tableCopy_betweenHsqldbAndH2_preservesTypedValuesAndNullsInBothDirections() throws Exception {
+        final String columns = "(id INT, name VARCHAR(20), ts TIMESTAMP, d DATE, bin VARBINARY(10), amount DECIMAL(10,2), flag BOOLEAN, big BIGINT, c CLOB)";
+
+        try (Connection hsql = DriverManager.getConnection("jdbc:hsqldb:mem:transfer_copy_" + System.nanoTime() + ";shutdown=true", "SA", "");
+             Connection h2 = DriverManager.getConnection("jdbc:h2:mem:transfer_copy_" + System.nanoTime(), "sa", "");
+             Statement hsqlStmt = hsql.createStatement();
+             Statement h2Stmt = h2.createStatement()) {
+            hsqlStmt.execute("CREATE TABLE source_rows " + columns);
+            hsqlStmt.execute("CREATE TABLE returned_rows " + columns);
+            h2Stmt.execute("CREATE TABLE copied_rows " + columns);
+            hsqlStmt.execute("INSERT INTO source_rows VALUES (1, 'a', TIMESTAMP '2020-01-02 03:04:05', DATE '2020-01-02', X'0102', 1.50, TRUE, "
+                    + "9000000000, 'clob text')");
+            hsqlStmt.execute("INSERT INTO source_rows VALUES (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)");
+
+            assertEquals(2, DataTransferUtil.copyTable(hsql, "source_rows").batchSize(1).to(h2, "copied_rows"));
+            assertEquals(2, DataTransferUtil.copy(h2, hsql, "copied_rows", "returned_rows"));
+
+            final List<String> expected = List.of("1|a|2020-01-02 03:04:05.0|2020-01-02|[1, 2]|1.50|true|9000000000|clob text",
+                    "2|null|null|null|null|null|null|null|null");
+            assertEquals(expected, readTypedRows(h2Stmt, "copied_rows"));
+            assertEquals(expected, readTypedRows(hsqlStmt, "returned_rows"));
+        }
+    }
+
     @Test
     void copyingAllColumnsRejectsExactStoredCaseInsteadOfReadingTheFoldedColumn() throws Exception {
         try (Connection source = DriverManager.getConnection("jdbc:h2:mem:transfer_review_exact_source", "sa", "");
@@ -320,6 +346,21 @@ public class DataTransferCopyIntegrationTest extends TestBase {
     private static void assertUnquotable(final String identifier, final org.junit.jupiter.api.function.Executable call) {
         final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, call);
         assertTrue(failure.getMessage().contains(identifier), failure.getMessage());
+    }
+
+    private static List<String> readTypedRows(final Statement stmt, final String tableName) throws SQLException {
+        final List<String> result = new ArrayList<>();
+
+        try (ResultSet rows = stmt.executeQuery("SELECT id, name, ts, d, bin, amount, flag, big, c FROM " + tableName + " ORDER BY id")) {
+            while (rows.next()) {
+                final byte[] bin = rows.getBytes(5);
+                result.add(rows.getInt(1) + "|" + rows.getString(2) + "|" + rows.getTimestamp(3) + "|" + rows.getDate(4) + "|"
+                        + (bin == null ? null : java.util.Arrays.toString(bin)) + "|" + rows.getBigDecimal(6) + "|" + rows.getObject(7) + "|"
+                        + rows.getObject(8) + "|" + rows.getString(9));
+            }
+        }
+
+        return result;
     }
 
     private static void assertEmpty(final Statement stmt, final String tableName) throws SQLException {

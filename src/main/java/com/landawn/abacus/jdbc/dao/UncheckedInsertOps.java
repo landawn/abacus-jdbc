@@ -77,7 +77,7 @@ sealed interface UncheckedInsertOps<T, TD extends UncheckedDaoBase<T, TD>> exten
      *         or if {@code entity} has no property for a named parameter in {@code namedInsertSql}
      *         other than the reserved {@code now}, {@code sysTime} and {@code sysDate}
      * @throws UnsupportedOperationException if this is a non-update DAO (such as an {@link UncheckedNonUpdateDao}) and {@code namedInsertSql}
-     *         is not a {@code SELECT} or {@code INSERT} statement
+     *         is not a {@code SELECT} or an {@code INSERT} that only adds rows
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection, preparing, binding, or executing the statement
      * @see <a href="Dao.html#save(java.lang.String,java.lang.Object)">Example for Dao.save</a>
      */
@@ -206,7 +206,7 @@ sealed interface UncheckedInsertOps<T, TD extends UncheckedDaoBase<T, TD>> exten
      *         {@code namedInsertSql} other than the reserved {@code now}, {@code sysTime} and {@code sysDate},
      *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws UnsupportedOperationException if this is a non-update DAO (such as an {@link UncheckedNonUpdateDao}) and {@code namedInsertSql}
-     *         is not a {@code SELECT} or {@code INSERT} statement (also when {@code entities} is {@code null} or empty)
+     *         is not a {@code SELECT} or an {@code INSERT} that only adds rows (also when {@code entities} is {@code null} or empty)
      * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
      *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if the DAO cannot
      *         determine transaction ownership or join the required Spring transaction (which requires a
@@ -241,7 +241,7 @@ sealed interface UncheckedInsertOps<T, TD extends UncheckedDaoBase<T, TD>> exten
      *         {@code namedInsertSql} other than the reserved {@code now}, {@code sysTime} and {@code sysDate},
      *         or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws UnsupportedOperationException if this is a non-update DAO (such as an {@link UncheckedNonUpdateDao}) and {@code namedInsertSql}
-     *         is not a {@code SELECT} or {@code INSERT} statement (also when {@code entities} is {@code null} or empty)
+     *         is not a {@code SELECT} or an {@code INSERT} that only adds rows (also when {@code entities} is {@code null} or empty)
      * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
      *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if the DAO cannot
      *         determine transaction ownership or join the required Spring transaction (which requires a

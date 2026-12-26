@@ -100,7 +100,7 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      *                                  or if {@code entity} has no property for a named parameter in {@code namedInsertSql}
      *                                  other than the reserved {@code now}, {@code sysTime} and {@code sysDate}
      * @throws UnsupportedOperationException if this is a non-update DAO (such as a {@link NonUpdateDao}) and {@code namedInsertSql}
-     *         is not a {@code SELECT} or {@code INSERT} statement
+     *         is not a {@code SELECT} or an {@code INSERT} that only adds rows
      * @throws UncheckedSQLException if direct (non-Spring) acquisition of a required database connection fails.
      *         Spring acquisition failures instead propagate as {@code CannotGetJdbcConnectionException}.
      * @throws SQLException if preparing, binding, or executing an INSERT statement fails
@@ -249,7 +249,7 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      *                                  {@code namedInsertSql} other than the reserved {@code now}, {@code sysTime} and {@code sysDate},
      *                                  or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws UnsupportedOperationException if this is a non-update DAO (such as a {@link NonUpdateDao}) and {@code namedInsertSql}
-     *         is not a {@code SELECT} or {@code INSERT} statement (also when {@code entities} is {@code null} or empty)
+     *         is not a {@code SELECT} or an {@code INSERT} that only adds rows (also when {@code entities} is {@code null} or empty)
      * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
      *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if the DAO cannot
      *         determine transaction ownership or join the required Spring transaction (which requires a
@@ -287,7 +287,7 @@ sealed interface InsertOps<T, TD extends DaoBase<T, TD>> extends DaoBase<T, TD> 
      *                                  {@code namedInsertSql} other than the reserved {@code now}, {@code sysTime} and {@code sysDate},
      *                                  or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws UnsupportedOperationException if this is a non-update DAO (such as a {@link NonUpdateDao}) and {@code namedInsertSql}
-     *         is not a {@code SELECT} or {@code INSERT} statement (also when {@code entities} is {@code null} or empty)
+     *         is not a {@code SELECT} or an {@code INSERT} that only adds rows (also when {@code entities} is {@code null} or empty)
      * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
      *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if the DAO cannot
      *         determine transaction ownership or join the required Spring transaction (which requires a

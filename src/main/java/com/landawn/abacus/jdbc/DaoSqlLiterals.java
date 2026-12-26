@@ -34,10 +34,10 @@ final class DaoSqlLiterals {
     /**
      * Where the scanned text is rendered. {@code COLUMN} and {@code UPPER_COLUMN} are projections whose prefixes follow the
      * builder's lower- or upper-case naming policy; {@code TABLE} is a table or join entity; {@code PREDICATE} and
-     * {@code NAMED_FRAGMENT} are condition text.
+     * {@code NAMED_FRAGMENT} are condition text; {@code RAW_QUERY} is a subquery the builder embeds verbatim.
      */
     enum LiteralContext {
-        COLUMN, UPPER_COLUMN, TABLE, PREDICATE, NAMED_FRAGMENT;
+        COLUMN, UPPER_COLUMN, TABLE, PREDICATE, NAMED_FRAGMENT, RAW_QUERY;
 
         /** Returns {@code true} for a name or projection, where comments are not skipped between string segments. */
         boolean isIdentifierOrProjection() {

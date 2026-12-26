@@ -261,8 +261,14 @@ import com.landawn.abacus.util.Throwables;
  * that field, so exported CSV can be imported again. SQL {@code NULL} is written as the unquoted text
  * {@code null}, which the default parser reads back as the string {@code "null"}. Values are formatted by the {@link Type} of
  * their runtime class: a {@code java.sql.Date}, {@code Time} or {@code Timestamp} is written as an ISO-8601 instant in
- * UTC (for example {@code 2020-01-02T11:04:05.000Z}), so parse it as such when importing. A custom parser installed through {@link CsvUtil}
- * receives one physical line at a time. A byte-order mark ({@code U+FEFF}) at the start of the header is ignored.
+ * UTC (for example {@code 2020-01-02T11:04:05.000Z}), so parse it as such when importing; a {@code byte[]} (a binary or
+ * {@code BLOB} column) is written as the list of its byte values (for example {@code [1, 2]}). On every platform the header
+ * is followed by a line feed and data rows are separated by one; the last row is not followed by one.
+ * A custom parser installed through {@link CsvUtil} receives one physical line at a time. A byte-order mark
+ * ({@code U+FEFF}) at the start of the header is ignored.
+ * An empty line is not skipped. As the first line it is the header (one column with the default parser); later it is a
+ * data row, with the default parser one whose first field is the empty string and whose other fields are {@code null}.
+ * The line terminator that ends the last record adds no row.
  * Import consumes the reader through end of input. The {@link CsvRecordReader} reads ahead in blocks, so after
  * a failure the reader may be positioned beyond the record that failed.</p>
  *
@@ -452,7 +458,7 @@ public final class DataTransferUtil {
      * <p>The insert SQL can be generated using:</p>
      * <pre>{@code
      * List<String> columnNameList = new ArrayList<>(dataset.columnNames());
-     * String sql = PSC.insert(columnNameList).into(tableName).build().query();
+     * String sql = Dsl.PSC.insert(columnNameList).into(tableName).build().query();
      * }</pre>
      *
      * @param dataset the Dataset containing the data to be imported
@@ -489,7 +495,7 @@ public final class DataTransferUtil {
      * <p>The insert SQL can be generated using:</p>
      * <pre>{@code
      * List<String> columnNameList = new ArrayList<>(dataset.columnNames());
-     * String sql = PSC.insert(columnNameList).into(tableName).build().query();
+     * String sql = Dsl.PSC.insert(columnNameList).into(tableName).build().query();
      * }</pre>
      *
      * @param dataset the Dataset containing the data to be imported
@@ -519,7 +525,7 @@ public final class DataTransferUtil {
      * <p>The insert SQL can be generated using:</p>
      * <pre>{@code
      * List<String> columnNameList = new ArrayList<>(columnNames);
-     * String sql = PSC.insert(columnNameList).into(tableName).build().query();
+     * String sql = Dsl.PSC.insert(columnNameList).into(tableName).build().query();
      * }</pre>
      *
      * @param dataset the Dataset containing the data to be imported
@@ -552,7 +558,7 @@ public final class DataTransferUtil {
      * <p>The insert SQL can be generated using:</p>
      * <pre>{@code
      * List<String> columnNameList = new ArrayList<>(columnNames);
-     * String sql = PSC.insert(columnNameList).into(tableName).build().query();
+     * String sql = Dsl.PSC.insert(columnNameList).into(tableName).build().query();
      * }</pre>
      *
      * @param dataset the Dataset containing the data to be imported
@@ -592,7 +598,7 @@ public final class DataTransferUtil {
      * <p>The insert SQL can be generated using:</p>
      * <pre>{@code
      * List<String> columnNameList = new ArrayList<>(columnNames);
-     * String sql = PSC.insert(columnNameList).into(tableName).build().query();
+     * String sql = Dsl.PSC.insert(columnNameList).into(tableName).build().query();
      * }</pre>
      *
      * @param dataset the Dataset containing the data to be imported
@@ -644,7 +650,7 @@ public final class DataTransferUtil {
      * <p>The insert SQL can be generated using:</p>
      * <pre>{@code
      * List<String> columnNameList = new ArrayList<>(dataset.columnNames());
-     * String sql = PSC.insert(columnNameList).into(tableName).build().query();
+     * String sql = Dsl.PSC.insert(columnNameList).into(tableName).build().query();
      * }</pre>
      *
      * @param dataset the Dataset containing the data to be imported
@@ -682,7 +688,7 @@ public final class DataTransferUtil {
      * <p>The insert SQL can be generated using:</p>
      * <pre>{@code
      * List<String> columnNameList = new ArrayList<>(dataset.columnNames());
-     * String sql = PSC.insert(columnNameList).into(tableName).build().query();
+     * String sql = Dsl.PSC.insert(columnNameList).into(tableName).build().query();
      * }</pre>
      *
      * @param dataset the Dataset containing the data to be imported
@@ -727,7 +733,7 @@ public final class DataTransferUtil {
      * <p>The insert SQL can be generated using:</p>
      * <pre>{@code
      * List<String> columnNameList = new ArrayList<>(dataset.columnNames());
-     * String sql = PSC.insert(columnNameList).into(tableName).build().query();
+     * String sql = Dsl.PSC.insert(columnNameList).into(tableName).build().query();
      * }</pre>
      *
      * @param dataset the Dataset containing the data to be imported
@@ -919,7 +925,7 @@ public final class DataTransferUtil {
      * <p>The insert SQL can be generated using:</p>
      * <pre>{@code
      * List<String> columnNameList = new ArrayList<>(columnNames);
-     * String sql = PSC.insert(columnNameList).into(tableName).build().query();
+     * String sql = Dsl.PSC.insert(columnNameList).into(tableName).build().query();
      * }</pre>
      *
      * @param dataset the Dataset containing the data to be imported
@@ -952,7 +958,7 @@ public final class DataTransferUtil {
      * <p>The insert SQL can be generated using:</p>
      * <pre>{@code
      * List<String> columnNameList = new ArrayList<>(columns);
-     * String sql = PSC.insert(columnNameList).into(tableName).build().query();
+     * String sql = Dsl.PSC.insert(columnNameList).into(tableName).build().query();
      * }</pre>
      *
      * @param dataset the Dataset containing the data to be imported
@@ -992,7 +998,7 @@ public final class DataTransferUtil {
      * <p>The insert SQL can be generated using:</p>
      * <pre>{@code
      * List<String> columnNameList = new ArrayList<>(columns);
-     * String sql = PSC.insert(columnNameList).into(tableName).build().query();
+     * String sql = Dsl.PSC.insert(columnNameList).into(tableName).build().query();
      * }</pre>
      *
      * @param dataset the Dataset containing the data to be imported
@@ -1261,7 +1267,7 @@ public final class DataTransferUtil {
      * <p>The insert SQL can be generated using:</p>
      * <pre>{@code
      * List<String> columnNameList = new ArrayList<>(dataset.columnNames());
-     * String sql = PSC.insert(columnNameList).into(tableName).build().query();
+     * String sql = Dsl.PSC.insert(columnNameList).into(tableName).build().query();
      * }</pre>
      *
      * @param dataset the Dataset containing the data to be imported
@@ -5246,6 +5252,7 @@ public final class DataTransferUtil {
             final RowOptions<T> options = validateConfiguration();
             N.checkArgNotNull(targetDataSource, cs.targetDataSource);
             N.checkArgNotBlank(insertSql, cs.insertSql);
+            checkFileSource();
 
             if (file != null) {
                 // Open the file first so an unreadable file does not borrow a connection.
@@ -5277,6 +5284,7 @@ public final class DataTransferUtil {
             final RowOptions<T> options = validateConfiguration();
             N.checkArgNotNull(conn, cs.conn);
             N.checkArgNotBlank(insertSql, cs.insertSql);
+            checkFileSource();
 
             if (file != null) {
                 return importCsvFile(file, r -> JdbcFailures.useAndClose(JdbcUtil.prepareStatement(conn, insertSql), stmt -> importRows(r, stmt, options)));
@@ -5309,6 +5317,7 @@ public final class DataTransferUtil {
                 throws IllegalStateException, IllegalArgumentException, SQLException, UncheckedIOException, ParsingException {
             final RowOptions<T> options = validateConfiguration();
             N.checkArgNotNull(stmt, cs.stmt);
+            checkFileSource();
 
             return file == null ? importRows(reader, stmt, options) : importCsvFile(file, r -> importRows(r, stmt, options));
         }
@@ -5329,9 +5338,16 @@ public final class DataTransferUtil {
             N.checkArgument(batchSize > 0 && batchIntervalInMillis >= 0,
                     "'batchSize'=%s must be greater than 0 and 'batchIntervalInMillis'=%s can't be negative", batchSize, batchIntervalInMillis);
 
-            final RowOptions<T> options = new RowOptions<>(filter, batchSize, batchIntervalInMillis, parameterSetter);
+            return new RowOptions<>(filter, batchSize, batchIntervalInMillis, parameterSetter);
+        }
+
+        /**
+         * Rejects a directory as the CSV file. This is the only check that reads the file system (through an overridable
+         * {@link File} method), so it runs last: after the options have been captured and the target arguments checked, as
+         * in the positional {@code importCsv(File, ...)} overloads.
+         */
+        private void checkFileSource() {
             N.checkArgument(file == null || !file.isDirectory(), "'file' must not be a directory: %s", file);
-            return options;
         }
 
         private long importRows(final Reader csvReader, final PreparedStatement stmt, final RowOptions<T> options) throws SQLException {

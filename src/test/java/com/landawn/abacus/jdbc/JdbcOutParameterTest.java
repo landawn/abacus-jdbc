@@ -2,9 +2,12 @@ package com.landawn.abacus.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.when;
 
+import java.sql.SQLException;
 import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -39,6 +42,31 @@ class JdbcOutParameterTest extends JdbcTestSupport {
         Jdbc.OutParam p = assertDoesNotThrow(() -> Jdbc.OutParam.of(1, java.sql.Types.INTEGER));
         assertEquals(1, p.parameterIndex());
         assertEquals(java.sql.Types.INTEGER, p.sqlType());
+    }
+
+    // A descriptor from a factory and the one CallableQuery records for the same registration are the same registration:
+    // result.getOutParams() can be compared with, or searched for, OutParam.of(...).
+    @Test
+    public void of_indexOrName_equalsDescriptorRecordedByCallableQuery() throws SQLException {
+        when(mockCallableStatement.execute()).thenReturn(false);
+        when(mockCallableStatement.getUpdateCount()).thenReturn(-1);
+
+        try (CallableQuery indexed = new CallableQuery(mockCallableStatement).closeAfterExecution(false)) {
+            final Jdbc.OutParamResult result = indexed.registerOutParameter(2, Types.INTEGER).executeAndGetOutParameters();
+
+            assertEquals(List.of(Jdbc.OutParam.of(2, Types.INTEGER)), result.getOutParams());
+        }
+
+        try (CallableQuery named = new CallableQuery(mockCallableStatement).closeAfterExecution(false)) {
+            final Jdbc.OutParamResult result = named.registerOutParameter("status", Types.VARCHAR).executeAndGetOutParameters();
+
+            assertEquals(List.of(Jdbc.OutParam.of("status", Types.VARCHAR)), result.getOutParams());
+        }
+
+        // A scale or a type name is part of the registration, so those descriptors stay different.
+        assertNotEquals(new Jdbc.OutParam(2, null, Types.INTEGER, null, 0), Jdbc.OutParam.of(2, Types.INTEGER));
+        assertEquals(new Jdbc.OutParam(2, null, Types.INTEGER, null, -1), Jdbc.OutParam.of(2, Types.INTEGER));
+        assertEquals(new Jdbc.OutParam(-1, "status", Types.VARCHAR, null, -1), Jdbc.OutParam.of("status", Types.VARCHAR));
     }
 
     @Test

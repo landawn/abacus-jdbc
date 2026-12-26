@@ -88,6 +88,7 @@ import com.landawn.abacus.jdbc.annotation.SqlFragment;
 import com.landawn.abacus.jdbc.annotation.SqlFragmentList;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.condition.Condition;
+import com.landawn.abacus.query.condition.Criteria;
 import com.landawn.abacus.type.TypeFactory;
 import com.landawn.abacus.util.Beans;
 import com.landawn.abacus.util.EntityId;
@@ -2172,6 +2173,180 @@ public class CrudReadOpsTest extends TestBase {
         }
 
         @Test
+        public void failedNullableScalarDelivery_releasesTheHandleOfClassReads() throws SQLException {
+            final List<AtomicInteger> frees = new ArrayList<>();
+            final RejectValueReadDao dao = JdbcUtil.createDao(RejectValueReadDao.class, singleBlobSource(frees));
+            assertThrows(IllegalStateException.class, () -> dao.queryForSingleValue("payload", Filters.eq("id", "abc"), Blob.class));
+            assertThrows(IllegalStateException.class, () -> dao.queryForUniqueValue("payload", Filters.eq("id", "abc"), Blob.class));
+            assertThrows(IllegalStateException.class, () -> dao.queryForSingleValue("payload", "abc", Blob.class));
+            assertThrows(IllegalStateException.class, () -> dao.queryForUniqueValue("payload", "abc", Blob.class));
+            assertEquals(List.of(1, 1, 1, 1), frees.stream().map(AtomicInteger::get).toList());
+        }
+
+        @Test
+        public void builtInDatasetQuery_withLocatorCells_bypassesBothResultCaches() throws SQLException {
+            final List<AtomicInteger> frees = new ArrayList<>();
+            final DataSource ds = singleBlobSource(frees);
+            final Condition cond = Filters.eq("id", "abc");
+
+            // A cached Dataset would hand the first caller's locator (which it may have freed) to the next one.
+            final CachedBlobQueryDao cached = JdbcUtil.createDao(CachedBlobQueryDao.class, ds);
+            final Blob first = (Blob) cached.query(cond).getColumn("payload").get(0);
+            first.free();
+            final Blob second = (Blob) cached.query(cond).getColumn("payload").get(0);
+            assertNotSame(first, second);
+            second.free();
+
+            // The copy made for the scope's cache fails on a JDBC handle: the query itself used to fail.
+            final BlobLocatorDao scoped = JdbcUtil.createDao(BlobLocatorDao.class, ds);
+            try (var scope = JdbcUtil.openDaoCacheScope()) {
+                final Blob a = (Blob) scoped.query(cond).getColumn("payload").get(0);
+                a.free();
+                final Blob b = (Blob) scoped.query(List.of("id", "payload"), cond).getColumn("payload").get(0);
+                b.free();
+                final Blob c = (Blob) scoped.query(cond).getColumn("payload").get(0);
+                assertNotSame(a, c);
+                c.free();
+            }
+            assertEquals(List.of(1, 1, 1, 1, 1), frees.stream().map(AtomicInteger::get).toList());
+        }
+
+        // A cell holding a collection must not cost a Dataset its place in the cache: it was read for a property that can hold
+        // no JDBC handle, so it conceals none.
+        @Test
+        public void builtInDatasetQuery_withCollectionCellsAndNoHandleProperty_isServedFromTheScopeCache() throws SQLException {
+            final JdbcDataSource ds = new JdbcDataSource();
+            ds.setURL("jdbc:h2:mem:tagged_row_" + UUID.randomUUID());
+            final TaggedRowDao dao = JdbcUtil.createDao(TaggedRowDao.class, ds);
+
+            try (Connection conn = ds.getConnection();
+                 Statement stmt = conn.createStatement();
+                 var scope = JdbcUtil.openDaoCacheScope()) {
+                stmt.execute("CREATE TABLE tagged_row (id VARCHAR(32), tags VARCHAR(64))");
+                stmt.execute("INSERT INTO tagged_row VALUES ('abc', '[\"a\", \"b\"]')");
+
+                assertEquals(List.of("a", "b"), dao.query(Filters.eq("id", "abc")).getColumn("tags").get(0));
+                stmt.execute("DELETE FROM tagged_row");
+                assertEquals(List.of("a", "b"), dao.query(Filters.eq("id", "abc")).getColumn("tags").get(0));
+            }
+        }
+
+        // As above, although another property of the entity class can hold a handle: a Blob that is null or not selected, or an
+        // Object with a plain value.
+        @Test
+        public void builtInDatasetQuery_withCollectionCellsBesideAHandleProperty_isServedFromTheScopeCache() throws SQLException {
+            final JdbcDataSource ds = new JdbcDataSource();
+            ds.setURL("jdbc:h2:mem:tagged_blob_row_" + UUID.randomUUID());
+            final TaggedBlobRowDao dao = JdbcUtil.createDao(TaggedBlobRowDao.class, ds);
+            final Condition cond = Filters.eq("id", "abc");
+
+            try (Connection conn = ds.getConnection();
+                 Statement stmt = conn.createStatement();
+                 var scope = JdbcUtil.openDaoCacheScope()) {
+                stmt.execute("CREATE TABLE tagged_blob_row (id VARCHAR(32), tags VARCHAR(64), extra INT, payload BLOB)");
+                stmt.execute("INSERT INTO tagged_blob_row VALUES ('abc', '[\"a\", \"b\"]', 7, NULL)");
+
+                assertEquals(List.of("a", "b"), dao.query(cond).getColumn("tags").get(0));
+                assertEquals(List.of("a", "b"), dao.query(List.of("id", "tags"), cond).getColumn("tags").get(0));
+                stmt.execute("DELETE FROM tagged_blob_row");
+                assertEquals(List.of("a", "b"), dao.query(cond).getColumn("tags").get(0));
+                assertEquals(List.of("a", "b"), dao.query(List.of("id", "tags"), cond).getColumn("tags").get(0));
+            }
+        }
+
+        // No property of the entity class can hold a handle, but it types only the columns mapped to one. The caller can select
+        // others, which are read as the driver returns them.
+        @Test
+        public void builtInDatasetQuery_withAnUnmappedColumn_isCachedOnlyWithoutAHandle() throws SQLException {
+            final JdbcDataSource ds = new JdbcDataSource();
+            ds.setURL("jdbc:h2:mem:tagged_codes_" + UUID.randomUUID());
+            final TaggedRowDao dao = JdbcUtil.createDao(TaggedRowDao.class, ds);
+            final Condition cond = Filters.eq("id", "abc");
+
+            try (Connection conn = ds.getConnection();
+                 Statement stmt = conn.createStatement();
+                 var scope = JdbcUtil.openDaoCacheScope()) {
+                stmt.execute("CREATE TABLE tagged_row (id VARCHAR(32), tags VARCHAR(64), codes INT ARRAY, note VARCHAR(32))");
+                stmt.execute("INSERT INTO tagged_row VALUES ('abc', '[\"a\", \"b\"]', ARRAY[1, 2], 'first')");
+
+                final java.sql.Array first = (java.sql.Array) dao.query(List.of("id", "codes"), cond).getColumn(1).get(0);
+                final java.sql.Array second = (java.sql.Array) dao.query(List.of("id", "codes"), cond).getColumn(1).get(0);
+                assertNotSame(first, second);
+                first.free();
+                second.free();
+
+                assertEquals("first", dao.query(List.of("id", "note"), cond).getColumn(1).get(0));
+                assertEquals(List.of("a", "b"), dao.query(List.of("id", "tags"), cond).getColumn("tags").get(0));
+                stmt.execute("DELETE FROM tagged_row");
+                assertEquals("first", dao.query(List.of("id", "note"), cond).getColumn(1).get(0));
+                assertEquals(List.of("a", "b"), dao.query(List.of("id", "tags"), cond).getColumn("tags").get(0));
+            }
+        }
+
+        // A label with the path of a joined bean's property is typed by that property, although the entity class has none of
+        // that name: its containers conceal no handle, but it can be one itself.
+        @Test
+        public void builtInDatasetQuery_withAColumnOfAJoinedBean_isCachedOnlyWithoutAHandle() throws SQLException {
+            final JdbcDataSource ds = new JdbcDataSource();
+            ds.setURL("jdbc:h2:mem:tagged_part_" + UUID.randomUUID());
+            final PartOwnerDao dao = JdbcUtil.createDao(PartOwnerDao.class, ds);
+            final Condition cond = Criteria.builder()
+                    .join("part", Filters.expr("part.owner_id = part_owner.id"))
+                    .where(Filters.eq("part_owner.id", "abc"))
+                    .build();
+            final List<String> tags = List.of("id", "part.tags");
+            final List<String> photo = List.of("id", "part.photo");
+
+            try (Connection conn = ds.getConnection();
+                 Statement stmt = conn.createStatement();
+                 var scope = JdbcUtil.openDaoCacheScope()) {
+                stmt.execute("CREATE TABLE part_owner (id VARCHAR(32))");
+                stmt.execute("CREATE TABLE part (owner_id VARCHAR(32), tags VARCHAR(64), photo BLOB)");
+                stmt.execute("INSERT INTO part_owner VALUES ('abc')");
+                stmt.execute("INSERT INTO part VALUES ('abc', '[\"a\", \"b\"]', X'01')");
+
+                final Object first = dao.query(photo, cond).getColumn("part.photo").get(0);
+                assertTrue(first instanceof Blob);
+                assertNotSame(first, dao.query(photo, cond).getColumn("part.photo").get(0));
+
+                assertEquals(List.of("a", "b"), dao.query(tags, cond).getColumn("part.tags").get(0));
+                stmt.execute("DELETE FROM part_owner");
+                assertEquals(List.of("a", "b"), dao.query(tags, cond).getColumn("part.tags").get(0));
+            }
+        }
+
+        // The target class names the container, which the library builds from the column's text.
+        @Test
+        public void nullableScalarRead_ofACollectionClass_isServedFromTheScopeCache() throws SQLException {
+            final JdbcDataSource ds = new JdbcDataSource();
+            ds.setURL("jdbc:h2:mem:tagged_value_" + UUID.randomUUID());
+            final TaggedRowDao dao = JdbcUtil.createDao(TaggedRowDao.class, ds);
+            final Condition cond = Filters.eq("id", "abc");
+
+            try (Connection conn = ds.getConnection();
+                 Statement stmt = conn.createStatement();
+                 var scope = JdbcUtil.openDaoCacheScope()) {
+                stmt.execute("CREATE TABLE tagged_row (id VARCHAR(32), tags VARCHAR(64))");
+                stmt.execute("INSERT INTO tagged_row VALUES ('abc', '[\"a\", \"b\"]')");
+
+                assertEquals(List.of("a", "b"), dao.queryForSingleValue("tags", cond, List.class).orElseNull());
+                assertEquals(List.of("a", "b"), dao.queryForUniqueValue("tags", cond, List.class).orElseNull());
+                stmt.execute("DELETE FROM tagged_row");
+                assertEquals(List.of("a", "b"), dao.queryForSingleValue("tags", cond, List.class).orElseNull());
+                assertEquals(List.of("a", "b"), dao.queryForUniqueValue("tags", cond, List.class).orElseNull());
+            }
+        }
+
+        @Test
+        public void failedBuiltInDatasetDelivery_releasesTheHandlesOfItsCells() throws SQLException {
+            final List<AtomicInteger> frees = new ArrayList<>();
+            final RejectValueReadDao dao = JdbcUtil.createDao(RejectValueReadDao.class, singleBlobSource(frees));
+            assertThrows(IllegalStateException.class, () -> dao.query(Filters.eq("id", "abc")));
+            assertThrows(IllegalStateException.class, () -> dao.query(List.of("payload"), Filters.eq("id", "abc")));
+            assertEquals(List.of(1, 1), frees.stream().map(AtomicInteger::get).toList());
+        }
+
+        @Test
         public void failedInnerAndOuterBatchDeliveryReleaseMappedLocatorsOnce() throws SQLException {
             final List<AtomicInteger> frees = new ArrayList<>();
             final DataSource ds = singleBlobSource(frees);
@@ -4243,8 +4418,46 @@ public class CrudReadOpsTest extends TestBase {
     public interface BlobLocatorDao extends CrudDao<BlobLocatorRow, String, BlobLocatorDao> {
     }
 
+    public static class TaggedRow {
+        @Id
+        public String id;
+        public List<String> tags;
+    }
+
+    public interface TaggedRowDao extends CrudDao<TaggedRow, String, TaggedRowDao> {
+    }
+
+    public static class Part {
+        public List<String> tags;
+        public Blob photo;
+    }
+
+    public static class PartOwner {
+        @Id
+        public String id;
+        public Part part;
+    }
+
+    public interface PartOwnerDao extends CrudDao<PartOwner, String, PartOwnerDao> {
+    }
+
+    public static class TaggedBlobRow {
+        @Id
+        public String id;
+        public List<String> tags;
+        public Object extra;
+        public Blob payload;
+    }
+
+    public interface TaggedBlobRowDao extends CrudDao<TaggedBlobRow, String, TaggedBlobRowDao> {
+    }
+
     @CacheResult(filter = "batchGet")
     public interface CachedBlobDao extends NonUpdateCrudDao<BlobLocatorRow, String, CachedBlobDao> {
+    }
+
+    @CacheResult(filter = "query")
+    public interface CachedBlobQueryDao extends NonUpdateCrudDao<BlobLocatorRow, String, CachedBlobQueryDao> {
     }
 
     public static class RejectDelivery implements Jdbc.Handler<DaoBase<?, ?>> {
@@ -4262,6 +4475,10 @@ public class CrudReadOpsTest extends TestBase {
 
     @Handler(impl = RejectDelivery.class, filter = { "list", "getOrNull", "queryForSingleNonNull", "queryForUniqueNonNull" })
     public interface RejectReadDao extends CrudDao<BlobLocatorRow, String, RejectReadDao> {
+    }
+
+    @Handler(impl = RejectDelivery.class, filter = { "queryForSingleValue", "queryForUniqueValue", "query" })
+    public interface RejectValueReadDao extends CrudDao<BlobLocatorRow, String, RejectValueReadDao> {
     }
 
     @Handler(impl = RejectDelivery.class, filter = "batchGet", externalCallsOnly = true)

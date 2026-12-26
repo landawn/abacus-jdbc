@@ -53,7 +53,9 @@ import com.landawn.abacus.util.RegExUtil;
  * {@link com.landawn.abacus.util.stream.Stream} return type triggers lazy streaming while a
  * {@link com.landawn.abacus.util.u.Optional} return type normally triggers "find first" semantics.
  * Method-name prefixes such as {@code findOnlyOne}, {@code selectOnlyOne}, and {@code queryForUnique}
- * instead require at most one result and reject duplicates. Either way, an {@code Optional} result is empty only when
+ * instead require at most one result and reject duplicates ({@link #op()} lists the name prefixes that
+ * {@code DEFAULT} recognizes, including those that make a {@code Collection}-returning method read a single row).
+ * Either way, an {@code Optional} result is empty only when
  * no row is found: a found row whose mapped value is {@code null} (a SQL {@code NULL} read as the scalar of, for
  * example, an {@code Optional<Integer>}) fails the call with {@code NullPointerException}. Declare
  * {@link com.landawn.abacus.util.u.Nullable Nullable} to receive such a value.</p>
@@ -386,6 +388,27 @@ public @interface Query {
      *   <li>{@link QueryOperation#largeUpdate} - For updates affecting potentially more than {@code Integer.MAX_VALUE} rows</li>
      * </ul>
      *
+     * <p><b>Method names and {@code DEFAULT}.</b> For a {@code SELECT} left at {@code DEFAULT}, the method name takes part
+     * in the choice. A prefix counts only when an upper-case letter follows it or it is the whole name ({@code getNames}
+     * starts with {@code get}; {@code getnames} does not):</p>
+     * <ul>
+     *   <li>A {@code boolean}/{@code Boolean} method whose name starts with {@code exists} or {@code exist} tests whether a
+     *       row exists, and one whose name starts with {@code notExists} or {@code notExist} whether none does. Other names
+     *       read the first column of the first row.</li>
+     *   <li>A {@code Collection} or {@code Iterable} return type receives all rows, one element per row, <em>unless</em>
+     *       the name starts with {@code get}, {@code findFirst}, {@code findOne}, {@code findOnlyOne}, {@code selectFirst},
+     *       {@code selectOne}, {@code selectOnlyOne}, {@code exist}, {@code notExist}, {@code has} or {@code is}. Such a
+     *       method reads a single row: a {@code List} (or {@code Iterable}) receives the column values of that row, and
+     *       another collection type is converted from its first column. The declared element type is not applied, so
+     *       {@code List<User> getUsers()} returns the column values of the first row, not users. Choose another name (for
+     *       example {@code listUsers} or {@code findUsers}) or declare {@code op = QueryOperation.list} to read all rows.
+     *       {@link MappedByKey @MappedByKey} and {@link MergedById @MergedById} methods always read all rows.</li>
+     *   <li>A single-row result (a bean, record, {@code Map}, array, scalar or optional, or the single-row collection
+     *       above) is read from the first row. A name starting with {@code findOnlyOne}, {@code selectOnlyOne} or
+     *       {@code queryForUnique} instead throws {@code DuplicateResultException} when the statement returns a second
+     *       row.</li>
+     * </ul>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Existence check
@@ -616,7 +639,9 @@ public @interface Query {
      *       as one value unless expanded explicitly with {@link BindList}</li>
      *   <li>A sole, unannotated {@code Map}, bean, record, or {@link com.landawn.abacus.util.EntityId}
      *       supplies named-parameter values from its entries or properties rather than being bound as a
-     *       single value</li>
+     *       single value. With positional {@code ?} SQL it has no names to supply, so DAO initialization fails
+     *       with {@code UnsupportedOperationException} (except for a {@code Map} on a stored-procedure call;
+     *       see {@link #procedure()})</li>
      *   <li>For batch operations, the outer collection supplies the rows to process</li>
      * </ul>
      *

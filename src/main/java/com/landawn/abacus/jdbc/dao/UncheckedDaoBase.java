@@ -48,8 +48,8 @@ public sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> 
      * {@inheritDoc}
      *
      * @throws IllegalArgumentException if {@code sql} is {@code null} or empty
-     * @throws UnsupportedOperationException if invoked on a read-only DAO with non-SELECT SQL,
-     *                                       or on a non-update DAO with SQL other than SELECT/INSERT
+     * @throws UnsupportedOperationException if invoked on a read-only DAO with SQL other than a SELECT that only reads,
+     *                                       or on a non-update DAO with SQL other than such a SELECT or an INSERT that only adds rows
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection or preparing or configuring the statement
      */
     @Override
@@ -95,8 +95,8 @@ public sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> 
      * {@inheritDoc}
      *
      * @throws IllegalArgumentException if {@code sql} is {@code null} or empty
-     * @throws UnsupportedOperationException if invoked on a read-only DAO with non-SELECT SQL,
-     *                                       or on a non-update DAO with SQL other than SELECT/INSERT
+     * @throws UnsupportedOperationException if invoked on a read-only DAO with SQL other than a SELECT that only reads,
+     *                                       or on a non-update DAO with SQL other than such a SELECT or an INSERT that only adds rows
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection or preparing or configuring the statement
      */
     @Override
@@ -140,8 +140,8 @@ public sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> 
      * @throws IllegalArgumentException if {@code namedSql} is {@code null}, empty, or blank,
      *                                  mixes parameter styles, contains a malformed parameter placeholder,
      *                                  or contains positional (unnamed) parameters
-     * @throws UnsupportedOperationException if invoked on a read-only DAO with non-SELECT SQL,
-     *                                       or on a non-update DAO with SQL other than SELECT/INSERT
+     * @throws UnsupportedOperationException if invoked on a read-only DAO with SQL other than a SELECT that only reads,
+     *                                       or on a non-update DAO with SQL other than such a SELECT or an INSERT that only adds rows
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection or preparing or configuring the statement
      */
     @Override
@@ -156,8 +156,8 @@ public sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> 
      *
      * @throws IllegalArgumentException if {@code namedSql} is {@code null},
      *                                  or if {@code namedSql} contains positional (unnamed) parameters
-     * @throws UnsupportedOperationException if invoked on a read-only DAO with non-SELECT SQL,
-     *                                       or on a non-update DAO with SQL other than SELECT/INSERT
+     * @throws UnsupportedOperationException if invoked on a read-only DAO with SQL other than a SELECT that only reads,
+     *                                       or on a non-update DAO with SQL other than such a SELECT or an INSERT that only adds rows
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection or preparing or configuring the statement
      */
     @Override
@@ -201,8 +201,8 @@ public sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> 
      * @throws IllegalArgumentException if {@code namedSql} is {@code null}, empty, or blank,
      *                                  mixes parameter styles, contains a malformed parameter placeholder,
      *                                  or contains positional (unnamed) parameters
-     * @throws UnsupportedOperationException if invoked on a read-only DAO with non-SELECT SQL,
-     *                                       or on a non-update DAO with SQL other than SELECT/INSERT
+     * @throws UnsupportedOperationException if invoked on a read-only DAO with SQL other than a SELECT that only reads,
+     *                                       or on a non-update DAO with SQL other than such a SELECT or an INSERT that only adds rows
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection or preparing or configuring the statement
      */
     @Override
@@ -218,8 +218,8 @@ public sealed interface UncheckedDaoBase<T, TD extends UncheckedDaoBase<T, TD>> 
      *
      * @throws IllegalArgumentException if {@code namedSql} is {@code null},
      *                                  or if {@code namedSql} contains positional (unnamed) parameters
-     * @throws UnsupportedOperationException if invoked on a read-only DAO with non-SELECT SQL,
-     *                                       or on a non-update DAO with SQL other than SELECT/INSERT
+     * @throws UnsupportedOperationException if invoked on a read-only DAO with SQL other than a SELECT that only reads,
+     *                                       or on a non-update DAO with SQL other than such a SELECT or an INSERT that only adds rows
      * @throws UncheckedSQLException if a SQL error occurs while acquiring a connection or preparing or configuring the statement
      */
     @Override

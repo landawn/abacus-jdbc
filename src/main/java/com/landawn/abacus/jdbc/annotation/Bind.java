@@ -139,8 +139,8 @@ public @interface Bind {
      * from static named SQL fails with {@code IllegalArgumentException}. Positional queries other than
      * stored procedures reject any {@code @Bind} with {@code UnsupportedOperationException}.</p>
      *
-     * <p><b>Named queries.</b> Duplicate bindings and unbound named markers fail with
-     * {@code UnsupportedOperationException}. The proxy supplies the reserved system-time parameters
+     * <p><b>Named queries.</b> Duplicate bindings, unbound named markers and a statement parameter that needs
+     * {@code @Bind} but has none fail with {@code UnsupportedOperationException}. The proxy supplies the reserved system-time parameters
      * when {@link Query#injectCurrentTimeParameters()} is enabled.</p>
      *
      * <p><b>Stored procedures.</b> Give every input a distinct, nonblank resolved name (explicit or

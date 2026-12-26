@@ -268,7 +268,7 @@ final class ResultSetProxy implements ResultSet {
     /**
      * Lets the statement drain the current streaming cursor before advancing to later results. Like
      * {@link #wrap(ResultSet, boolean, Throwables.Runnable)} with {@code readToEndOnClose = true}, except that the handler
-     * receives the new wrapper (typically to pass it to {@link #drainStreamingRows()}); a new wrapper is always created,
+     * receives the new wrapper (typically to call {@link #drainStreamingRows()} on it); a new wrapper is always created,
      * even if {@code rs} already is a {@code ResultSetProxy}.
      *
      * @param rs the current driver cursor; must not be {@code null}

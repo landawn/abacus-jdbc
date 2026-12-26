@@ -509,6 +509,111 @@ class AbstractQueryTest extends AbstractQueryTestSupport {
         }
     }
 
+    // The statement arrives with a row limit of its own below its fetch size: H2 accepts that state, but its setFetchSize
+    // rejects the original size while the limit is in place.
+    @Tag("integration")
+    @ParameterizedTest
+    @ValueSource(strings = { "explicit", "hint", "lowered", "raised" })
+    void close_fetchSizeAboveTheStatementsOwnRowLimit_restoresFetchSizeAndLimit(final String change) throws SQLException {
+        try (Connection connection = DriverManager.getConnection("jdbc:h2:mem:");
+             PreparedStatement physical = connection.prepareStatement("select 1")) {
+            physical.setFetchSize(100);
+            physical.setMaxRows(3);
+            final PreparedStatement pooled = mock(PreparedStatement.class, delegatesTo(physical));
+            doNothing().when(pooled).close();
+            try (PreparedQuery pq = new PreparedQuery(pooled)) {
+                switch (change) {
+                    case "explicit" -> pq.setFetchSize(2);
+                    case "hint" -> pq.setFetchSizeHint(1);
+                    case "lowered" -> pq.setMaxRows(2).setFetchSize(1);
+                    case "raised" -> pq.setMaxRows(50).setFetchSize(20);
+                    default -> throw new AssertionError(change);
+                }
+                assertEquals(change.equals("raised") ? 20 : change.equals("explicit") ? 2 : 1, physical.getFetchSize());
+            }
+
+            verify(pooled).close();
+            assertEquals(100, physical.getFetchSize());
+            assertEquals(3, physical.getMaxRows());
+        }
+    }
+
+    @Test
+    void close_rejectedFetchSizeReset_liftsTheRowLimitOnlyWhenItExplainsTheRejection() throws SQLException {
+        // No limit, a limit that admits the original size, and a failure that is not the driver's rejection of the value.
+        for (final int limit : new int[] { 0, 100, 200, 3 }) {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            when(stmt.getFetchSize()).thenReturn(100);
+            final PreparedQuery pq = new PreparedQuery(stmt).setFetchSize(2);
+            when(stmt.getMaxRows()).thenReturn(limit);
+            doThrow(limit == 3 ? new IllegalStateException("broken proxy") : new SQLException("reset")).when(stmt).setFetchSize(100);
+
+            pq.close();
+
+            verify(stmt, times(1)).setFetchSize(100);
+            verify(stmt, never()).setMaxRows(anyInt());
+            verify(stmt).close();
+        }
+    }
+
+    @Test
+    void close_failedRetryOfTheFetchSizeReset_putsTheRowLimitBackAndKeepsBothFailures() throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final SQLException reset = new SQLException("reset");
+        final SQLException retry = new SQLException("retry");
+        when(stmt.getFetchSize()).thenReturn(100);
+        when(stmt.getQueryTimeout()).thenReturn(30);
+        final PreparedQuery pq = new PreparedQuery(stmt).setFetchSize(2).setQueryTimeout(60);
+        when(stmt.getMaxRows()).thenReturn(3);
+        doThrow(reset, retry).when(stmt).setFetchSize(100);
+
+        pq.close();
+
+        final InOrder order = inOrder(stmt);
+        order.verify(stmt).setMaxRows(0);
+        order.verify(stmt).setMaxRows(3);
+        order.verify(stmt).setQueryTimeout(30);
+        order.verify(stmt).close();
+        verify(stmt, times(2)).setFetchSize(100);
+        assertArrayEquals(new Throwable[] { retry }, reset.getSuppressed());
+    }
+
+    @Test
+    void close_errorFromTheRetryOfTheFetchSizeReset_propagatesAfterTheLimitIsPutBackAndTheStatementClosed() throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final AssertionError fatal = new AssertionError("retry");
+        when(stmt.getFetchSize()).thenReturn(100);
+        final PreparedQuery pq = new PreparedQuery(stmt).setFetchSize(2);
+        when(stmt.getMaxRows()).thenReturn(3);
+        doThrow(new SQLException("reset")).doThrow(fatal).when(stmt).setFetchSize(100);
+
+        assertSame(fatal, assertThrows(AssertionError.class, pq::close));
+
+        final InOrder order = inOrder(stmt);
+        order.verify(stmt).setMaxRows(0);
+        order.verify(stmt).setMaxRows(3);
+        order.verify(stmt).close();
+    }
+
+    // Whichever of the two calls throws the Error, the SQLException of the other one must not take its place.
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void close_errorAndSqlExceptionFromTheRetryOfTheFetchSizeReset_propagatesTheError(final boolean errorFromTheLimit) throws SQLException {
+        final PreparedStatement stmt = mock(PreparedStatement.class);
+        final AssertionError fatal = new AssertionError("driver bug");
+        final SQLException other = new SQLException("other call failed");
+        when(stmt.getFetchSize()).thenReturn(100);
+        final PreparedQuery pq = new PreparedQuery(stmt).setFetchSize(2);
+        when(stmt.getMaxRows()).thenReturn(3);
+        doThrow(new SQLException("reset")).doThrow(errorFromTheLimit ? other : fatal).when(stmt).setFetchSize(100);
+        doThrow(errorFromTheLimit ? fatal : other).when(stmt).setMaxRows(3);
+
+        assertSame(fatal, assertThrows(AssertionError.class, pq::close));
+
+        assertArrayEquals(new Throwable[] { other }, fatal.getSuppressed());
+        verify(stmt).close();
+    }
+
     @Test
     void lastLimitDeterminesResetOrderEvenWhenSwitchingLimitSetters() throws SQLException {
         final PreparedStatement stmt = mock(PreparedStatement.class);

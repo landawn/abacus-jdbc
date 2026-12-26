@@ -369,6 +369,20 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "DuckDB", "DB2/LINUXX8664", "Apache Derby", "Vertica Database" })
+    void convertInsertSqlToUpdateSql_nestedBlockCommentOnOtherNestingDatabases_isOneComment(final String productName) throws SQLException {
+        final DataSource nesting = dataSourceReporting(productName);
+
+        assertEquals("UPDATE order_history SET id = 1 /* outer /* inner */ , ) */, status = 2 WHERE id = 3", JdbcCodeGenerationUtil
+                .convertInsertSqlToUpdateSql(nesting, "INSERT INTO order_history(id, status) VALUES (1 /* outer /* inner */ , ) */, 2)", "id = 3"));
+        assertEquals("UPDATE order_history SET id = 1, status = 2", JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(nesting,
+                "INSERT INTO order_history(id /* a /* b */ , */, status) VALUES (1, 2) /* outer /* inner */ done */"));
+        // The inner opener keeps the comment open, so the closing parenthesis is never found.
+        assertThrows(IllegalArgumentException.class,
+                () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(nesting, "INSERT INTO order_history(id, status) VALUES (1 /* a /* b */, 2)"));
+    }
+
     @Test
     public void testConvertInsertSqlToUpdateSql_DoesNotNestBlockCommentsForOtherDatabases() throws SQLException {
         for (final String productName : List.of("SQLite", "Oracle", "HSQL Database Engine", "SomeOtherDatabase")) {

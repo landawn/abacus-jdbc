@@ -125,7 +125,9 @@ public @interface SqlLogEnabled {
      *
      * <p>Each entry matches when the method name starts with it (ignoring case), or when
      * it matches the full method name as a (case-sensitive) regular expression. For example, {@code "update"} also
-     * matches a read named {@code updateCount}. This filter is ignored for method-level usage.</p>
+     * matches a read named {@code updateCount}. This filter is ignored for method-level usage. Entry order, empty
+     * entries and entries that are not valid regular expressions are handled as described by
+     * {@link Handler#filter()}.</p>
      *
      * @return array of filter patterns (default matches all methods)
      */

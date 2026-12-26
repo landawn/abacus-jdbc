@@ -995,6 +995,7 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      * Loads join entities of the specified type for a single entity only if the corresponding join properties are currently {@code null},
      * with specific property selection.
      * If multiple properties in the entity class are joined to the specified type, only those whose value is {@code null} are loaded.
+     * When the DAO omits its entity class, join discovery uses the runtime class of the owner.
      *
      * @param entity the entity for which to load join entities
      * @param joinEntityClass the class of the join entities to load
@@ -1048,6 +1049,7 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
      * with specific property selection.
      * For each join property in the entity class joined to the specified type, only entities whose value for that property is {@code null}
      * will have their join entities loaded.
+     * When the DAO omits its entity class, join discovery uses the runtime class of the first owner.
      *
      * @param entities the collection of entities for which to load join entities.
      *         If {@code null} or empty, this method returns after checking {@code joinEntityClass} and {@code joinSelectPropNames}
@@ -1402,6 +1404,7 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
     /**
      * Loads all join entities for a single entity only if they are currently {@code null}.
      * This method checks all properties annotated with {@code @JoinedBy} and loads only those that are {@code null}.
+     * When the DAO omits its entity class, join discovery uses the runtime class of the owner.
      *
      * @param entity the entity for which to load join entities
      * @throws IllegalArgumentException if {@code entity} is {@code null},
@@ -1485,6 +1488,7 @@ sealed interface UncheckedJoinEntityReadOps<T, TD extends UncheckedDaoBase<T, TD
     /**
      * Loads all join entities for a collection of entities only if they are currently {@code null}.
      * This method checks all properties annotated with {@code @JoinedBy} and loads only those that are {@code null}.
+     * When the DAO omits its entity class, join discovery uses the runtime class of the first owner.
      *
      * @param entities the collection of entities for which to load join entities.
      *         If {@code null} or empty, no associations are loaded after argument validation

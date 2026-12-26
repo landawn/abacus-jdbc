@@ -26,7 +26,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.function.Consumer;
 
@@ -609,6 +611,321 @@ public class ReadOpsTest extends TestBase {
                 assertEquals("b", row.getName());
             }
         }
+    }
+
+    // ==================== Checked / Unchecked Twin Contract ====================
+
+    /**
+     * Every read of {@link ReadOps} and every SELECT builder of {@link DaoBase} gives the same outcome on a checked and
+     * on an unchecked DAO: equal results and the same argument failures. Where the checked DAO throws
+     * {@code SQLException}, the unchecked DAO throws {@code UncheckedSQLException} with that SQL state, never a checked
+     * exception or an {@code UndeclaredThrowableException}.
+     */
+    @Nested
+    class CheckedUncheckedTwinTests {
+        private JdbcDataSource ds;
+        private Connection keeper;
+
+        @BeforeEach
+        void openDatabase() throws SQLException {
+            ds = new JdbcDataSource();
+            ds.setURL("jdbc:h2:mem:read_ops_twin_" + UUID.randomUUID());
+            keeper = ds.getConnection();
+
+            try (Statement stmt = keeper.createStatement()) {
+                stmt.execute("CREATE TABLE select_row(id BIGINT PRIMARY KEY, name VARCHAR)");
+                stmt.execute("INSERT INTO select_row VALUES(1,'a'),(2,'b'),(3,NULL)");
+            }
+        }
+
+        @AfterEach
+        void closeDatabase() throws SQLException {
+            keeper.close();
+        }
+
+        // The first selected name is also the single property of the queryFor*, list and stream overloads that take one.
+        private static String property(final Collection<String> names) {
+            return names == null ? "id" : names.iterator().next();
+        }
+
+        private static <T> List<T> drain(final Stream<T> stream) {
+            try (stream) {
+                return stream.toList();
+            }
+        }
+
+        // Only the first page is read: the no-op parameter setter would fetch it again forever.
+        private static <T> Object firstPage(final Stream<T> pages) {
+            try (pages) {
+                return pages.first();
+            }
+        }
+
+        private Map<String, TwinCall> calls() {
+            // On the "name" column these callbacks fail with a data conversion SQLException while a row is read.
+            final Jdbc.RowMapper<String> mapper = rs -> "#" + rs.getLong(1);
+            final Jdbc.BiRowMapper<String> biMapper = (rs, labels) -> labels.get(0) + "=" + rs.getLong(1);
+            final Jdbc.RowFilter filter = rs -> rs.getLong(1) != 2;
+            final Jdbc.BiRowFilter biFilter = (rs, labels) -> rs.getLong(1) != 2;
+            final Jdbc.ResultExtractor<List<String>> extractor = Jdbc.ResultExtractor.toList(mapper);
+            final Jdbc.BiResultExtractor<List<String>> biExtractor = (rs, labels) -> rs.next() ? List.of(labels.get(0) + "=" + rs.getLong(1)) : List.of();
+            final Jdbc.BiParametersSetter<PreparedQuery, Object> setter = (q, previous) -> {
+            };
+            final Map<String, TwinCall> calls = new LinkedHashMap<>();
+
+            calls.put("exists", (d, n, c) -> d.exists(c));
+            calls.put("notExists", (d, n, c) -> d.notExists(c));
+            calls.put("count", (d, n, c) -> d.count(c));
+
+            calls.put("findFirst(cond)", (d, n, c) -> d.findFirst(c));
+            calls.put("findFirst(cond, mapper)", (d, n, c) -> d.findFirst(c, mapper));
+            calls.put("findFirst(cond, biMapper)", (d, n, c) -> d.findFirst(c, biMapper));
+            calls.put("findFirst(names, cond)", (d, n, c) -> d.findFirst(n, c));
+            calls.put("findFirst(names, cond, mapper)", (d, n, c) -> d.findFirst(n, c, mapper));
+            calls.put("findFirst(names, cond, biMapper)", (d, n, c) -> d.findFirst(n, c, biMapper));
+            calls.put("findOnlyOne(cond)", (d, n, c) -> d.findOnlyOne(c));
+            calls.put("findOnlyOne(cond, mapper)", (d, n, c) -> d.findOnlyOne(c, mapper));
+            calls.put("findOnlyOne(cond, biMapper)", (d, n, c) -> d.findOnlyOne(c, biMapper));
+            calls.put("findOnlyOne(names, cond)", (d, n, c) -> d.findOnlyOne(n, c));
+            calls.put("findOnlyOne(names, cond, mapper)", (d, n, c) -> d.findOnlyOne(n, c, mapper));
+            calls.put("findOnlyOne(names, cond, biMapper)", (d, n, c) -> d.findOnlyOne(n, c, biMapper));
+
+            calls.put("queryForBoolean", (d, n, c) -> d.queryForBoolean(property(n), c));
+            calls.put("queryForChar", (d, n, c) -> d.queryForChar(property(n), c));
+            calls.put("queryForByte", (d, n, c) -> d.queryForByte(property(n), c));
+            calls.put("queryForShort", (d, n, c) -> d.queryForShort(property(n), c));
+            calls.put("queryForInt", (d, n, c) -> d.queryForInt(property(n), c));
+            calls.put("queryForLong", (d, n, c) -> d.queryForLong(property(n), c));
+            calls.put("queryForFloat", (d, n, c) -> d.queryForFloat(property(n), c));
+            calls.put("queryForDouble", (d, n, c) -> d.queryForDouble(property(n), c));
+            calls.put("queryForString", (d, n, c) -> d.queryForString(property(n), c));
+            calls.put("queryForDate", (d, n, c) -> d.queryForDate(property(n), c));
+            calls.put("queryForTime", (d, n, c) -> d.queryForTime(property(n), c));
+            calls.put("queryForTimestamp", (d, n, c) -> d.queryForTimestamp(property(n), c));
+            calls.put("queryForBytes", (d, n, c) -> {
+                final Nullable<byte[]> bytes = d.queryForBytes(property(n), c);
+                return bytes.isPresent() ? Arrays.toString(bytes.get()) : "empty";
+            });
+            calls.put("queryForSingleValue", (d, n, c) -> d.queryForSingleValue(property(n), c, Long.class));
+            calls.put("queryForSingleNonNull(type)", (d, n, c) -> d.queryForSingleNonNull(property(n), c, Long.class));
+            calls.put("queryForSingleNonNull(mapper)", (d, n, c) -> d.queryForSingleNonNull(property(n), c, mapper));
+            calls.put("queryForUniqueValue", (d, n, c) -> d.queryForUniqueValue(property(n), c, Long.class));
+            calls.put("queryForUniqueNonNull(type)", (d, n, c) -> d.queryForUniqueNonNull(property(n), c, Long.class));
+            calls.put("queryForUniqueNonNull(mapper)", (d, n, c) -> d.queryForUniqueNonNull(property(n), c, mapper));
+
+            calls.put("query(cond)", (d, n, c) -> d.query(c));
+            calls.put("query(names, cond)", (d, n, c) -> d.query(n, c));
+            calls.put("query(cond, extractor)", (d, n, c) -> d.query(c, extractor));
+            calls.put("query(names, cond, extractor)", (d, n, c) -> d.query(n, c, extractor));
+            calls.put("query(cond, biExtractor)", (d, n, c) -> d.query(c, biExtractor));
+            calls.put("query(names, cond, biExtractor)", (d, n, c) -> d.query(n, c, biExtractor));
+
+            calls.put("list(cond)", (d, n, c) -> d.list(c));
+            calls.put("list(cond, mapper)", (d, n, c) -> d.list(c, mapper));
+            calls.put("list(cond, biMapper)", (d, n, c) -> d.list(c, biMapper));
+            calls.put("list(cond, filter, mapper)", (d, n, c) -> d.list(c, filter, mapper));
+            calls.put("list(cond, biFilter, biMapper)", (d, n, c) -> d.list(c, biFilter, biMapper));
+            calls.put("list(names, cond)", (d, n, c) -> d.list(n, c));
+            calls.put("list(names, cond, mapper)", (d, n, c) -> d.list(n, c, mapper));
+            calls.put("list(names, cond, biMapper)", (d, n, c) -> d.list(n, c, biMapper));
+            calls.put("list(names, cond, filter, mapper)", (d, n, c) -> d.list(n, c, filter, mapper));
+            calls.put("list(names, cond, biFilter, biMapper)", (d, n, c) -> d.list(n, c, biFilter, biMapper));
+            calls.put("list(name, cond)", (d, n, c) -> d.list(property(n), c));
+            calls.put("list(name, cond, mapper)", (d, n, c) -> d.list(property(n), c, mapper));
+            calls.put("list(name, cond, filter, mapper)", (d, n, c) -> d.list(property(n), c, filter, mapper));
+
+            calls.put("stream(cond)", (d, n, c) -> drain(d.stream(c)));
+            calls.put("stream(cond, mapper)", (d, n, c) -> drain(d.stream(c, mapper)));
+            calls.put("stream(cond, biMapper)", (d, n, c) -> drain(d.stream(c, biMapper)));
+            calls.put("stream(cond, filter, mapper)", (d, n, c) -> drain(d.stream(c, filter, mapper)));
+            calls.put("stream(cond, biFilter, biMapper)", (d, n, c) -> drain(d.stream(c, biFilter, biMapper)));
+            calls.put("stream(names, cond)", (d, n, c) -> drain(d.stream(n, c)));
+            calls.put("stream(names, cond, mapper)", (d, n, c) -> drain(d.stream(n, c, mapper)));
+            calls.put("stream(names, cond, biMapper)", (d, n, c) -> drain(d.stream(n, c, biMapper)));
+            calls.put("stream(names, cond, filter, mapper)", (d, n, c) -> drain(d.stream(n, c, filter, mapper)));
+            calls.put("stream(names, cond, biFilter, biMapper)", (d, n, c) -> drain(d.stream(n, c, biFilter, biMapper)));
+            calls.put("stream(name, cond)", (d, n, c) -> drain(d.stream(property(n), c)));
+            calls.put("stream(name, cond, mapper)", (d, n, c) -> drain(d.stream(property(n), c, mapper)));
+            calls.put("stream(name, cond, filter, mapper)", (d, n, c) -> drain(d.stream(property(n), c, filter, mapper)));
+
+            calls.put("paginate(cond)", (d, n, c) -> firstPage(d.paginate(c, 10, setter)));
+            calls.put("paginate(cond, extractor)", (d, n, c) -> firstPage(d.paginate(c, 10, setter, extractor)));
+            calls.put("paginate(cond, biExtractor)", (d, n, c) -> firstPage(d.paginate(c, 10, setter, biExtractor)));
+            calls.put("paginate(names, cond)", (d, n, c) -> firstPage(d.paginate(n, c, 10, setter)));
+            calls.put("paginate(names, cond, extractor)", (d, n, c) -> firstPage(d.paginate(n, c, 10, setter, extractor)));
+            calls.put("paginate(names, cond, biExtractor)", (d, n, c) -> firstPage(d.paginate(n, c, 10, setter, biExtractor)));
+
+            calls.put("forEach(cond, consumer)", (d, n, c) -> {
+                final List<String> seen = new ArrayList<>();
+                d.forEach(c, (Jdbc.RowConsumer) rs -> seen.add(mapper.apply(rs)));
+                return seen;
+            });
+            calls.put("forEach(cond, biConsumer)", (d, n, c) -> {
+                final List<String> seen = new ArrayList<>();
+                d.forEach(c, (Jdbc.BiRowConsumer) (rs, labels) -> seen.add(biMapper.apply(rs, labels)));
+                return seen;
+            });
+            calls.put("forEach(cond, filter, consumer)", (d, n, c) -> {
+                final List<String> seen = new ArrayList<>();
+                d.forEach(c, filter, rs -> seen.add(mapper.apply(rs)));
+                return seen;
+            });
+            calls.put("forEach(cond, biFilter, biConsumer)", (d, n, c) -> {
+                final List<String> seen = new ArrayList<>();
+                d.forEach(c, biFilter, (rs, labels) -> seen.add(biMapper.apply(rs, labels)));
+                return seen;
+            });
+            calls.put("forEach(names, cond, consumer)", (d, n, c) -> {
+                final List<String> seen = new ArrayList<>();
+                d.forEach(n, c, (Jdbc.RowConsumer) rs -> seen.add(mapper.apply(rs)));
+                return seen;
+            });
+            calls.put("forEach(names, cond, biConsumer)", (d, n, c) -> {
+                final List<String> seen = new ArrayList<>();
+                d.forEach(n, c, (Jdbc.BiRowConsumer) (rs, labels) -> seen.add(biMapper.apply(rs, labels)));
+                return seen;
+            });
+            calls.put("forEach(names, cond, filter, consumer)", (d, n, c) -> {
+                final List<String> seen = new ArrayList<>();
+                d.forEach(n, c, filter, rs -> seen.add(mapper.apply(rs)));
+                return seen;
+            });
+            calls.put("forEach(names, cond, biFilter, biConsumer)", (d, n, c) -> {
+                final List<String> seen = new ArrayList<>();
+                d.forEach(n, c, biFilter, (rs, labels) -> seen.add(biMapper.apply(rs, labels)));
+                return seen;
+            });
+            calls.put("foreach(cond, rowConsumer)", (d, n, c) -> {
+                final List<Object> seen = new ArrayList<>();
+                d.foreach(c, row -> seen.addAll(row.toList()));
+                return seen;
+            });
+            calls.put("foreach(names, cond, rowConsumer)", (d, n, c) -> {
+                final List<Object> seen = new ArrayList<>();
+                d.foreach(n, c, row -> seen.addAll(row.toList()));
+                return seen;
+            });
+
+            calls.put("prepareQuery(cond)", (d, n, c) -> {
+                try (var query = d.prepareQuery(c)) {
+                    return query.list(SelectRow.class);
+                }
+            });
+            calls.put("prepareQuery(names, cond)", (d, n, c) -> {
+                try (var query = d.prepareQuery(n, c)) {
+                    return query.list(SelectRow.class);
+                }
+            });
+            calls.put("prepareQueryForLargeResult(cond)", (d, n, c) -> {
+                try (var query = d.prepareQueryForLargeResult(c)) {
+                    return query.list(SelectRow.class);
+                }
+            });
+            calls.put("prepareQueryForLargeResult(names, cond)", (d, n, c) -> {
+                try (var query = d.prepareQueryForLargeResult(n, c)) {
+                    return query.list(SelectRow.class);
+                }
+            });
+            calls.put("prepareNamedQuery(cond)", (d, n, c) -> {
+                try (var query = d.prepareNamedQuery(c)) {
+                    return query.list(SelectRow.class);
+                }
+            });
+            calls.put("prepareNamedQuery(names, cond)", (d, n, c) -> {
+                try (var query = d.prepareNamedQuery(n, c)) {
+                    return query.list(SelectRow.class);
+                }
+            });
+            calls.put("prepareNamedQueryForLargeResult(cond)", (d, n, c) -> {
+                try (var query = d.prepareNamedQueryForLargeResult(c)) {
+                    return query.list(SelectRow.class);
+                }
+            });
+            calls.put("prepareNamedQueryForLargeResult(names, cond)", (d, n, c) -> {
+                try (var query = d.prepareNamedQueryForLargeResult(n, c)) {
+                    return query.list(SelectRow.class);
+                }
+            });
+
+            return calls;
+        }
+
+        private static String describe(final Object value) {
+            if (value instanceof final SelectRow row) {
+                return "Row(" + row.getId() + "," + row.getName() + ")";
+            } else if (value instanceof final com.landawn.abacus.util.u.Optional<?> optional) {
+                return optional.isPresent() ? "Optional(" + describe(optional.get()) + ")" : "Optional.empty";
+            } else if (value instanceof final Dataset dataset) {
+                final StringBuilder sb = new StringBuilder("Dataset").append(dataset.columnNames());
+
+                for (int i = 0, columns = dataset.columnNames().size(); i < dataset.size(); i++) {
+                    for (int j = 0; j < columns; j++) {
+                        sb.append('|').append((Object) dataset.get(i, j));
+                    }
+                }
+
+                return sb.toString();
+            } else if (value instanceof final Collection<?> elements) {
+                return elements.stream().map(CheckedUncheckedTwinTests::describe).toList().toString();
+            }
+
+            return String.valueOf(value);
+        }
+
+        private static String outcome(final TwinCall call, final ReadOps<SelectRow, ?> dao, final Collection<String> names, final Condition cond) {
+            try {
+                return "value " + describe(call.run(dao, names, cond));
+            } catch (final SQLException e) {
+                return "SQLException " + e.getSQLState();
+            } catch (final UncheckedSQLException e) {
+                return "UncheckedSQLException " + (e.getCause() instanceof final SQLException sql ? sql.getSQLState() : e.getCause());
+            } catch (final Exception e) {
+                return e.getClass().getName();
+            }
+        }
+
+        @Test
+        void checkedAndUncheckedDaos_sameArguments_giveTheSameOutcome() {
+            final ReadOps<SelectRow, ?> checked = JdbcUtil.createDao(SelectRowDao.class, ds);
+            final ReadOps<SelectRow, ?> unchecked = JdbcUtil.createDao(UncheckedSelectRowDao.class, ds);
+            // One row, a row holding NULL, no row, several rows (ordered, as paginate requires), a statement the database
+            // rejects, and a missing condition.
+            final List<Condition> conditions = Arrays.asList(Filters.eq("id", 1L), Filters.eq("id", 3L), Filters.eq("id", 9L),
+                    Filters.expr("id > 0 ORDER BY id"), Filters.expr("no_such_column = 1 ORDER BY id"), null);
+            final List<Collection<String>> selections = Arrays.asList(List.of("id", "name"), List.of("name"), List.of("no_such_column"), List.of(" "), null);
+            final List<String> differences = new ArrayList<>();
+            int sqlFailures = 0;
+
+            for (final Map.Entry<String, TwinCall> entry : calls().entrySet()) {
+                final boolean lazy = entry.getKey().startsWith("stream") || entry.getKey().startsWith("paginate");
+
+                for (final Condition cond : conditions) {
+                    for (final Collection<String> names : selections) {
+                        final String expected = outcome(entry.getValue(), checked, names, cond);
+                        final String actual = outcome(entry.getValue(), unchecked, names, cond);
+                        final String where = entry.getKey() + " " + names + " " + cond + ": checked=" + expected + ", unchecked=" + actual;
+
+                        if (expected.startsWith("SQLException ")) {
+                            sqlFailures++;
+
+                            // A stream reports SQL failures while it is read, where no checked exception can be thrown.
+                            if (lazy || !actual.equals("Unchecked" + expected)) {
+                                differences.add(where);
+                            }
+                        } else if (!actual.equals(expected) || (!lazy && expected.startsWith("UncheckedSQLException "))) {
+                            differences.add(where);
+                        }
+                    }
+                }
+            }
+
+            assertEquals(List.of(), differences);
+            assertTrue(sqlFailures > 300, "SQL failures compared: " + sqlFailures);
+        }
+    }
+
+    interface TwinCall {
+        Object run(ReadOps<SelectRow, ?> dao, Collection<String> selectPropNames, Condition cond) throws Exception;
     }
 
     // ==================== Shared Test Fixtures ====================

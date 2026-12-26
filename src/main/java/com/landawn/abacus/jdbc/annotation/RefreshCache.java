@@ -142,7 +142,8 @@ public @interface RefreshCache {
      *
      * <p>Each entry matches when the method name starts with that entry (case-insensitive) or when the
      * entry matches the full method name as a (case-sensitive) regular expression. This filter is ignored for
-     * method-level usage.</p>
+     * method-level usage. Entry order, empty entries and entries that are not valid regular expressions are
+     * handled as described by {@link Handler#filter()}.</p>
      *
      * @return array of filter patterns for method names that should trigger cache refresh;
      *         the default targets common write methods ({@code update}, {@code delete}, {@code insert},

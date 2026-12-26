@@ -2144,6 +2144,91 @@ public class DaoCacheJsonContainerSerializationTest extends TestBase {
             }
         }
 
+        @Test
+        @SuppressWarnings("unchecked")
+        void heldNaturallyOrderedContainersOfAnUnresolvedTypeKeepTheirElementAndKeyClasses() {
+            // Read with the parser's untyped elements, the beans of a held TreeSet, sorted-map key set or PriorityQueue in
+            // natural order came back as Maps, which are not Comparable: every call of the method failed
+            // (ClassCastException). Longs came back as Integers, and Long keys as Strings, in another order.
+            final Map<String, Supplier<Object>> held = new LinkedHashMap<>();
+            held.put("treeSet", () -> new TreeSet<>(List.of(new OrderedValue(2, "b"), new OrderedValue(10, "a"))));
+            held.put("unmodifiableSortedSet",
+                    () -> java.util.Collections.unmodifiableSortedSet(new TreeSet<>(List.of(new OrderedValue(2, "b"), new OrderedValue(10, "a")))));
+            held.put("skipListSet", () -> new java.util.concurrent.ConcurrentSkipListSet<>(List.of(new OrderedValue(2, "b"), new OrderedValue(10, "a"))));
+            held.put("immutableSortedSet", () -> ImmutableSortedSet.wrap(new TreeSet<>(List.of(new OrderedValue(2, "b"), new OrderedValue(10, "a")))));
+            held.put("priorityQueue", () -> new PriorityQueue<>(List.of(new OrderedValue(10, "a"), new OrderedValue(2, "b"))));
+            held.put("priorityBlockingQueue", () -> new PriorityBlockingQueue<>(List.of(new OrderedValue(10, "a"), new OrderedValue(2, "b"))));
+            final Map<String, java.util.function.Function<String, Object>> getters = new LinkedHashMap<>();
+            getters.put("u.Optional", k -> dao.getHeldOptional(k).get());
+            getters.put("u.Nullable", k -> dao.getHeldNullable(k).get());
+            getters.put("java.util.Optional", k -> dao.getHeldJdkOptional(k).get());
+
+            for (final Map.Entry<String, java.util.function.Function<String, Object>> getter : getters.entrySet()) {
+                for (final Map.Entry<String, Supplier<Object>> e : held.entrySet()) {
+                    final String key = "heldNatural." + getter.getKey() + "." + e.getKey();
+                    final Object source = e.getValue().get();
+                    results.put(key, source);
+                    assertSame(source, getter.getValue().apply(key), key);
+                    final Collection<OrderedValue> copy = (Collection<OrderedValue>) getter.getValue().apply(key);
+                    assertNotSame(source, copy, key);
+                    // The view's class cannot be constructed: it is rebuilt as the default sorted set.
+                    assertSame("unmodifiableSortedSet".equals(e.getKey()) ? TreeSet.class : source.getClass(), copy.getClass(), key);
+
+                    final List<OrderedValue> ordered = new ArrayList<>();
+                    if (copy instanceof Queue<?> queue) {
+                        while (!queue.isEmpty()) {
+                            ordered.add((OrderedValue) queue.poll());
+                        }
+                    } else {
+                        ordered.addAll(copy);
+                    }
+
+                    assertEquals(List.of(2L, 10L), ordered.stream().map(OrderedValue::getId).toList(), key);
+                    assertEquals(List.of("b", "a"), ordered.stream().map(OrderedValue::getName).toList(), key);
+                    ordered.get(0).setName("changed after read");
+                    final Collection<OrderedValue> next = (Collection<OrderedValue>) getter.getValue().apply(key);
+                    assertTrue(next.stream().noneMatch(it -> "changed after read".equals(it.getName())), key + ": the cached copy is isolated");
+                }
+
+                final String prefix = "heldNatural." + getter.getKey();
+                final TreeMap<OrderedValue, String> byBean = new TreeMap<>();
+                byBean.put(new OrderedValue(2, "b"), "two");
+                byBean.put(new OrderedValue(10, "a"), "ten");
+                results.put(prefix + ".beanKeys", byBean);
+                getter.getValue().apply(prefix + ".beanKeys");
+                final TreeMap<OrderedValue, String> beanKeysCopy = (TreeMap<OrderedValue, String>) getter.getValue().apply(prefix + ".beanKeys");
+                assertEquals(List.of(2L, 10L), beanKeysCopy.keySet().stream().map(OrderedValue::getId).toList());
+                assertEquals(List.of("two", "ten"), new ArrayList<>(beanKeysCopy.values()));
+
+                final TreeSet<Long> longs = new TreeSet<>(List.of(2L, 10L));
+                results.put(prefix + ".longs", longs);
+                getter.getValue().apply(prefix + ".longs");
+                assertEquals(longs, getter.getValue().apply(prefix + ".longs"));
+
+                final TreeMap<Long, String> byLong = new TreeMap<>(Map.of(2L, "two", 10L, "ten"));
+                results.put(prefix + ".longKeys", byLong);
+                getter.getValue().apply(prefix + ".longKeys");
+                final TreeMap<Long, String> longKeysCopy = (TreeMap<Long, String>) getter.getValue().apply(prefix + ".longKeys");
+                assertNotSame(byLong, longKeysCopy);
+                assertEquals(byLong, longKeysCopy);
+                assertEquals(List.of(2L, 10L), new ArrayList<>(longKeysCopy.keySet()));
+            }
+        }
+
+        public static class OrderedValue extends Value implements Comparable<OrderedValue> {
+            public OrderedValue() {
+            }
+
+            OrderedValue(final long id, final String name) {
+                super(id, name);
+            }
+
+            @Override
+            public int compareTo(final OrderedValue other) {
+                return Long.compare(getId(), other.getId());
+            }
+        }
+
         @SuppressWarnings("serial")
         private static List<Long> anonymousList() {
             // Declared in a static context: the anonymous class has a no-argument constructor.

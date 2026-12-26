@@ -1459,21 +1459,27 @@ public final class Jdbc {
         int index = 0;
 
         for (final String label : columnLabelList) {
-            PropInfo property = directProperty(entityInfo, columnToPropNameMap, label);
-            if (property == null && label != null) {
-                property = resolveNestedPropertyPath(entityInfo, label, 0, configuredPrefixes, columnLabelList);
-                if (property == null) {
-                    final String mapped = mappedPropertyName(columnToPropNameMap, label);
-                    if (Strings.isNotEmpty(mapped)) {
-                        property = JdbcUtil.getSubPropInfo(entityClassForFetch, mapped);
-                    }
-                }
-            }
-
+            final PropInfo property = typedColumnProperty(entityInfo, columnToPropNameMap, label, columnLabelList, configuredPrefixes);
             resolvedColumnTypes[index++] = property == null ? null : property.dbType;
         }
 
         return resolvedColumnTypes;
+    }
+
+    // The property whose type reads the column into a Dataset typed by the entity class; null if the driver's value is taken as is.
+    static PropInfo typedColumnProperty(final BeanInfo entityInfo, final Map<String, String> columnToPropNameMap, final String label,
+            final List<String> columnLabelList, final Map<String, String> configuredPrefixes) {
+        PropInfo property = directProperty(entityInfo, columnToPropNameMap, label);
+        if (property == null && label != null) {
+            property = resolveNestedPropertyPath(entityInfo, label, 0, configuredPrefixes, columnLabelList);
+            if (property == null) {
+                final String mapped = mappedPropertyName(columnToPropNameMap, label);
+                if (Strings.isNotEmpty(mapped)) {
+                    property = JdbcUtil.getSubPropInfo(entityInfo.clazz, mapped);
+                }
+            }
+        }
+        return property;
     }
 
     // Marks the columns whose Type can return a handle it still owns. Returns null if there is none, as for most entities.
@@ -2377,6 +2383,13 @@ public final class Jdbc {
      * that accept a mapper, filter, or {@link RowExtractor} retain that same callback, so any restrictions
      * on its reuse or concurrent use also apply to the resulting extractor.</p>
      *
+     * <p>Only {@link #TO_DATASET} and the {@code toList}, {@code toDataset} and {@code toMergedList} factories release
+     * JDBC handles (arrays, LOBs, SQLXML) of rows that cannot be delivered, as each of them documents. The {@code toMap},
+     * {@code toMultimap} and {@code groupTo} factories, and an extractor composed with {@code andThen}, do not track
+     * handles: a built-in array, collection or map mapper used as a key or value extractor still releases the handles of
+     * a row it cannot complete, but the handles in completed rows are not released when a later row, the extraction or
+     * the query fails.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ResultExtractor<List<String>> extractor = rs -> {
@@ -2426,6 +2439,10 @@ public final class Jdbc {
         /**
          * Returns a composed {@code ResultExtractor} that first applies this extractor to
          * the {@code ResultSet} and then applies the {@code after} function to the result.
+         *
+         * <p>The composed extractor does not keep the JDBC handle ownership of this extractor: handles in the
+         * intermediate result pass to {@code after}, and are not released if {@code after} throws or the query
+         * fails before it delivers the composed result.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -3403,6 +3420,12 @@ public final class Jdbc {
      * Factories accepting mapper or filter instances retain those callbacks, including their
      * state and any restrictions on reuse or concurrent use.</p>
      *
+     * <p>Only {@link #TO_DATASET} and the {@code toList} factories release JDBC handles (arrays, LOBs, SQLXML) of rows
+     * that cannot be delivered, as each of them describes. The {@code toMap}, {@code toMultimap} and {@code groupTo}
+     * factories, and an extractor composed with {@code andThen}, do not track handles: a built-in array, collection or
+     * map mapper used as a key or value extractor still releases the handles of a row it cannot complete, but the handles
+     * in completed rows are not released when a later row, the extraction or the query fails.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Example: Extracting a map where keys are column names
@@ -3428,6 +3451,7 @@ public final class Jdbc {
          * {@code columnLabels} argument is ignored; this extractor reads metadata from the {@code ResultSet}
          * directly via {@link JdbcUtil#extractData(ResultSet)}.
          * Free any JDBC arrays and SQLXML handles in the returned dataset after use.
+         * A failed extraction releases the handles it has read, including those of a partial row.
          */
         BiResultExtractor<Dataset> TO_DATASET = (OwnedBiDatasetExtractor) (rs, columnLabels) -> {
             if (rs == null) {
@@ -3455,6 +3479,10 @@ public final class Jdbc {
         /**
          * Returns a composed {@code BiResultExtractor} that first applies this extractor to
          * the {@code ResultSet} and then applies the {@code after} function to the result.
+         *
+         * <p>The composed extractor does not keep the JDBC handle ownership of this extractor: handles in the
+         * intermediate result pass to {@code after}, and are not released if {@code after} throws or the query
+         * fails before it delivers the composed result.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -9247,15 +9275,22 @@ public final class Jdbc {
      * }</pre>
      *
      * @param parameterIndex the 1-based parameter index for index-based access; non-positive for name-based access
+     *        ({@code -1} in the descriptors created by {@link #of(String, int)} and {@link CallableQuery})
      * @param parameterName the parameter name for name-based access; normally {@code null} for index-based access
      * @param sqlType the JDBC SQL type code, normally a constant from {@link Types}
      * @param typeName the database-specific SQL type name, or {@code null} when the type-name overload was not used
-     * @param scale the numeric scale supplied during registration, or a sentinel/default value when no scale was supplied
+     * @param scale the numeric scale supplied during registration; {@code -1} in the descriptors created by
+     *        {@link #of(int, int)}, {@link #of(String, int)} and {@link CallableQuery} when no scale was supplied
      * @see CallableStatement#registerOutParameter(int, int)
      * @see CallableStatement#registerOutParameter(String, int)
      * @see OutParamResult
      */
     public record OutParam(int parameterIndex, String parameterName, int sqlType, String typeName, int scale) {
+
+        // What CallableQuery.registerOutParameter records for a name-based parameter and for a registration without a scale.
+        // The factories use the same values, so that a descriptor equals the one recorded for the same registration.
+        private static final int NO_INDEX = -1;
+        private static final int NO_SCALE = -1;
 
         /**
          * Creates an output-parameter descriptor without validating the addressing or SQL metadata.
@@ -9265,13 +9300,15 @@ public final class Jdbc {
          * @param parameterName the parameter name for name-based access, or {@code null} for index-based access
          * @param sqlType the JDBC SQL type code
          * @param typeName the database-specific SQL type name, or {@code null} if it was not supplied
-         * @param scale the registered numeric scale or a sentinel/default value if it was not supplied
+         * @param scale the registered numeric scale, or {@code -1} if it was not supplied
          */
         public OutParam {
         }
 
         /**
-         * Creates a validated index-based output-parameter descriptor with no type name and a scale of zero.
+         * Creates a validated index-based output-parameter descriptor with no type name and no scale ({@code -1}).
+         * It equals the descriptor {@link CallableQuery#registerOutParameter(int, int)} records for the same
+         * index and SQL type.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -9279,6 +9316,7 @@ public final class Jdbc {
          * int index = idOut.parameterIndex();  // 1
          * int type = idOut.sqlType();          // Types.INTEGER
          * String name = idOut.parameterName(); // null
+         * int scale = idOut.scale();           // -1: no scale
          *
          * // parameterIndex is 1-based and must be greater than 0.
          * OutParam bad = OutParam.of(0, Types.INTEGER); // throws IllegalArgumentException
@@ -9292,18 +9330,20 @@ public final class Jdbc {
          */
         public static OutParam of(int parameterIndex, int sqlType) throws IllegalArgumentException {
             N.checkArgument(parameterIndex > 0, "'parameterIndex' must be greater than 0 (1-based), but was: %s", parameterIndex);
-            return new OutParam(parameterIndex, null, sqlType, null, 0);
+            return new OutParam(parameterIndex, null, sqlType, null, NO_SCALE);
         }
 
         /**
-         * Creates a validated name-based output-parameter descriptor with no type name and a scale of zero.
+         * Creates a validated name-based output-parameter descriptor with no index ({@code -1}), no type name and
+         * no scale ({@code -1}). It equals the descriptor {@link CallableQuery#registerOutParameter(String, int)}
+         * records for the same name and SQL type.
          * Named parameters require support from the JDBC driver and stored procedure.
          *
          * <p><b>Usage Example:</b></p>
          * <pre>{@code
          * OutParam status = OutParam.of("status", Types.VARCHAR);
          * String name = status.parameterName(); // "status"
-         * int index = status.parameterIndex();  // 0: name-based access
+         * int index = status.parameterIndex();  // -1: name-based access
          * }</pre>
          *
          * @param parameterName the parameter name; must not be {@code null} or empty
@@ -9315,7 +9355,7 @@ public final class Jdbc {
         public static OutParam of(String parameterName, int sqlType) throws IllegalArgumentException {
             N.checkArgNotEmpty(parameterName, cs.parameterName);
 
-            return new OutParam(0, parameterName, sqlType, null, 0);
+            return new OutParam(NO_INDEX, parameterName, sqlType, null, NO_SCALE);
         }
     }
 

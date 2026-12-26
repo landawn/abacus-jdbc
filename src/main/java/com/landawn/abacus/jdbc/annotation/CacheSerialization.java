@@ -87,7 +87,7 @@ public enum CacheSerialization {
      * factory result before its elements are copied fails with {@code UnsupportedOperationException},
      * which Kryo may wrap when copying a bean field. Common mutable maps such as {@link java.util.LinkedHashMap}
      * and {@link java.util.TreeMap} support references back to the map from its entries and views.
-    * A {@code LinkedHashMap} preserves insertion order or access order, including through its live views.
+     * A {@code LinkedHashMap} preserves insertion order or access order, including through its live views.
      * An {@link java.util.EnumMap} keeps its key type, even when it is empty.
      * These factory and map adapters use public JDK APIs.</p>
      *
@@ -105,7 +105,9 @@ public enum CacheSerialization {
      * types and backing containers must be supported by Kryo.</p>
      *
      * <p>A JDBC {@link java.sql.Timestamp} retains its nanoseconds in both keys and copies. The DAO adapts
-     * Kryo's stock date serializer only in its own parsers, preserving application-provided serializers.</p>
+     * Kryo's stock date serializer only in its own parsers, preserving application-provided serializers.
+     * A {@link java.util.UUID}, for which Kryo installs no serializer, is adapted the same way, so that it needs no
+     * {@code --add-opens java.base/java.util=ALL-UNNAMED}.</p>
      *
      * <p>The DAO's default record copier calls the record accessors, copies the components in the same
      * object graph, and invokes the canonical constructor. This isolates mutable components and retains
@@ -268,7 +270,9 @@ public enum CacheSerialization {
      * {@code UnsupportedOperationException}. This validates the current contents, not comparator equivalence
      * for other values; copied values must be accepted by the source comparator. Arbitrary subclass fields
      * are not copied beyond the parser's existing behavior. Natural ordering alone does not require
-     * the comparator-preserving copy path.</p>
+     * the comparator-preserving copy path, except for a sorted container or priority queue held by a top-level
+     * optional/nullable wrapper whose element (key) type is not resolved: its elements (keys) are read as their common
+     * runtime class.</p>
      *
      * <p><b>Null map keys.</b> JSON writes map keys as strings. A {@code null} key of a map reached through the result's array,
      * collection, map or optional/nullable container tree is copied as a {@code null} key, rather than read back

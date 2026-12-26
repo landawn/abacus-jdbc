@@ -31,8 +31,16 @@ import com.landawn.abacus.exception.UncheckedSQLException;
  * <p>The generated DAO accepts {@code SELECT} and {@code INSERT} statements in raw SQL preparation methods,
  * annotated queries and custom insert SQL. Supply an {@code INSERT} for an operation that writes rows.
  * Other statement kinds raise {@link UnsupportedOperationException} at DAO creation for annotated
- * queries or when the method receives the SQL argument.
+ * queries or when the method receives the SQL argument. So does an {@code INSERT} that can overwrite an
+ * existing row (for example with {@code ON DUPLICATE KEY UPDATE} or {@code ON CONFLICT ... DO UPDATE}) and a
+ * {@code SELECT} that writes (for example {@code SELECT ... INTO new_table} or a data-modifying common table
+ * expression).
  * Enforce append-only rules with database permissions and constraints.</p>
+ *
+ * <p>A DAO interface cannot combine this interface with {@link UncheckedReadOnlyDao} or {@link UncheckedDao}:
+ * {@link com.landawn.abacus.jdbc.JdbcUtil#createDao(Class, javax.sql.DataSource) JdbcUtil.createDao} rejects it with
+ * {@link IllegalArgumentException}. Only non-update and read-only DAOs support result caching with
+ * {@link com.landawn.abacus.jdbc.annotation.CacheResult @CacheResult}.</p>
  *
  * <p>This {@link Beta} interface may change in a future release.</p>
  *

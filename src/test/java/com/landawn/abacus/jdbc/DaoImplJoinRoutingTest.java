@@ -1030,6 +1030,41 @@ class DaoImplJoinRoutingTest extends TestBase {
             assertEquals(2, itemCount());
         }
 
+        @ParameterizedTest
+        @ValueSource(booleans = { false, true })
+        void singleOwnerWithADisallowedNullJoinKey_isRejectedBeforeRouting(final boolean delete) throws SQLException {
+            final Owner withoutId = new Owner();
+            final AtomicInteger routed = new AtomicInteger();
+            final RoutedOwnerDao dao = JdbcUtil.createDao(RoutedOwnerDao.class, h2DataSource);
+            ARGUMENT_CHECK_ROUTE.set(() -> {
+                routed.incrementAndGet();
+                return h2DataSource;
+            });
+
+            try {
+                final IllegalArgumentException one = assertThrows(IllegalArgumentException.class, () -> {
+                    if (delete) {
+                        dao.deleteJoinEntities(List.of(withoutId), "items");
+                    } else {
+                        dao.loadJoinEntities(List.of(withoutId), "items", null);
+                    }
+                });
+                assertEquals(0, routed.get(), "a one-element collection is rejected before the data source is chosen");
+
+                final IllegalArgumentException single = assertThrows(IllegalArgumentException.class, () -> {
+                    if (delete) {
+                        dao.deleteJoinEntities(withoutId, "items");
+                    } else {
+                        dao.loadJoinEntities(withoutId, "items", null);
+                    }
+                });
+                assertEquals(one.getMessage(), single.getMessage());
+                assertEquals(0, routed.get(), "a single owner must be rejected before the data source is chosen, as a one-element collection is");
+            } finally {
+                ARGUMENT_CHECK_ROUTE.remove();
+            }
+        }
+
         @Test
         void deleteJoinEntitiesWithAnAllowedNullJoinKey_stillRuns() throws SQLException {
             final Owner seeded = seedOwner("a", 2);

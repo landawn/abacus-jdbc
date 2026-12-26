@@ -173,11 +173,14 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * both caches skip it. Both caches also skip input streams, readers and JDBC handles (connections,
  * statements, result sets, large objects, SQL references, arrays and SQL XML), including inside optionals
  * and procedure outputs returned alone or as the final tuple element. A live handle in a cursor
- * output or a generated {@link Query} result also excludes the entire result from caching.
+ * output, a generated {@link Query} result or the {@code Dataset} of a built-in {@code query} method
+ * also excludes the entire result from caching.
  * This includes datasets, individual rows and collections of scalar, array, list or map rows,
- * with or without OUT parameters. If a generated query reads a collection, map, object array,
- * dataset or mutable holder as a single column, the caches skip the result because that value
- * may conceal a live handle. The check does not inspect application bean properties.
+ * with or without OUT parameters. If a generated query, or a built-in {@code queryForSingleNonNull} or
+ * {@code queryForUniqueNonNull} with a target class, reads a collection, map, object array, dataset or mutable
+ * holder as a single column, the caches skip the result because that value may conceal a live handle. Such a cell
+ * in the {@code Dataset} of a built-in {@code query} method has this effect only if it was read without a property
+ * type, or for an entity property that can hold a handle. The check does not inspect application bean properties.
  * Each call receives its own result to consume, close or free. If inspection of a generated row
  * fails, the proxy releases the undelivered JDBC handles it can recover from the row, excluding
  * any handles the caller supplied as inputs.</p>
@@ -411,7 +414,8 @@ public @interface CacheResult {
      *
      * <p>Each entry matches when the method name starts with that entry (case-insensitive), or when the
      * entry matches the full method name as a (case-sensitive) regular expression. This filter is ignored
-     * for method-level usage.</p>
+     * for method-level usage. Entry order, empty entries and entries that are not valid regular expressions are
+     * handled as described by {@link Handler#filter()}.</p>
      *
      * <p>Type-level caching always skips methods whose names contain
      * {@code "page"} or {@code "paginate"} (case-insensitive), regardless of this filter.</p>

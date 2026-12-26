@@ -871,6 +871,11 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * including repeated IDs across batches. Only requested properties are changed, so
      * selecting just non-ID properties preserves the original spelling of each ID.</p>
      *
+     * <p>The merge copies SQL {@code NULL} over a stale value. It can also copy the same JDBC
+     * handle or LOB stream into multiple targets that share an ID. Coordinate use and release of
+     * shared handles. Previously stored handles remain the caller's responsibility. If a setter
+     * fails, changes already made to Java objects are not rolled back.</p>
+     *
      * @param entities the collection of entities to refresh, or {@code null}/empty to return {@code 0}. The collection is
      *        copied once, before the DAO's entity class is resolved.
      * @param propNamesToRefresh mapped property or column names to reload, excluding joins. Equivalent spellings

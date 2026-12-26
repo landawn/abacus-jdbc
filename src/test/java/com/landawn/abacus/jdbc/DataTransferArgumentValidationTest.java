@@ -368,6 +368,32 @@ public class DataTransferArgumentValidationTest extends TestBase {
     }
 
     @Test
+    void importCsvFromFile_invalidTargetArgument_rejectedBeforeTouchingFile(@TempDir final Path dir) {
+        final File file = mock(File.class);
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        final String sql = "INSERT INTO t VALUES (?)";
+        final Throwables.BiConsumer<PreparedQuery, String[], SQLException> setter = (q, r) -> {
+        };
+
+        assertArgument("targetDataSource", () -> DataTransferUtil.importCsvFrom(file).parameterSetter(setter).to((DataSource) null, sql));
+        assertArgument("insertSql", () -> DataTransferUtil.importCsvFrom(file).parameterSetter(setter).to(ds, " "));
+        assertArgument("conn", () -> DataTransferUtil.importCsvFrom(file).parameterSetter(setter).to((Connection) null, sql));
+        assertArgument("insertSql", () -> DataTransferUtil.importCsvFrom(file).parameterSetter(setter).to(conn, null));
+        assertArgument("stmt", () -> DataTransferUtil.importCsvFrom(file).parameterSetter(setter).to((PreparedStatement) null));
+        verifyNoInteractions(file, ds, conn);
+
+        // As for the positional overloads, an invalid target argument is reported even when the file is a directory.
+        final File directory = dir.toFile();
+        assertArgument("targetDataSource", () -> DataTransferUtil.importCsv(directory, (DataSource) null, sql, setter));
+        assertArgument("targetDataSource", () -> DataTransferUtil.importCsvFrom(directory).parameterSetter(setter).to((DataSource) null, sql));
+        assertArgument("conn", () -> DataTransferUtil.importCsvFrom(directory).parameterSetter(setter).to((Connection) null, sql));
+        assertArgument("stmt", () -> DataTransferUtil.importCsvFrom(directory).parameterSetter(setter).to((PreparedStatement) null));
+        assertArgument("'file' must not be a directory", () -> DataTransferUtil.importCsvFrom(directory).parameterSetter(setter).to(ds, sql));
+        verifyNoInteractions(ds);
+    }
+
+    @Test
     void datasetImportBuilderValidatesTargetArgumentsBeforeAccessingDataset() {
         final Dataset mockDataset = spy(Dataset.rows(List.of("col1"), new Object[0][]));
         final DataTransferUtil.DatasetImportBuilder builder = DataTransferUtil.importFrom(mockDataset).columns(List.of("col1"));

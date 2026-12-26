@@ -92,6 +92,16 @@ abstract class DaoConditions {
         return column(name);
     }
 
+    /**
+     * Normalizes the text of a raw subquery of a named statement; by default the same as a predicate expression.
+     *
+     * @param sql the subquery, which the builder embeds verbatim
+     * @return the original string instance if unchanged, otherwise the rewrite
+     */
+    String rawQuery(final String sql) {
+        return normalize(sql, false);
+    }
+
     // Application subclasses may compute an operand on demand. Reading it an extra
     // time before binding can select a different row.
     static boolean isBuiltIn(final Condition cond) {
@@ -256,6 +266,11 @@ abstract class DaoConditions {
         @Override
         String table(final String name) {
             return delegate.table(name);
+        }
+
+        @Override
+        String rawQuery(final String sql) {
+            return delegate.rawQuery(sql);
         }
     }
 
@@ -604,7 +619,7 @@ abstract class DaoConditions {
             if (!named) {
                 return query;
             }
-            final String sql = normalize(query.rawSql(), false);
+            final String sql = rawQuery(query.rawSql());
             if (sql == query.rawSql()) {
                 return query;
             }

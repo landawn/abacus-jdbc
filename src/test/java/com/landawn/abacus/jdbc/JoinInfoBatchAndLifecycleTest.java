@@ -1117,6 +1117,89 @@ class JoinInfoBatchAndLifecycleTest extends TestBase {
         }
     }
 
+    // A Map-valued @JoinedBy property is not a sub-entity for the query builder, which would select it as a column.
+    @Test
+    void defaultSelect_referencedEntityWithMapJoinProperty_omitsTheJoinProperty() {
+        final JoinInfo direct = new JoinInfo(MapJoinTeam.class, "map_join_team", "members", false);
+        final JoinInfo linked = new JoinInfo(MapJoinTeam.class, "map_join_team", "linkedMembers", false);
+        final String expected = "id AS \"id\", team_id AS \"teamId\", name AS \"name\"";
+
+        for (final Dsl dsl : new Dsl[] { PSC, Dsl.PAC, Dsl.PLC }) {
+            for (final JoinInfo join : List.of(direct, linked)) {
+                for (final String sql : List.of(join.selectSqlPlan(dsl)._1.apply(null), join.batchSelectSqlPlan(dsl)._1.apply(null, 1),
+                        join.batchSelectSqlPlan(dsl)._1.apply(null, 3))) {
+                    assertFalse(sql.toLowerCase().contains("badge"), sql);
+                }
+            }
+        }
+
+        assertEquals("SELECT " + expected + " FROM map_join_member WHERE team_id = ?", direct.selectSqlPlan(PSC)._1.apply(null));
+        assertEquals("SELECT " + expected + " FROM map_join_member WHERE team_id IN (?, ?)", direct.batchSelectSqlPlan(PSC)._1.apply(null, 2));
+        assertEquals("SELECT " + expected + " FROM map_join_member WHERE id IN (SELECT member_id AS \"memberId\" FROM map_join_link WHERE team_id = ?)",
+                linked.selectSqlPlan(PSC)._1.apply(null));
+
+        // The entity's table alias qualifies the columns as it does for an entity without join properties.
+        final JoinInfo aliased = new JoinInfo(MapJoinTeam.class, "map_join_team", "aliasedMembers", false);
+        final JoinInfo aliasedLinked = new JoinInfo(MapJoinTeam.class, "map_join_team", "aliasedLinkedMembers", false);
+        final String qualified = "m.id AS \"id\", m.team_id AS \"teamId\", m.name AS \"name\"";
+        assertEquals("SELECT " + qualified + " FROM map_join_member m WHERE m.team_id = ?", aliased.selectSqlPlan(PSC)._1.apply(null));
+        assertEquals("SELECT " + qualified + " FROM map_join_member m WHERE m.team_id IN (?, ?)", aliased.batchSelectSqlPlan(PSC)._1.apply(null, 2));
+        assertEquals("SELECT " + qualified + " FROM map_join_member m WHERE m.id IN (SELECT member_id AS \"memberId\" FROM map_join_link WHERE team_id = ?)",
+                aliasedLinked.selectSqlPlan(PSC)._1.apply(null));
+    }
+
+    @Tag("integration")
+    @Test
+    void loadJoinEntities_referencedEntityWithMapJoinProperty_loadsThroughEveryPlan() throws Exception {
+        final JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:join_map_referenced_" + System.nanoTime());
+
+        try (Connection conn = ds.getConnection();
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE map_join_team (id BIGINT PRIMARY KEY)");
+            stmt.execute("CREATE TABLE map_join_member (id BIGINT PRIMARY KEY, team_id BIGINT, name VARCHAR(32))");
+            stmt.execute("CREATE TABLE map_join_badge (id BIGINT PRIMARY KEY, member_id BIGINT, label VARCHAR(32))");
+            stmt.execute("CREATE TABLE map_join_link (team_id BIGINT, member_id BIGINT)");
+            stmt.execute("INSERT INTO map_join_team VALUES (1), (2)");
+            stmt.execute("INSERT INTO map_join_member VALUES (10, 1, 'a'), (11, 1, 'b'), (20, 2, 'c')");
+            stmt.execute("INSERT INTO map_join_badge VALUES (100, 10, 'gold')");
+            stmt.execute("INSERT INTO map_join_link VALUES (1, 20), (2, 10), (2, 11)");
+
+            final MapJoinTeamDao teamDao = JdbcUtil.createDao(MapJoinTeamDao.class, ds);
+            // The only association of this DAO's entity is the Map-valued one.
+            final MapJoinMemberDao memberDao = JdbcUtil.createDao(MapJoinMemberDao.class, ds);
+
+            // One owner uses the single-owner plan, two owners the batch plan.
+            final MapJoinTeam single = teamDao.getOrNull(1L);
+            teamDao.loadJoinEntities(single, "members");
+            assertEquals(List.of("a", "b"), memberNames(single.getMembers()));
+            teamDao.loadJoinEntities(single, "linkedMembers");
+            assertEquals(List.of("c"), memberNames(single.getLinkedMembers()));
+
+            final List<MapJoinTeam> teams = List.of(teamDao.getOrNull(1L), teamDao.getOrNull(2L));
+            teamDao.loadJoinEntities(teams, "members");
+            assertEquals(List.of("a", "b"), memberNames(teams.get(0).getMembers()));
+            assertEquals(List.of("c"), memberNames(teams.get(1).getMembers()));
+            teamDao.loadJoinEntities(teams, "linkedMembers");
+            assertEquals(List.of("c"), memberNames(teams.get(0).getLinkedMembers()));
+            assertEquals(List.of("a", "b"), memberNames(teams.get(1).getLinkedMembers()));
+
+            // The association of the referenced entity is left for its own load.
+            final MapJoinMember member = teams.get(1).getLinkedMembers().stream().filter(it -> it.getId() == 10L).findFirst().orElseThrow();
+            assertNull(member.getBadge());
+            memberDao.loadAllJoinEntities(member);
+            assertEquals(java.util.Set.of(10L), member.getBadge().keySet());
+            assertEquals("gold", member.getBadge().get(10L).getLabel());
+
+            final MapJoinMember found = memberDao.findFirst(null, true, Filters.eq("id", 10L)).orElseThrow();
+            assertEquals("gold", found.getBadge().get(10L).getLabel());
+        }
+    }
+
+    private static List<String> memberNames(final List<MapJoinMember> members) {
+        return members.stream().map(MapJoinMember::getName).sorted().toList();
+    }
+
     // ---- Projection, quoted identifiers & grouping ----
 
     @Tag("integration")
@@ -2109,6 +2192,67 @@ class JoinInfoBatchAndLifecycleTest extends TestBase {
     }
 
     public interface PartialKeyChildDao extends UncheckedCrudDao<PartialKeyChild, Long, PartialKeyChildDao> {
+    }
+
+    @Data
+    @Table("map_join_team")
+    public static class MapJoinTeam {
+        @Id
+        private Long id;
+        @JoinedBy("id = teamId")
+        private List<MapJoinMember> members;
+        @JoinedBy("id = JoinInfoBatchAndLifecycleTest$MapJoinLink.teamId, JoinInfoBatchAndLifecycleTest$MapJoinLink.memberId = id")
+        private List<MapJoinMember> linkedMembers;
+        @JoinedBy("id = teamId")
+        private List<MapJoinAliasedMember> aliasedMembers;
+        @JoinedBy("id = JoinInfoBatchAndLifecycleTest$MapJoinLink.teamId, JoinInfoBatchAndLifecycleTest$MapJoinLink.memberId = id")
+        private List<MapJoinAliasedMember> aliasedLinkedMembers;
+    }
+
+    @Data
+    @Table("map_join_member")
+    public static class MapJoinMember {
+        @Id
+        private Long id;
+        private long teamId;
+        private String name;
+        @JoinedBy("id = memberId")
+        private Map<Long, MapJoinBadge> badge;
+    }
+
+    @Data
+    @Table(name = "map_join_member", alias = "m")
+    public static class MapJoinAliasedMember {
+        @Id
+        private Long id;
+        private long teamId;
+        private String name;
+        @JoinedBy("id = memberId")
+        private Map<Long, MapJoinBadge> badge;
+    }
+
+    @Data
+    @Table("map_join_badge")
+    public static class MapJoinBadge {
+        @Id
+        private Long id;
+        private long memberId;
+        private String label;
+    }
+
+    @Data
+    @Table("map_join_link")
+    public static class MapJoinLink {
+        private long teamId;
+        private long memberId;
+    }
+
+    public interface MapJoinTeamDao
+            extends UncheckedCrudDao<MapJoinTeam, Long, MapJoinTeamDao>, UncheckedCrudJoinEntityHelper<MapJoinTeam, Long, MapJoinTeamDao> {
+    }
+
+    public interface MapJoinMemberDao
+            extends UncheckedCrudDao<MapJoinMember, Long, MapJoinMemberDao>, UncheckedCrudJoinEntityHelper<MapJoinMember, Long, MapJoinMemberDao> {
     }
 
     @Data

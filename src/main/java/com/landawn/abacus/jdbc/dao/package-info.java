@@ -37,7 +37,9 @@
  * statement does fail with {@link UnsupportedOperationException} — after the SQL argument itself
  * has been validated, so a {@code null} or empty statement still yields
  * {@link IllegalArgumentException}. The same runtime check applies to the {@code save}, {@code batchSave},
- * {@code insert} and {@code batchInsert} overloads of the non-update variants that take a named insert SQL.</p>
+ * {@code insert} and {@code batchInsert} overloads of the non-update variants that take a named insert SQL.
+ * A DAO interface follows one mutation policy: combining a read-only variant with a non-update or full DAO,
+ * or a non-update variant with a full DAO, is rejected with {@link IllegalArgumentException} when the DAO is created.</p>
  *
  * <p>{@link com.landawn.abacus.jdbc.dao.JoinEntityHelper} and
  * {@link com.landawn.abacus.jdbc.dao.CrudJoinEntityHelper} provide operations for entity

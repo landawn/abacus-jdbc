@@ -340,6 +340,25 @@ class DataTransferCsvImportTest extends DataTransferUtilTestSupport {
         verify(mockPreparedStatement).setString(3, null);
     }
 
+    // The class documentation ("CSV records") states that an empty line is a data row, not skipped, and that the
+    // terminator ending the last record adds no row.
+    @Test
+    void importCsv_emptyLines_areRowsButTheFinalLineTerminatorIsNot() throws SQLException {
+        final List<List<String>> rows = new ArrayList<>();
+
+        final long count = DataTransferUtil.importCsv(new StringReader("a,b\n\n1,2\r\n\r\n"), mockPreparedStatement,
+                (query, row) -> rows.add(Arrays.asList(row.clone())));
+
+        assertEquals(3, count);
+        assertEquals(List.of(Arrays.asList("", null), List.of("1", "2"), Arrays.asList("", null)), rows);
+        verify(mockPreparedStatement, times(3)).addBatch();
+
+        // As the first line, the empty line is the header, of one column.
+        rows.clear();
+        assertEquals(1, DataTransferUtil.importCsv(new StringReader("\n7\n"), mockPreparedStatement, (query, row) -> rows.add(Arrays.asList(row.clone()))));
+        assertEquals(List.of(List.of("7")), rows);
+    }
+
     @Test
     public void testImportCsv_RowWiderThanHeaderHasDescriptiveFailure() throws SQLException {
         final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,

@@ -220,6 +220,11 @@ public @interface Handler {
      * entry matches the full method name as a (case-sensitive) regular expression. This filter is ignored for
      * method-level usage.</p>
      *
+     * <p>Entries are tested in order. Empty entries are ignored, and a filter left without an entry matches no method.
+     * An entry that is not a valid regular expression still matches as a prefix; DAO initialization fails with
+     * {@link java.util.regex.PatternSyntaxException} only if a method name has to be matched against it as an
+     * expression (no earlier entry matched the name, and the name does not start with the entry).</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * @Handler(impl = ReadOnlyHandler.class, filter = {"find.*", "get.*", "query.*"})

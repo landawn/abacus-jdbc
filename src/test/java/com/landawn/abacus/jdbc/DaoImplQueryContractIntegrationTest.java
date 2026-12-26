@@ -121,6 +121,58 @@ public class DaoImplQueryContractIntegrationTest extends TestBase {
         }
     }
 
+    // With QueryOperation.DEFAULT the method name decides whether a Collection-returning SELECT reads one row or all rows.
+    interface NamedCollectionDao extends CrudDao<ReviewRow, Long, NamedCollectionDao> {
+        String IDS = "SELECT id FROM dao_review_row ORDER BY id";
+        String ROWS = "SELECT id, score FROM dao_review_row ORDER BY id";
+
+        @Query(IDS)
+        List<Long> listIds() throws SQLException;
+
+        @Query(IDS)
+        List<Long> getids() throws SQLException;
+
+        @Query(value = IDS, op = QueryOperation.list)
+        List<Long> getIdsOfAllRows() throws SQLException;
+
+        @Query(ROWS)
+        List<Long> getIds() throws SQLException;
+
+        @Query(ROWS)
+        List<Long> hasIds() throws SQLException;
+
+        @Query(ROWS)
+        List<Long> findOnlyOneId() throws SQLException;
+    }
+
+    @Test
+    void collectionReturn_singleResultNamePrefix_readsOneRowAsItsColumnValues() throws SQLException {
+        final JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:dao_named_collection");
+        try (Connection connection = ds.getConnection();
+             Statement statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE dao_review_row (id BIGINT PRIMARY KEY, score INTEGER)");
+            statement.execute("INSERT INTO dao_review_row VALUES (1, 10), (2, 20)");
+            final NamedCollectionDao dao = JdbcUtil.createDao(NamedCollectionDao.class, ds);
+
+            // Other names, and a prefix not followed by an upper-case letter, read every row: one element per row.
+            assertEquals(List.of(1L, 2L), dao.listIds());
+            assertEquals(List.of(1L, 2L), dao.getids());
+            assertEquals(List.of(1L, 2L), dao.getIdsOfAllRows());
+
+            // A single-result prefix reads one row and returns its column values, whatever element type is declared.
+            final List<?> firstRow = dao.getIds();
+            assertEquals(2, firstRow.size());
+            assertEquals(1L, ((Number) firstRow.get(0)).longValue());
+            assertEquals(10, ((Number) firstRow.get(1)).intValue());
+            assertEquals(firstRow, dao.hasIds());
+            assertThrows(DuplicateResultException.class, dao::findOnlyOneId);
+
+            statement.execute("DELETE FROM dao_review_row WHERE id = 2");
+            assertEquals(firstRow, dao.findOnlyOneId());
+        }
+    }
+
     interface ScalarBatchDao extends CrudDao<ReviewRow, Long, ScalarBatchDao> {
         @Query(value = "INSERT INTO dao_review_row (score) VALUES (?)", batch = true, collectionAsSingleParameter = true)
         void insertScores(List<Integer> scores, int batchSize) throws SQLException;

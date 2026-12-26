@@ -1017,6 +1017,43 @@ public class JdbcCodeGenerationTypeQualificationTest extends JdbcCodeGenerationU
         }
 
         @Test
+        void baseQualifiedByAJavaLangType_suppliesItsMemberTypes(@TempDir final Path directory) throws IOException {
+            // "System.Logger" is no fully qualified name: System is the java.lang type, and its member Logger declares Level.
+            final String type = "address.Level";
+            assertCompilesField("OrderHistory", type, generateNested(type, "public interface address extends System.Logger { }"), directory);
+        }
+
+        @Test
+        void baseQualifiedByATypeOfTheGeneratedPackage_suppliesItsMemberTypes() {
+            final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                    EntityCodeConfig.builder()
+                            .packageName("com.landawn.abacus.jdbc")
+                            .className("OrderHistory")
+                            .fieldTypeConverter((entity, field, column, type) -> "status".equals(column) ? "address.PublicNested" : type)
+                            .additionalClassBodySource("static class address extends JdbcCodeGenerationTypeQualificationTest.NestedHolder { }")
+                            .build());
+
+            assertTrue(code.contains("private address.PublicNested status;"), code);
+        }
+
+        @Test
+        void baseOfAnOnDemandImport_suppliesItsMemberTypes(@TempDir final Path directory) throws IOException {
+            for (final List<String> source : List.of(List.of("java.util.*", "Map<String, String>", "address.Entry<String, String>"),
+                    List.of("static java.lang.System.*", "Logger", "address.Level"))) {
+                final String type = source.get(2);
+                final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,
+                        EntityCodeConfig.builder()
+                                .className("OrderHistory")
+                                .classNamesToImport(List.of(source.get(0)))
+                                .fieldTypeConverter((entity, field, column, original) -> "status".equals(column) ? type : original)
+                                .additionalClassBodySource("public interface address extends " + source.get(1) + " { }")
+                                .build());
+
+                assertCompilesField("OrderHistory", type, code, directory);
+            }
+        }
+
+        @Test
         void sealedMemberInheritsEntryFromAnImportedMapBeforeThePermitsClause(@TempDir final Path directory) throws IOException {
             final String type = "address.Entry<String, String>";
             final String code = JdbcCodeGenerationUtil.generateEntityClass("order_history", resultSet,

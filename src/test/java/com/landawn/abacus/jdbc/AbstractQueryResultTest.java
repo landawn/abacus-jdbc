@@ -20,6 +20,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.math.BigInteger;
 import java.sql.Array;
 import java.sql.Blob;
 import java.sql.CallableStatement;
@@ -389,6 +390,29 @@ class AbstractQueryResultTest extends AbstractQueryTestSupport {
         when(rs.getObject(1)).thenReturn("second");
 
         assertThrows(DuplicateResultException.class, () -> query.queryForUniqueValue(String.class));
+    }
+
+    // Documented: a value the target type cannot convert fails with the type handler's own exception, and a unique read
+    // converts the first row before it looks for a second one.
+    @ParameterizedTest
+    @ValueSource(strings = { "singleValue", "singleNonNull", "uniqueValue", "uniqueNonNull" })
+    public void queryForValue_unconvertibleValueWithSecondRow_failsWithTheConversionException(final String method) throws SQLException {
+        final ResultSet rs = Mockito.mock(ResultSet.class);
+        when(preparedStatement.executeQuery()).thenReturn(rs);
+        when(rs.next()).thenReturn(true, true, false);
+        when(rs.getObject(1)).thenReturn("a");
+        when(rs.getString(1)).thenReturn("a");
+        final Type<BigInteger> type = Type.of(BigInteger.class);
+
+        assertThrows(NumberFormatException.class, () -> {
+            switch (method) {
+                case "singleValue" -> query.queryForSingleValue(type);
+                case "singleNonNull" -> query.queryForSingleNonNull(type);
+                case "uniqueValue" -> query.queryForUniqueValue(type);
+                default -> query.queryForUniqueNonNull(type);
+            }
+        });
+        verify(rs).close();
     }
 
     // Closed-query state is checked before null functional-argument validation.

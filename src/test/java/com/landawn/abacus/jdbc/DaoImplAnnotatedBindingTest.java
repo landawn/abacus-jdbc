@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -37,6 +38,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Timestamp;
+import java.time.Duration;
 import java.util.AbstractCollection;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -2060,6 +2062,140 @@ class DaoImplAnnotatedBindingTest extends DaoImplAnnotatedQueryTestSupport {
             assertEquals(0, dao.count(Filters.expr("id--score > 1 # ORDER BY id\n AND score > 2 ORDER BY id")));
             final String sql = preparedSql();
             assertTrue(sql.endsWith("WHERE ID- -SCORE > 1 AND SCORE > 2"), sql);
+        }
+
+        // The first count of a DAO without a configured dialect compares the cut point with a MySQL reading. There the
+        // # of an operator starts a comment that hides the closing parenthesis; that reading must not reject the literal.
+        @ParameterizedTest
+        @ValueSource(strings = { "(name #>> '{a}') IS NOT NULL", "(name #> '{a,b}') IS NOT NULL", "COALESCE(name #>> '{a}', 'x') = 'x'" })
+        void count_postgresHashOperatorInsideParentheses_stripsTheOuterOrderOnTheFirstCall(final String predicate) throws SQLException {
+            when(database.getDatabaseProductName()).thenReturn("PostgreSQL");
+            final LimitDao dao = create(LimitDao.class);
+
+            assertEquals(0, dao.count(Filters.expr(predicate + " ORDER BY id")));
+
+            final String sql = preparedSql();
+            assertTrue(sql.endsWith("WHERE " + predicate.toUpperCase(Locale.ROOT)), sql);
+        }
+
+        @Test
+        void count_sqlServerTempTableInSubquery_stripsTheOuterOrderOnTheFirstCall() throws SQLException {
+            when(database.getDatabaseProductName()).thenReturn("Microsoft SQL Server");
+            final LimitDao dao = create(LimitDao.class);
+
+            assertEquals(0, dao.count(Filters.expr("id IN (SELECT id FROM #recent) ORDER BY id")));
+
+            final String sql = preparedSql();
+            assertTrue(sql.endsWith("WHERE ID IN (SELECT ID FROM #RECENT)"), sql);
+        }
+
+        static Stream<Arguments> hashTextTheBuilderDrops() {
+            return Stream.of(Arguments.of("PostgreSQL", "score = id # 1 AND id = 5"), Arguments.of("PostgreSQL", "(score #(id)) > 0 AND id = 5"),
+                    Arguments.of("PostgreSQL", "score = id#1 AND id = 5"), Arguments.of("Oracle", "serial# = 5 AND id = 5"),
+                    Arguments.of("Oracle", "id = t.serial# AND score = 5"), Arguments.of("DB2", "f(serial#, 1) = 2 AND id = 5"),
+                    Arguments.of("Microsoft SQL Server", "item# = 5 AND id = 5"), Arguments.of("H2", "id > 0 # note"),
+                    // A name character after the '#' does not make it a temporary table: that depends on the text before it.
+                    Arguments.of("PostgreSQL", "score = id #1 AND id = 5"), Arguments.of("PostgreSQL", "score = id #name AND id = 5"),
+                    Arguments.of("PostgreSQL", "(score)#3 = 5 AND id = 5"),
+                    Arguments.of("Microsoft SQL Server", "id IN (SELECT #recent.id FROM #recent) AND score = 5"),
+                    Arguments.of("Microsoft SQL Server", "id IN (SELECT id FROM #recent WHERE #recent.score = 2) AND score = 5"));
+        }
+
+        // On these databases '#' is an operator or a name character. A DAO without a configured dialect renders its SQL with
+        // a builder that reads '#' as a MySQL comment, so "DELETE ... WHERE score = id # 1 AND id = 5" was sent as
+        // "DELETE ... WHERE score = id". No statement may be prepared from such a literal.
+        @ParameterizedTest
+        @MethodSource("hashTextTheBuilderDrops")
+        void write_hashTheBuilderWouldDropAsACommentOnADatabaseWithoutHashComments_isRejected(final String product, final String predicate)
+                throws SQLException {
+            when(database.getDatabaseProductName()).thenReturn(product);
+            final RecordDao dao = create(RecordDao.class);
+
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> dao.delete(Filters.expr(predicate)));
+            assertTrue(failure.getMessage().contains("'#' is SQL text"), failure.getMessage());
+            assertThrows(IllegalArgumentException.class, () -> dao.update(Map.of("name", "x"), Filters.expr(predicate)));
+            assertThrows(IllegalArgumentException.class, () -> dao.list(Filters.and(Filters.expr(predicate), Filters.eq("id", 1L))));
+            assertThrows(IllegalArgumentException.class, () -> dao.findFirst(Filters.expr(predicate + " ORDER BY id")));
+            assertThrows(IllegalArgumentException.class, () -> dao.count(Filters.expr(predicate + " ORDER BY id")));
+            verify(connection, never()).prepareStatement(anyString());
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "name #> '{a}' IS NULL AND id = 5", "name #>> '{a}' = 'x' AND id = 5", "name #- '{a}' IS NULL AND id = 5",
+                "score ## id > 0 AND id = 5", "name = 'a # b' AND id = 5", "name <#> name < 1 AND id = 5", "\"serial#\" = 5 AND id = 5" })
+        void list_hashOperatorsAndQuotedTextTheBuilderKeeps_areRenderedUnchanged(final String predicate) throws SQLException {
+            when(database.getDatabaseProductName()).thenReturn("PostgreSQL");
+            final LimitDao dao = create(LimitDao.class);
+
+            assertTrue(dao.list(Filters.expr(predicate)).isEmpty());
+
+            final String sql = preparedSql();
+            assertTrue(sql.endsWith("WHERE " + predicate.toUpperCase(Locale.ROOT)), sql);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "name #> '{a}' IS NULL AND score = id # 1 AND id = 5", "score = id # 1 AND name #> '{a}' IS NULL",
+                "name #> '{a}' = $$a # b$$ AND score = id # 1" })
+        void list_droppedHashBesideKeptOnes_isRejected(final String predicate) throws SQLException {
+            when(database.getDatabaseProductName()).thenReturn("PostgreSQL");
+            final LimitDao dao = create(LimitDao.class);
+
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> dao.list(Filters.expr(predicate)));
+            assertTrue(failure.getMessage().contains("'#' is SQL text"), failure.getMessage());
+            verify(connection, never()).prepareStatement(anyString());
+        }
+
+        // The whole text is tokenized to find out what the builder does with a '#'. Doing that for each '#' took about 40 seconds
+        // here instead of well under one, so the limit is generous.
+        @Test
+        void list_manyHashOperators_tokenizesTheLiteralOnce() throws SQLException {
+            when(database.getDatabaseProductName()).thenReturn("PostgreSQL");
+            final LimitDao dao = create(LimitDao.class);
+            final String literal = "name #> '{a}' IS NULL AND ".repeat(20_000) + "id = 5";
+
+            assertTimeoutPreemptively(Duration.ofSeconds(15), () -> assertTrue(dao.list(Filters.expr(literal)).isEmpty()));
+        }
+
+        // The builder reads $$...$$ as quoted text on every database, so it drops nothing of it.
+        @ParameterizedTest
+        @ValueSource(strings = { "$$a # b$$", "$$a#b$$", "$q$a # b$q$" })
+        void list_hashInADollarQuotedStringOfADatabaseNotKnownToHaveThem_isRenderedUnchanged(final String text) throws SQLException {
+            when(database.getDatabaseProductName()).thenReturn("Vertica Database");
+            final LimitDao dao = create(LimitDao.class);
+
+            assertTrue(dao.list(Filters.expr("name = " + text + " AND id = 5")).isEmpty());
+
+            final String sql = preparedSql();
+            assertTrue(sql.contains(text.toUpperCase(Locale.ROOT) + " AND ID = 5"), sql);
+        }
+
+        @Test
+        void list_postgresHashOperatorWithAConfiguredDialect_isRenderedUnchanged() throws SQLException {
+            final LimitDao dao = dialect("PostgreSQL");
+
+            assertTrue(dao.list(Filters.expr("score = id # 1 AND id = 5")).isEmpty());
+
+            final String sql = preparedSql();
+            assertTrue(sql.endsWith("WHERE SCORE = ID # 1 AND ID = 5"), sql);
+        }
+
+        // The builder embeds the text of a raw subquery verbatim, so nothing of it is dropped, also in a named statement.
+        @ParameterizedTest
+        @ValueSource(strings = { "SELECT ID FROM T WHERE SCORE # 1 = 0 AND ID = 5", "SELECT ID FROM OBJ# WHERE SERIAL# = 5" })
+        void prepare_rawSubqueryWithAHash_isEmbeddedUnchanged(final String subquery) throws SQLException {
+            when(database.getDatabaseProductName()).thenReturn("Oracle");
+            final Condition cond = Filters.in("id", Filters.subQuery(subquery));
+
+            create(RecordDao.class).prepareNamedQuery(cond).close();
+
+            final String named = preparedSql();
+            assertTrue(named.contains(subquery), named);
+            clearInvocations(connection);
+
+            create(RecordDao.class).prepareQuery(cond).close();
+
+            final String positional = preparedSql();
+            assertTrue(positional.contains(subquery), positional);
         }
 
         @ParameterizedTest

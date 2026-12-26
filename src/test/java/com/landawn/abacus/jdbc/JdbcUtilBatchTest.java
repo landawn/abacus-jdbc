@@ -826,6 +826,39 @@ class JdbcUtilBatchTest extends JdbcUtilTestSupport {
         verify(mockConnection, never()).close();
     }
 
+    @ParameterizedTest(name = "manual-commit connection, largeBatch={0}, failSecondBatch={1}")
+    @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+    void executeBatchUpdate_manualCommitConnection_leavesCompletionToTheCaller(final boolean largeBatch, final boolean failSecondBatch) throws SQLException {
+        final SQLException failure = new SQLException("second batch failed");
+        when(mockConnection.getAutoCommit()).thenReturn(false);
+        if (largeBatch) {
+            final var stubbing = when(mockPreparedStatement.executeLargeBatch()).thenReturn(new long[] { 1, 1 });
+            if (failSecondBatch) {
+                stubbing.thenThrow(failure);
+            }
+        } else {
+            final var stubbing = when(mockPreparedStatement.executeBatch()).thenReturn(new int[] { 1, 1 });
+            if (failSecondBatch) {
+                stubbing.thenThrow(failure);
+            }
+        }
+        final List<Object[]> parameters = List.of(new Object[] { 1 }, new Object[] { 2 }, new Object[] { 3 });
+
+        if (failSecondBatch) {
+            assertSame(failure, assertThrows(SQLException.class, () -> executeConfiguredBatch(largeBatch, parameters)));
+        } else {
+            assertEquals(4, executeConfiguredBatch(largeBatch, parameters));
+        }
+
+        // The first batch stays pending in the caller's transaction, also after the failure.
+        verify(mockPreparedStatement, times(3)).addBatch();
+        verify(mockConnection, never()).setAutoCommit(anyBoolean());
+        verify(mockConnection, never()).commit();
+        verify(mockConnection, never()).rollback();
+        verify(mockPreparedStatement).close();
+        verify(mockConnection, never()).close();
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
     void emptyBatchesDoNotTouchCallerConnection(final boolean largeBatch) throws SQLException {

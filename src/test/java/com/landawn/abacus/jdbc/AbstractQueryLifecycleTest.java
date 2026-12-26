@@ -440,6 +440,62 @@ class AbstractQueryLifecycleTest extends AbstractQueryTestSupport {
     }
 
     @Test
+    void onClose_deferredTransactionExpiryInsideParameterSetter_leavesReusableQueryOpen() throws Exception {
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        when(ds.getConnection()).thenReturn(conn);
+        when(conn.getAutoCommit()).thenReturn(true);
+        when(conn.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_READ_COMMITTED);
+
+        final SqlTransaction tran = JdbcUtil.beginTransaction(ds);
+        try {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            final TransactionalOnCloseTestQuery txQuery = new TransactionalOnCloseTestQuery(stmt, tran).closeAfterExecution(false);
+            final AtomicInteger handlerCalls = new AtomicInteger();
+
+            // The transaction completes between onClose's check outside the monitor and the one inside it. The rejection
+            // leaves a query kept for reuse open, so the parameter setter it passes through must not close the query either,
+            // exactly as for a rejection by the check outside the monitor.
+            assertThrows(IllegalStateException.class, () -> txQuery.settParameters(q -> q.onClose(handlerCalls::incrementAndGet)));
+
+            assertFalse(txQuery.isClosed, "a rejected onClose must not close a reusable query through the setter it was called from");
+            verify(stmt, never()).close();
+
+            txQuery.close();
+            assertEquals(0, handlerCalls.get(), "the rejected handler was not registered");
+            verify(stmt, times(1)).close();
+        } finally {
+            tran.close();
+        }
+    }
+
+    @Test
+    void onClose_transactionExpiredBeforeCallInsideParameterSetter_leavesReusableQueryOpen() throws Exception {
+        final DataSource ds = mock(DataSource.class);
+        final Connection conn = mock(Connection.class);
+        when(ds.getConnection()).thenReturn(conn);
+        when(conn.getAutoCommit()).thenReturn(true);
+        when(conn.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_READ_COMMITTED);
+
+        final SqlTransaction tran = JdbcUtil.beginTransaction(ds);
+        try {
+            final PreparedStatement stmt = mock(PreparedStatement.class);
+            final TransactionalOnCloseTestQuery txQuery = new TransactionalOnCloseTestQuery(stmt, tran).closeAfterExecution(false);
+            txQuery.commitAfterOuterCheck = false;
+            tran.commit();
+
+            assertThrows(IllegalStateException.class, () -> txQuery.settParameters(q -> q.onClose(() -> {
+            })));
+
+            assertFalse(txQuery.isClosed);
+            verify(stmt, never()).close();
+            txQuery.close();
+        } finally {
+            tran.close();
+        }
+    }
+
+    @Test
     void clearParametersAndClearBatch_fluentClosedAndFailureLifecycle() throws SQLException {
         final PreparedStatement ps = mock(PreparedStatement.class);
         final PreparedQuery pq = new PreparedQuery(ps);

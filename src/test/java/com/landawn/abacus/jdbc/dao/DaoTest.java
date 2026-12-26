@@ -3,6 +3,7 @@ package com.landawn.abacus.jdbc.dao;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -36,7 +37,9 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
 
 import javax.sql.DataSource;
@@ -80,6 +83,7 @@ import com.landawn.abacus.jdbc.dao.CrudDaoTest.IdAnnotatedEntity;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.ParsedSql;
 import com.landawn.abacus.query.condition.Condition;
+import com.landawn.abacus.util.ContinuableFuture;
 import com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray;
 import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.stream.Stream;
@@ -1062,6 +1066,71 @@ public class DaoTest extends TestBase {
 
         assertDoesNotThrow(() -> dao.runAsync(it -> observed[0] = it, executor).get());
         assertSame(dao, observed[0]);
+    }
+
+    // The documented failure contract of the async helpers on generated DAOs: a failure of the action, a checked
+    // SQLException included, stays in the returned future, while a rejected submission and an invalid argument are
+    // thrown by the call itself.
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    public void asyncHelpers_failingActionOrRejectedSubmission_reportTheFailureAsDocumented(final boolean unchecked) throws Exception {
+        final JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:dao_async_contract_" + UUID.randomUUID());
+
+        try (Connection keeper = ds.getConnection();
+             Statement stmt = keeper.createStatement()) {
+            stmt.execute("CREATE TABLE select_row(id BIGINT PRIMARY KEY, name VARCHAR)");
+            stmt.execute("INSERT INTO select_row VALUES(1,'a')");
+
+            if (unchecked) {
+                final ReadOpsTest.UncheckedSelectRowDao dao = JdbcUtil.createDao(ReadOpsTest.UncheckedSelectRowDao.class, ds);
+                assertAsyncFailureContract(dao);
+
+                // An unchecked DAO passed to the action reports its own SQL failures unchecked.
+                final ContinuableFuture<Integer> failedCount = dao.callAsync(d -> d.count(Filters.expr("no_such_column = 1")), Runnable::run);
+                assertInstanceOf(UncheckedSQLException.class, assertThrows(ExecutionException.class, failedCount::get).getCause());
+            } else {
+                final ReadOpsTest.SelectRowDao dao = JdbcUtil.createDao(ReadOpsTest.SelectRowDao.class, ds);
+                assertAsyncFailureContract(dao);
+
+                final ContinuableFuture<Integer> failedCount = dao.callAsync(d -> d.count(Filters.expr("no_such_column = 1")), Runnable::run);
+                assertInstanceOf(SQLException.class, assertThrows(ExecutionException.class, failedCount::get).getCause());
+            }
+        }
+    }
+
+    private static <TD extends DaoBase<ReadOpsTest.SelectRow, TD>> void assertAsyncFailureContract(final TD dao) throws Exception {
+        final Executor inline = Runnable::run;
+        final SQLException failure = new SQLException("boom", "S0001");
+
+        assertSame(dao, dao.callAsync(d -> d, inline).get());
+        assertEquals(Integer.valueOf(1), dao.callAsync(d -> 1, inline).get());
+
+        final ContinuableFuture<Object> failedCall = dao.callAsync(d -> {
+            throw failure;
+        }, inline);
+        assertSame(failure, assertThrows(ExecutionException.class, failedCall::get).getCause());
+
+        final ContinuableFuture<Void> failedRun = dao.runAsync(d -> {
+            throw failure;
+        }, inline);
+        assertSame(failure, assertThrows(ExecutionException.class, failedRun::get).getCause());
+
+        final RejectedExecutionException rejection = new RejectedExecutionException("full");
+        final Executor rejecting = task -> {
+            throw rejection;
+        };
+        assertSame(rejection, assertThrows(RejectedExecutionException.class, () -> dao.callAsync(d -> 1, rejecting)));
+        assertSame(rejection, assertThrows(RejectedExecutionException.class, () -> dao.runAsync(d -> {
+        }, rejecting)));
+
+        assertThrows(IllegalArgumentException.class, () -> dao.callAsync(null));
+        assertThrows(IllegalArgumentException.class, () -> dao.callAsync(null, inline));
+        assertThrows(IllegalArgumentException.class, () -> dao.callAsync(d -> 1, null));
+        assertThrows(IllegalArgumentException.class, () -> dao.runAsync(null));
+        assertThrows(IllegalArgumentException.class, () -> dao.runAsync(null, inline));
+        assertThrows(IllegalArgumentException.class, () -> dao.runAsync(d -> {
+        }, null));
     }
 
     // ==================== Forwarded Selection Observer ====================

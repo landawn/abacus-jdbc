@@ -138,6 +138,14 @@ public class DaoImplQueryValidationTest extends TestBase {
         verifyNoInteractions(dataSource);
     }
 
+    // The counterpart of the Positional*Dao rejections: bound once as a single value, a Map needs no parameter names.
+    @Test
+    void createDao_positionalSqlWithMapAsSingleParameter_isAccepted() {
+        final DataSource dataSource = mock(DataSource.class);
+        assertDoesNotThrow(() -> JdbcUtil.createDao(PositionalSingleValueMapDao.class, dataSource));
+        verifyNoInteractions(dataSource);
+    }
+
     interface DynamicBindingsDao extends CrudDao<Record, Long, DynamicBindingsDao> {
         @Query(value = "SELECT id FROM validation_record WHERE {where}", fragmentsContainNamedParameters = true)
         Long read(@SqlFragment("where") String where, @Bind("id") long id) throws SQLException;
@@ -227,6 +235,41 @@ public class DaoImplQueryValidationTest extends TestBase {
         verifyNoInteractions(source);
     }
 
+    /** Re-declares the three public methods of {@code Object} a proxy answers itself, as an interface may do to document them. */
+    interface DescribedDao {
+        @Override
+        String toString();
+
+        @Override
+        int hashCode();
+
+        @Override
+        boolean equals(Object other);
+    }
+
+    interface ObjectMethodsCheckedDao extends CrudDao<Record, Long, ObjectMethodsCheckedDao>, DescribedDao {
+    }
+
+    interface ObjectMethodsUncheckedDao extends UncheckedCrudDao<Record, Long, ObjectMethodsUncheckedDao>, DescribedDao {
+        @Override
+        String toString();
+    }
+
+    @ParameterizedTest
+    @ValueSource(classes = { ObjectMethodsCheckedDao.class, ObjectMethodsUncheckedDao.class })
+    void createDao_interfaceRedeclaringObjectMethods_isCreatedAndTheProxyAnswersThem(final Class<? extends DaoBase> daoType) {
+        final DataSource source = mock(DataSource.class);
+        final Object dao = JdbcUtil.createDao(daoType, source);
+        final DescribedDao described = (DescribedDao) dao;
+
+        assertTrue(described.toString().startsWith(daoType.getSimpleName() + "Proxy@"), described::toString);
+        assertEquals(System.identityHashCode(dao), described.hashCode());
+        assertTrue(described.equals(dao));
+        assertFalse(described.equals(JdbcUtil.createDao(daoType, mock(DataSource.class))));
+        assertFalse(described.equals(null));
+        verifyNoInteractions(source);
+    }
+
     private static Stream<Arguments> invalidIdDeclarations() {
         return Stream.of(Arguments.of(MapIdDao.class, IllegalArgumentException.class, "can't be a Map"),
                 Arguments.of(NoIdDao.class, IllegalArgumentException.class, "at least one field annotated with @Id"),
@@ -287,6 +330,11 @@ public class DaoImplQueryValidationTest extends TestBase {
                 Arguments.of(StreamThrowsUncheckedSqlDao.class, UnsupportedOperationException.class, "lazily evaluated"),
                 Arguments.of(StreamThrowsSqlDao.class, UnsupportedOperationException.class, "lazily evaluated"),
                 Arguments.of(PositionalBindDao.class, UnsupportedOperationException.class, "@Bind parameters are defined for non-named query"),
+                // A sole unannotated bean, Map, EntityId or record supplies values by name, which positional SQL does not have.
+                Arguments.of(PositionalBeanDao.class, UnsupportedOperationException.class, "requires @Query with named parameters"),
+                Arguments.of(PositionalMapDao.class, UnsupportedOperationException.class, "requires @Query with named parameters"),
+                Arguments.of(PositionalEntityIdDao.class, UnsupportedOperationException.class, "requires @Query with named parameters"),
+                Arguments.of(PositionalRecordDao.class, UnsupportedOperationException.class, "requires @Query with named parameters"),
                 Arguments.of(BoundFragmentDao.class, UnsupportedOperationException.class, "@Bind cannot be combined with @SqlFragment on parameter[0]"),
                 Arguments.of(BoundFragmentListDao.class, UnsupportedOperationException.class, "@Bind cannot be combined with @SqlFragmentList on parameter[1]"),
                 Arguments.of(BoundProcedureFragmentDao.class, UnsupportedOperationException.class,
@@ -954,6 +1002,34 @@ public class DaoImplQueryValidationTest extends TestBase {
     interface PositionalBindDao extends CrudDao<Record, Long, PositionalBindDao> {
         @Query("SELECT id FROM validation_record WHERE id = ?")
         Long read(@Bind("id") long id) throws SQLException;
+    }
+
+    interface PositionalBeanDao extends CrudDao<Record, Long, PositionalBeanDao> {
+        @Query("SELECT id FROM validation_record WHERE id = ?")
+        Long read(Record probe) throws SQLException;
+    }
+
+    interface PositionalMapDao extends CrudDao<Record, Long, PositionalMapDao> {
+        @Query("SELECT id FROM validation_record WHERE id = ?")
+        Long read(Map<String, Object> probe) throws SQLException;
+    }
+
+    interface PositionalEntityIdDao extends CrudDao<Record, Long, PositionalEntityIdDao> {
+        @Query("SELECT id FROM validation_record WHERE id = ?")
+        Long read(EntityId id) throws SQLException;
+    }
+
+    record PositionalKey(long id) {
+    }
+
+    interface PositionalRecordDao extends CrudDao<Record, Long, PositionalRecordDao> {
+        @Query("SELECT id FROM validation_record WHERE id = ?")
+        Long read(PositionalKey key) throws SQLException;
+    }
+
+    interface PositionalSingleValueMapDao extends CrudDao<Record, Long, PositionalSingleValueMapDao> {
+        @Query(value = "SELECT id FROM validation_record WHERE name = ?", collectionAsSingleParameter = true)
+        Long read(Map<String, Object> value) throws SQLException;
     }
 
     // A fragment supplies SQL text. A second @Bind on it used to be silently ignored when another
@@ -3820,7 +3896,11 @@ public class DaoImplQueryValidationTest extends TestBase {
             assertNotNull(scan6.invoke(null, "id > 0 -- note\r\n AND id < 5", mysqlSyntax, null, null, null, predicateCtx));
             assertNotNull(scan6.invoke(null, "id > 0 -- note\n AND id < 5", mysqlSyntax, null, null, null, predicateCtx));
             assertNotNull(scan6.invoke(null, "id = #{id}", standardSyntax, h2Dao, null, null, predicateCtx));
-            assertNotNull(scan6.invoke(null, "id > 0 # note", standardSyntax, h2Dao, null, null, predicateCtx));
+            // H2 has no '#' comment, but the dialect-less builder would drop "# note": the literal is rejected, not truncated.
+            assertInstanceOf(IllegalArgumentException.class,
+                    assertThrows(InvocationTargetException.class, () -> scan6.invoke(null, "id > 0 # note", standardSyntax, h2Dao, null, null, predicateCtx))
+                            .getCause());
+            assertNotNull(scan6.invoke(null, "id > 0 # note", mysqlSyntax, null, null, null, predicateCtx));
             assertNotNull(scan6.invoke(null, "a - b", h2Syntax, null, null, null, columnCtx));
             assertThrows(InvocationTargetException.class, () -> scan6.invoke(null, "a -- note", h2Syntax, null, null, null, columnCtx));
 

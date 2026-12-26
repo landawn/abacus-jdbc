@@ -25,6 +25,8 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.URL;
 import java.sql.CallableStatement;
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
@@ -119,6 +121,10 @@ import com.landawn.abacus.util.stream.ObjIteratorEx;
  * the first result set closes, whether or not the query is reusable (the driver accepts no other statement on the connection
  * before that), and an error met while reading them is thrown the same way.</p>
  *
+ * <p>H2 serves a registered OUT parameter from the first row of the result set of the call (the function value for
+ * {@code {? = call ABS(?)}}) instead of from a parameter of its own. Read such a value with
+ * {@link #executeAndGetOutParameters()}; the methods that return both a result set and the OUT parameters cannot serve it.</p>
+ *
  * <p>Single-result and multi-result reads request forward fetching unless a direction was set on this query.
  * When the driver reports a result set but returns {@code null} from {@code getResultSet()}, these queries
  * advance to the next result so that subsequent rows remain available.</p>
@@ -186,6 +192,12 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * Lazily created; remains {@code null} until the first OUT parameter is registered.
      */
     List<Jdbc.OutParam> outParams;
+
+    /**
+     * Whether the driver serves OUT parameters from the current result set of the call (H2), see
+     * {@link #readsOutParametersFromCurrentResult()}. {@code null} until {@link #executeAndGetOutParameters()} first needs it.
+     */
+    private Boolean outParamsServedFromResult;
 
     /**
      * Creates a callable query that owns the supplied statement.
@@ -3530,9 +3542,16 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      *
      * <p>Before reading the OUT parameters, any remaining result sets and update counts produced by
      * the procedure are drained, because some drivers (notably SQL Server and Oracle) only finalize
-     * OUT parameter values once all results have been consumed. If that fails, a query that stays open for
-     * reuse or streams from MySQL Connector/J still attempts to discard the outstanding results. The first
+     * OUT parameter values once all results have been consumed. If looking up a result set or an update count fails
+     * on the way, a query that stays open for reuse or streams from MySQL Connector/J still attempts to discard the
+     * outstanding results; a failed advance to the next result ends the drain. The first
      * failure is thrown, with later ones suppressed on it, unless a {@link VirtualMachineError} takes precedence.</p>
+     *
+     * <p>H2 is the exception to that order. It has no OUT parameters of its own: a registered parameter is served from
+     * the first row of the result set of the call (the function value for {@code {? = call ABS(?)}}), and is lost once
+     * the statement advances past that result. On H2 the OUT parameters are therefore read first and the results are
+     * discarded afterwards. For the same reason, the methods that return both a result set and the OUT parameters
+     * ({@code queryAndGetOutParameters}, {@code listAndGetOutParameters}, ...) cannot serve an OUT parameter on H2.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3562,6 +3581,22 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         final var protection = protectInputs();
         try {
             final boolean isResultSet = executeStatement();
+            Jdbc.OutParamResult outParamResult = null;
+
+            // H2 has no OUT parameters of its own: its getters read the first row of the call's open result set, and
+            // fail with "No data is available" once the statement has advanced past that result. Read them first there.
+            if (isResultSet && N.notEmpty(outParams)) {
+                try {
+                    if (readsOutParametersFromCurrentResult()) {
+                        outputs = JdbcUtil.newOutParameterMap(outParams);
+                        outParamResult = JdbcUtil.readOutParameters(stmt, outParams, outputs);
+                    }
+                } catch (final Throwable failure) { // NOSONAR - also a VirtualMachineError of the product lookup
+                    // No iterator owns these results, and the drain below is skipped: release those of a reusable statement here.
+                    discardRemainingResultsIfStatementWillBeReused(failure);
+                    throw failure;
+                }
+            }
 
             // OUT parameters are final only after every result has been consumed. A false execute()
             // with update count -1 already marks the end, which some drivers reject advancing past.
@@ -3581,8 +3616,12 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
                 JdbcUtil.discardRemainingResults(stmt, streaming, current);
             }
 
-            outputs = JdbcUtil.newOutParameterMap(outParams);
-            return JdbcUtil.readOutParameters(stmt, outParams, outputs);
+            if (outParamResult == null) {
+                outputs = JdbcUtil.newOutParameterMap(outParams);
+                outParamResult = JdbcUtil.readOutParameters(stmt, outParams, outputs);
+            }
+
+            return outParamResult;
         } catch (final Throwable failure) { // NOSONAR - keep undeclared driver failures through cleanup
             primaryFailure = failure;
             throw failure;
@@ -3590,6 +3629,40 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             try (protection) {
                 closeAfterExtraction(null, outputs, primaryFailure, null, ResultShape.OTHER);
             }
+        }
+    }
+
+    /**
+     * Tests whether the driver serves OUT parameters from the current result set of the call instead of from parameters of
+     * its own. Only H2 does: the getters of its {@code CallableStatement} read the first row of the open result set (the
+     * value of {@code ABS(?)} for {@code {? = call ABS(?)}}), so they must be called before the statement advances past
+     * that result.
+     *
+     * <p>The lookup is an optional probe of a statement that has already executed. Its failure counts as "no", so that the
+     * results are discarded first as for every other driver; a {@link VirtualMachineError} still propagates.</p>
+     *
+     * @return {@code true} if the database is H2
+     */
+    private boolean readsOutParametersFromCurrentResult() {
+        if (outParamsServedFromResult != null) {
+            return outParamsServedFromResult;
+        }
+
+        try {
+            final Connection conn = stmt.getConnection();
+            final DatabaseMetaData metadata = conn == null ? null : conn.getMetaData();
+
+            final boolean isH2 = metadata != null && "H2".equalsIgnoreCase(metadata.getDatabaseProductName());
+            // The statement's database never changes, so a reusable query asks once. A failed lookup is not remembered.
+            outParamsServedFromResult = isH2;
+
+            return isH2;
+        } catch (final VirtualMachineError e) {
+            throw e;
+        } catch (final Throwable e) { // NOSONAR - pool proxies can throw undeclared checked exceptions
+            JdbcFailures.restoreInterruptIfInterrupted(e);
+            JdbcUtil.logSafely(() -> logger.debug(e, "Failed to identify the database product, discarding the results before reading the OUT parameters"));
+            return false;
         }
     }
 

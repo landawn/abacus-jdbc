@@ -3673,17 +3673,137 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     @Override
     public NamedQuery addBatchParameters(final Collection<?> batchParameters)
             throws IllegalStateException, IllegalArgumentException, SQLException, ClassCastException {
+        // Overridden only to document the named rows: the inherited method validates the collection and passes its
+        // iterator to addBatchParameters(Iterator), which this class overrides.
+        return super.addBatchParameters(batchParameters);
+    }
+
+    /**
+     * Adds one batch row per element, binding the element to the first named parameter of the SQL.
+     *
+     * <p>Each element is bound, through the {@link Type} registered for {@code type}, to every occurrence of the named
+     * parameter of the first placeholder, so a name the SQL repeats (as in {@code VALUES (:tag, :tag)}) receives the
+     * element at each of its positions. Values already bound to the other named parameters are retained for every row.
+     * A stream or reader bound to a repeated name is buffered once per row, as described in the class documentation.</p>
+     *
+     * <p>Unlike {@link #addBatchParameters(Collection)}, this method always binds an element as one value: a bean, map,
+     * collection or array does not supply several named parameters, and a {@code null} element is bound through
+     * {@code type}, also when the SQL has more than one placeholder.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * String sql = "INSERT INTO tags (name, slug) VALUES (:tag, :tag)";
+     * try (NamedQuery query = JdbcUtil.prepareNamedQuery(connection, sql)) {
+     *     query.addBatchParameters(List.of("java", "sql"), String.class)
+     *          .batchUpdate();
+     * }
+     * }</pre>
+     *
+     * @param <T> the type of elements in the batch parameters collection
+     * @param batchParameters the values, one per batch row. An empty collection adds no batch rows and returns this query unchanged.
+     * @param type the class whose registered {@code Type} binds each element
+     * @return this NamedQuery instance for method chaining
+     * @throws IllegalStateException if this query has already been closed, or was prepared in a {@code JdbcUtil} transaction and is called on
+     *         another thread or after that transaction has completed
+     * @throws IllegalArgumentException if {@code batchParameters} or {@code type} is {@code null}, {@code batchParameters.iterator()}
+     *         returns {@code null}, or a built-in conversion to {@link Timestamp} would overflow (this query is closed before the
+     *         exception is thrown)
+     * @throws RuntimeException if {@link Type#of(Class)} fails for {@code type}, for example because of a malformed custom type handler,
+     *         also for an empty collection; whatever it throws is rethrown after closing this query, before any row is bound
+     * @throws SQLException if buffering a repeated stream or reader, binding an element, or adding a row to the batch fails; this
+     *         query is closed before the exception is rethrown
+     * @see #addBatchParameters(Iterator, Class)
+     */
+    @Beta
+    @Override
+    public <T> NamedQuery addBatchParameters(final Collection<? extends T> batchParameters, final Class<T> type)
+            throws IllegalStateException, IllegalArgumentException, SQLException {
         assertNotClosed();
 
         checkArgNotNull(batchParameters, cs.batchParameters);
+        checkArgNotNull(type, cs.type);
 
-        final Iterator<?> iter = batchIteratorOrClose(batchParameters);
+        // As in the inherited method: resolve the type before the empty check, so that a malformed type also fails an empty batch.
+        final Type<T> declaredType = typeOrClose(type);
+        final Iterator<? extends T> iter = batchIteratorOrClose(batchParameters);
 
         if (iter == null) {
             return this;
         }
 
-        return addBatchParameters(iter);
+        return addTypedBatchParameters(iter, declaredType);
+    }
+
+    /**
+     * Adds one batch row per element of the iterator, binding the element to the first named parameter of the SQL.
+     *
+     * <p>As in {@link #addBatchParameters(Collection, Class)}, each element is bound as one value to every occurrence of
+     * the named parameter of the first placeholder, and values already bound to the other named parameters are retained
+     * for every row.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * String sql = "INSERT INTO holidays (starts_on, ends_on) VALUES (:day, :day)";
+     * Iterator<LocalDate> days = holidays.iterator();
+     * try (NamedQuery query = JdbcUtil.prepareNamedQuery(connection, sql)) {
+     *     query.addBatchParameters(days, LocalDate.class)
+     *          .batchUpdate();
+     * }
+     * }</pre>
+     *
+     * @param <T> the type of elements produced by the {@code batchParameters} iterator
+     * @param batchParameters the values, one per batch row. An empty iterator adds no batch rows and returns this query unchanged.
+     * @param type the class whose registered {@code Type} binds each element
+     * @return this NamedQuery instance for method chaining
+     * @throws IllegalStateException if this query has already been closed, or was prepared in a {@code JdbcUtil} transaction and is called on
+     *         another thread or after that transaction has completed
+     * @throws IllegalArgumentException if {@code batchParameters} or {@code type} is {@code null}, or a built-in conversion to
+     *         {@link Timestamp} would overflow (this query is closed before the exception is thrown)
+     * @throws RuntimeException if {@link Type#of(Class)} fails for {@code type}, for example because of a malformed custom type handler,
+     *         also for an empty iterator; whatever it throws is rethrown after closing this query, before any row is bound
+     * @throws SQLException if buffering a repeated stream or reader, binding an element, or adding a row to the batch fails; this
+     *         query is closed before the exception is rethrown
+     * @see #addBatchParameters(Collection, Class)
+     */
+    @Beta
+    @Override
+    public <T> NamedQuery addBatchParameters(final Iterator<? extends T> batchParameters, final Class<T> type)
+            throws IllegalStateException, IllegalArgumentException, SQLException {
+        assertNotClosed();
+
+        checkArgNotNull(batchParameters, cs.batchParameters);
+        checkArgNotNull(type, cs.type);
+
+        return addTypedBatchParameters(batchParameters, typeOrClose(type));
+    }
+
+    private <T> NamedQuery addTypedBatchParameters(final Iterator<? extends T> batchParameters, final Type<T> type) throws SQLException {
+        try {
+            // WHY not position 1 only, as the inherited methods bind: a named parameter is bound at every occurrence. Position 1
+            // alone left the later occurrences of a repeated first name unbound (the driver then fails the execution) or, worse,
+            // bound to a value set earlier, which every row silently reused.
+            // A first name that occurs once, and a SQL without placeholders (which the driver rejects), keep position 1.
+            final String firstName = parameterCount > 1 ? parameterNames.get(0) : null;
+            // firstParameterIndex also prepares the lookup of the later positions of a name in a large statement.
+            final boolean repeated = firstName != null && nextParameterIndex(firstName, firstParameterIndex(firstName)) != 0;
+
+            while (batchParameters.hasNext()) {
+                final T value = batchParameters.next();
+
+                if (repeated) {
+                    bindObject(firstName, 1, value, type);
+                } else {
+                    bindTypedParameter(1, type, value);
+                }
+
+                addBatch();
+            }
+        } catch (final Throwable e) { // NOSONAR - as in setParameters(Map): also the caller's iterator or a custom Type
+            closeSuppressingFailure(e);
+            throw e;
+        }
+
+        return this;
     }
 
     /**

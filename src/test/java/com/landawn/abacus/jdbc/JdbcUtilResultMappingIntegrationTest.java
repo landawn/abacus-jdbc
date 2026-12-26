@@ -8,6 +8,8 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -49,6 +51,91 @@ class JdbcUtilResultMappingIntegrationTest extends JdbcUtilTestSupport {
                 assertTrue(rs.next());
                 assertEquals(5, rs.getInt(1));
             }
+        }
+    }
+
+    // Every start row and count, on a forward-only and on a scrollable cursor: the reported count and the row next()
+    // delivers afterwards must be those of calling next() that many times.
+    @ParameterizedTest
+    @ValueSource(ints = { ResultSet.TYPE_FORWARD_ONLY, ResultSet.TYPE_SCROLL_INSENSITIVE })
+    void skip_everyStartRowAndCountOnH2Cursor_matchesForwardIteration(final int resultSetType) throws Exception {
+        final List<String> mismatches = new ArrayList<>();
+
+        try (Connection conn = JdbcUtil.createConnection("jdbc:h2:mem:skipEveryStart" + System.nanoTime(), "sa", "")) {
+            for (int rowCount = 0; rowCount <= 4; rowCount++) {
+                for (int start = 0; start <= rowCount + 1; start++) {
+                    for (int count = -1; count <= rowCount + 2; count++) {
+                        try (Statement stmt = conn.createStatement(resultSetType, ResultSet.CONCUR_READ_ONLY);
+                             ResultSet rs = stmt.executeQuery("select x from system_range(1, " + rowCount + ") order by x")) {
+                            advance(rs, start);
+                            final long skipped = JdbcUtil.skip(rs, (long) count);
+                            checkSkipOutcome(mismatches, "rows=" + rowCount + ", start=" + start + ", count=" + count, rs, rowCount, start, count, skipped);
+                        }
+                    }
+                }
+            }
+        }
+
+        assertEquals(List.of(), mismatches);
+    }
+
+    // As skipRecoversFromFailedAbsoluteThatAlreadyMovedTheCursor, for every start row, count and position a failing
+    // absolute() left the cursor at (-1: not moved; 0: before the first row; past the row count: after the last row).
+    @Test
+    void skip_failedAbsoluteLeftCursorAnywhereOnH2ScrollableCursor_matchesForwardIteration() throws Exception {
+        final List<String> mismatches = new ArrayList<>();
+
+        try (Connection conn = JdbcUtil.createConnection("jdbc:h2:mem:skipFailedAbsolute" + System.nanoTime(), "sa", "")) {
+            for (int rowCount = 0; rowCount <= 4; rowCount++) {
+                for (int start = 0; start <= rowCount + 1; start++) {
+                    for (int count = 2; count <= rowCount + 2; count++) {
+                        for (int movedTo = -1; movedTo <= rowCount + 1; movedTo++) {
+                            try (Statement stmt = conn.createStatement(ResultSet.TYPE_SCROLL_INSENSITIVE, ResultSet.CONCUR_READ_ONLY);
+                                 ResultSet rs = stmt.executeQuery("select x from system_range(1, " + rowCount + ") order by x")) {
+                                advance(rs, start);
+                                final int position = movedTo;
+                                final ResultSet wrapper = (ResultSet) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] { ResultSet.class },
+                                        (proxy, method, args) -> {
+                                            if ("absolute".equals(method.getName())) {
+                                                if (position >= 0) {
+                                                    rs.absolute(position);
+                                                }
+                                                throw new SQLException("positioning failed");
+                                            }
+                                            try {
+                                                return method.invoke(rs, args);
+                                            } catch (final InvocationTargetException e) {
+                                                throw e.getTargetException();
+                                            }
+                                        });
+                                final long skipped = JdbcUtil.skip(wrapper, (long) count);
+                                checkSkipOutcome(mismatches, "rows=" + rowCount + ", start=" + start + ", count=" + count + ", movedTo=" + movedTo, rs,
+                                        rowCount, start, count, skipped);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        assertEquals(List.of(), mismatches);
+    }
+
+    private static void advance(final ResultSet rs, final int rows) throws SQLException {
+        for (int i = 0; i < rows; i++) {
+            rs.next();
+        }
+    }
+
+    private static void checkSkipOutcome(final List<String> mismatches, final String scenario, final ResultSet rs, final int rowCount, final int start,
+            final int count, final long skipped) throws SQLException {
+        final int expectedSkipped = Math.max(0, Math.min(count, rowCount - start));
+        final int expectedNext = start + expectedSkipped + 1;
+        final String expected = "skipped=" + expectedSkipped + ", next=" + (expectedNext <= rowCount ? String.valueOf(expectedNext) : "none");
+        final String actual = "skipped=" + skipped + ", next=" + (rs.next() ? String.valueOf(rs.getInt(1)) : "none");
+
+        if (!expected.equals(actual)) {
+            mismatches.add(scenario + ": " + actual + ", expected " + expected);
         }
     }
 

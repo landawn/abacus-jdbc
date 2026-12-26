@@ -62,6 +62,7 @@ import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionExecution;
 import org.springframework.transaction.TransactionExecutionListener;
+import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.TransactionSystemException;
 import org.springframework.transaction.UnexpectedRollbackException;
 import org.springframework.transaction.support.AbstractPlatformTransactionManager;
@@ -3973,6 +3974,242 @@ class SpringTransactionParticipationTest extends TestBase {
         assertEquals(1, countItems(keeperB));
         assertEquals(earlierInsert, earlier.getId() != null);
         assertNotNull(independent.getId());
+    }
+
+    // Spring reports the savepoint to B's synchronizations, although A's status creates it on A's connection: rolling back
+    // to it discards A's rows only.
+    @ParameterizedTest
+    @ValueSource(strings = { "none", "one", "nested", "two" })
+    void anOwnersSavepointCreatedInsideAnotherManagersTransactionOnlyRestoresTheOwnersIds(final String innerSavepoints) {
+        final Item earlier = item(null, "earlier");
+        final Item later = item(null, "later");
+        final Item independent = item(null, "indep");
+        final Item afterMark = item(null, "afterMark");
+        final Item resumed = item(null, "resumed");
+        final DataSourceTransactionManager managerB = SpringTestTransactions.manager(dataSourceB);
+
+        transactionTemplate().executeWithoutResult(a -> {
+            assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(earlier)));
+            final Object[] mark = { null };
+            new TransactionTemplate(managerB).executeWithoutResult(b -> {
+                switch (innerSavepoints) {
+                    case "one" -> b.createSavepoint();
+                    case "two" -> {
+                        b.createSavepoint();
+                        b.createSavepoint();
+                    }
+                    case "nested" -> nestedTemplate(managerB).executeWithoutResult(nested -> assertTrue(nested.hasSavepoint()));
+                    default -> {
+                        // no savepoint of its own
+                    }
+                }
+                assertNotNull(assertDoesNotThrow(() -> itemDaoB.insert(independent)));
+                mark[0] = a.createSavepoint();
+                assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(later)));
+                assertNotNull(assertDoesNotThrow(() -> itemDaoB.insert(afterMark)));
+                a.rollbackToSavepoint(mark[0]);
+                assertNull(later.getId(), "its row is gone");
+                assertNotNull(afterMark.getId(), "B's row stays");
+            });
+
+            // The mark stays with the owner once its synchronization is resumed.
+            assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(resumed)));
+            a.rollbackToSavepoint(mark[0]);
+            assertNull(resumed.getId());
+        });
+
+        assertEquals(1, countItems(keeperA));
+        assertEquals(2, countItems(keeperB));
+        assertNotNull(earlier.getId());
+        assertNotNull(independent.getId());
+        assertNotNull(afterMark.getId());
+    }
+
+    // The inner transaction's own savepoint is still its own when the enclosing owner has created savepoints as well. One
+    // created in a scope whose synchronization list is empty is not reported to this library.
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void anInnerSavepointStaysWithTheInnerTransactionWhenTheOwnerHasCreatedOne(final boolean reported) {
+        final Item ownerItem = item(null, "owner");
+        final Item innerItem = item(null, "inner");
+        final DataSourceTransactionManager managerB = SpringTestTransactions.manager(dataSourceB);
+        final TransactionTemplate outsideB = new TransactionTemplate(managerB);
+        outsideB.setPropagationBehavior(TransactionDefinition.PROPAGATION_NOT_SUPPORTED);
+
+        transactionTemplate().executeWithoutResult(a -> {
+            if (reported) {
+                a.createSavepoint();
+            }
+            new TransactionTemplate(managerB).executeWithoutResult(b -> {
+                if (!reported) {
+                    outsideB.executeWithoutResult(outside -> {
+                        assertTrue(TransactionSynchronizationManager.getSynchronizations().isEmpty());
+                        a.createSavepoint();
+                    });
+                }
+                final Object mark = b.createSavepoint();
+                assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(ownerItem)));
+                assertNotNull(assertDoesNotThrow(() -> itemDaoB.insert(innerItem)));
+                b.rollbackToSavepoint(mark);
+                assertNull(innerItem.getId());
+                assertNotNull(ownerItem.getId());
+            });
+        });
+
+        assertEquals(1, countItems(keeperA));
+        assertEquals(0, countItems(keeperB));
+        assertNotNull(ownerItem.getId());
+    }
+
+    // Several transactions can have created savepoints that were reported to nobody. They must not hide who creates the next.
+    @ParameterizedTest
+    @CsvSource({ "true, true, false", "true, true, true", "true, false, true", "false, true, false", "false, true, true" })
+    void unreportedSavepointsDoNotHideTheCreatorOfTheNextOne(final boolean unreportedOfOwner, final boolean unreportedOfInner, final boolean innerCreates) {
+        final Item ownerItem = item(null, "owner");
+        final Item innerItem = item(null, "inner");
+        final DataSourceTransactionManager managerB = SpringTestTransactions.manager(dataSourceB);
+        final TransactionTemplate outsideB = new TransactionTemplate(managerB);
+        outsideB.setPropagationBehavior(TransactionDefinition.PROPAGATION_NOT_SUPPORTED);
+
+        transactionTemplate().executeWithoutResult(a -> new TransactionTemplate(managerB).executeWithoutResult(b -> {
+            outsideB.executeWithoutResult(outside -> {
+                assertTrue(TransactionSynchronizationManager.getSynchronizations().isEmpty());
+                if (unreportedOfOwner) {
+                    a.createSavepoint();
+                }
+                if (unreportedOfInner) {
+                    b.createSavepoint();
+                }
+            });
+            final TransactionStatus creator = innerCreates ? b : a;
+            final Object mark = creator.createSavepoint();
+            assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(ownerItem)));
+            assertNotNull(assertDoesNotThrow(() -> itemDaoB.insert(innerItem)));
+            creator.rollbackToSavepoint(mark);
+            assertNull((innerCreates ? innerItem : ownerItem).getId(), "its row is gone");
+            assertNotNull((innerCreates ? ownerItem : innerItem).getId(), "its row stays");
+        }));
+
+        assertEquals(innerCreates ? 1 : 0, countItems(keeperA));
+        assertEquals(innerCreates ? 0 : 1, countItems(keeperB));
+    }
+
+    // The same for a savepoint created in a new transaction that began after the unreported one, with a third manager.
+    @Test
+    void unreportedSavepointDoesNotHideTheCreatorOfTheNextOneInATransactionBegunLater() throws SQLException {
+        final JdbcDataSource dataSourceC = new JdbcDataSource();
+        dataSourceC.setURL("jdbc:h2:mem:spring_participation_c_" + UUID.randomUUID());
+        final Item undone = item(null, "undone");
+        final Item kept = item(null, "kept");
+        final DataSourceTransactionManager managerB = SpringTestTransactions.manager(dataSourceB);
+        final TransactionTemplate outsideB = new TransactionTemplate(managerB);
+        outsideB.setPropagationBehavior(TransactionDefinition.PROPAGATION_NOT_SUPPORTED);
+
+        try (Connection keeperC = dataSourceC.getConnection();
+             Statement statement = keeperC.createStatement()) {
+            statement.execute("CREATE TABLE spring_item (id BIGINT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(10))");
+            final ItemDao itemDaoC = JdbcUtil.createDao(ItemDao.class, dataSourceC);
+
+            transactionTemplate().executeWithoutResult(a -> new TransactionTemplate(SpringTestTransactions.manager(dataSourceC))
+                    .executeWithoutResult(c -> new TransactionTemplate(managerB).executeWithoutResult(b -> outsideB.executeWithoutResult(outside -> {
+                        a.createSavepoint();
+                        new TransactionTemplate(managerB).executeWithoutResult(later -> {
+                            final Object mark = c.createSavepoint();
+                            assertNotNull(assertDoesNotThrow(() -> itemDaoC.insert(undone)));
+                            assertNotNull(assertDoesNotThrow(() -> itemDaoB.insert(kept)));
+                            c.rollbackToSavepoint(mark);
+                        });
+                    }))));
+
+            assertEquals(0, countItems(keeperC));
+        }
+
+        assertEquals(1, countItems(keeperB));
+        assertNull(undone.getId(), "its row is gone");
+        assertNotNull(kept.getId(), "its row stays");
+    }
+
+    // A listener called while a nested scope of manager B begins can create a savepoint in the enclosing transaction of manager
+    // A. It is none of the savepoints the nested scope may turn out to hold.
+    @ParameterizedTest(name = "rolled back inside the nested scope = {0}")
+    @ValueSource(booleans = { true, false })
+    void savepointCreatedInAnotherTransactionWhileANestedScopeBegins_belongsToThatTransaction(final boolean rollBackInside) {
+        final Item undone = item(null, "undone");
+        final Item kept = item(null, "kept");
+        final DataSourceTransactionManager managerB = SpringTestTransactions.manager(dataSourceB);
+        final AtomicReference<TransactionStatus> enclosing = new AtomicReference<>();
+        final AtomicReference<Object> mark = new AtomicReference<>();
+        managerB.addListener(new TransactionExecutionListener() {
+            @Override
+            public void beforeBegin(final TransactionExecution transaction) {
+                if (transaction.isNested()) {
+                    mark.set(enclosing.get().createSavepoint());
+                }
+            }
+        });
+
+        transactionTemplate().executeWithoutResult(a -> new TransactionTemplate(managerB).executeWithoutResult(b -> {
+            enclosing.set(a);
+            nestedTemplate(managerB).executeWithoutResult(scope -> {
+                assertNotNull(assertDoesNotThrow(() -> itemDaoA.insert(undone)));
+                assertNotNull(assertDoesNotThrow(() -> itemDaoB.insert(kept)));
+                if (rollBackInside) {
+                    a.rollbackToSavepoint(mark.get());
+                }
+            });
+            if (!rollBackInside) {
+                a.rollbackToSavepoint(mark.get());
+            }
+        }));
+
+        assertEquals(0, countItems(keeperA));
+        assertEquals(1, countItems(keeperB));
+        assertNull(undone.getId(), "its row is gone");
+        assertNotNull(kept.getId(), "its row stays");
+    }
+
+    // Spring counts a savepoint before the driver creates it and reports it afterwards. A connection proxy that runs another
+    // transaction in between must not make the report be taken for a savepoint of the innermost transaction.
+    @Test
+    void transactionRunWhileASavepointIsCreatedDoesNotHideItsCreator() {
+        final Item undone = item(null, "undone");
+        final Item kept = item(null, "kept");
+        final DataSourceTransactionManager managerB = SpringTestTransactions.manager(dataSourceB);
+        final AtomicInteger audits = new AtomicInteger();
+        final DataSource audited = new DelegatingDataSource(dataSourceA) {
+            @Override
+            public Connection getConnection() throws SQLException {
+                final Connection target = super.getConnection();
+
+                return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[] { Connection.class }, (proxy, method, args) -> {
+                    if ("setSavepoint".equals(method.getName())) {
+                        final TransactionTemplate audit = new TransactionTemplate(managerB);
+                        audit.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+                        audit.executeWithoutResult(status -> audits.incrementAndGet());
+                    }
+
+                    try {
+                        return method.invoke(target, args);
+                    } catch (final InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+            }
+        };
+        final ItemDao auditedDao = JdbcUtil.createDao(ItemDao.class, audited);
+
+        new TransactionTemplate(SpringTestTransactions.manager(audited)).executeWithoutResult(a -> new TransactionTemplate(managerB).executeWithoutResult(b -> {
+            final Object mark = a.createSavepoint();
+            assertNotNull(assertDoesNotThrow(() -> auditedDao.insert(undone)));
+            assertNotNull(assertDoesNotThrow(() -> itemDaoB.insert(kept)));
+            a.rollbackToSavepoint(mark);
+        }));
+
+        assertEquals(1, audits.get());
+        assertEquals(0, countItems(keeperA));
+        assertEquals(1, countItems(keeperB));
+        assertNull(undone.getId(), "its row is gone");
+        assertNotNull(kept.getId(), "its row stays");
     }
 
     @Test

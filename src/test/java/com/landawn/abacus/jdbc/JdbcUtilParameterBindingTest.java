@@ -193,6 +193,27 @@ class JdbcUtilParameterBindingTest extends JdbcUtilTestSupport {
     }
 
     @Test
+    void executeUpdate_singleArrayOrCollectionArgument_bindsItsElementsButAPrimitiveArrayAsOneValue() throws SQLException {
+        final String two = "UPDATE data SET a = ?, b = ?";
+        JdbcUtil.executeUpdate(mockConnection, two, (Object) new Object[] { "x", "y", "unused" });
+        JdbcUtil.executeUpdate(mockConnection, two, List.of("x", "y", "unused"));
+        verify(mockPreparedStatement, times(2)).setString(1, "x");
+        verify(mockPreparedStatement, times(2)).setString(2, "y");
+        verify(mockPreparedStatement, times(4)).setString(anyInt(), anyString());
+
+        // The only placeholder still takes the first element, not the container.
+        JdbcUtil.executeUpdate(mockConnection, "UPDATE data SET a = ?", List.of("first", "unused"));
+        verify(mockPreparedStatement).setString(1, "first");
+
+        final byte[] bytes = { 1, 2 };
+        JdbcUtil.executeUpdate(mockConnection, "UPDATE data SET a = ?", bytes);
+        verify(mockPreparedStatement).setBytes(1, bytes);
+        final IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                () -> JdbcUtil.executeUpdate(mockConnection, two, new int[] { 1, 2 }));
+        assertEquals("SQL requires 2 parameter(s), but only 1 specified", error.getMessage());
+    }
+
+    @Test
     void emptyNestedRowsReportZeroValuesForMultiplePlaceholders() throws SQLException {
         final String sql = "UPDATE data SET a = ?, b = ?";
         for (final Object container : new Object[] { new Object[0], List.of() }) {

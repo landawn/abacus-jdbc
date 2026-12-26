@@ -226,8 +226,12 @@ public class NamedQueryStreamIntegrationTest extends TestBase {
             final InputStream first = new ByteArrayInputStream(new byte[] { 1 });
             final InputStream second = new ByteArrayInputStream(new byte[] { 2 });
             try (NamedQuery query = JdbcUtil.prepareNamedQuery(connection, "insert into items values (:payload, :payload)")) {
-                query.addBatchParameters(binding == BatchBinding.MAP ? List.of(Map.of("payload", first), Map.of("payload", second))
-                        : List.of(new StreamBean(first), new StreamBean(second)));
+                switch (binding) {
+                    case MAP -> query.addBatchParameters(List.of(Map.of("payload", first), Map.of("payload", second)));
+                    case BEAN -> query.addBatchParameters(List.of(new StreamBean(first), new StreamBean(second)));
+                    case TYPED_COLLECTION -> query.addBatchParameters(List.of(first, second), InputStream.class);
+                    case TYPED_ITERATOR -> query.addBatchParameters(List.of(first, second).iterator(), InputStream.class);
+                }
                 query.batchUpdate();
             }
             try (ResultSet result = statement.executeQuery("select a, b from items order by a")) {
@@ -562,7 +566,7 @@ public class NamedQueryStreamIntegrationTest extends TestBase {
     }
 
     private enum BatchBinding {
-        MAP, BEAN
+        MAP, BEAN, TYPED_COLLECTION, TYPED_ITERATOR
     }
 
     private enum BeanBinding {

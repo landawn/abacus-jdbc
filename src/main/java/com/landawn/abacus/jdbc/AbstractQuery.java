@@ -324,7 +324,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
     // Set only while a generated DAO binds inputs whose ownership can matter during cleanup.
     Consumer<Object> bindingObserver;
-    private WeakIdentityConcurrentMap<Boolean> boundHandles;
+    WeakIdentityConcurrentMap<Boolean> boundHandles;
 
     final void observeBinding(final Object value) {
         if (bindingObserver != null) {
@@ -531,7 +531,14 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         }
 
         if (txFailure != null) {
-            closeAfterExecutionIfAllowed(txFailure);
+            // The outcome assertNotClosed() has outside the monitor. A query kept open for reuse stays open, and the
+            // rejection must say so: a plain IllegalStateException would close that query after all when this call is
+            // made from a parameter setter (see closeAfterFailedBinding).
+            if (!isCloseAfterExecution) {
+                throw new RejectedCallException(this, txFailure.getMessage());
+            }
+
+            closeSuppressingFailure(txFailure);
             throw txFailure;
         }
 
@@ -4035,7 +4042,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the Object value to set as by {@link #setObject(int, Object)}, or {@code null} to set SQL {@code NULL}
      * @param parameterIndices the parameter positions to set
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalStateException if this query is closed and a built-in stream or reader needs buffering
+     * @throws IllegalStateException if a built-in stream or reader needs buffering and this query is closed, or was prepared in a
+     *         {@code JdbcUtil} transaction and is called on another thread or after that transaction has completed (see the class
+     *         documentation)
      * @throws IllegalArgumentException if {@code parameterIndices} is {@code null}, empty, or contains a non-positive index
      *         (this query is closed before the exception is thrown), or if a built-in conversion to {@link Timestamp}
      *         would overflow (this query is not closed)
@@ -5823,7 +5832,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @throws IllegalStateException if this query is closed
      * @throws IllegalArgumentException if {@code targetValueType} is null; this query is closed before the exception is thrown
      * @throws RuntimeException if {@link Type#of(Class)} fails for {@code targetValueType}, for example because of a malformed custom type
-     *         handler; whatever it throws is rethrown after closing this query, before the statement runs
+     *         handler; whatever it throws is rethrown after closing this query, before the statement runs; also if the type handler cannot convert
+     *         the value, for example with {@code NumberFormatException}
      * @throws SQLException if executing the query or reading the first column of the first row fails; also if closing a consumed result set
      *         fails
      */
@@ -5861,6 +5871,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *         query returns no rows
      * @throws IllegalStateException if this query is closed
      * @throws IllegalArgumentException if {@code targetValueType} is null; this query is closed before the exception is thrown
+     * @throws RuntimeException if {@code targetValueType} cannot convert the value, for example with {@code NumberFormatException}
      * @throws SQLException if executing the query or reading the first row fails, or {@code targetValueType} throws {@code SQLException} while
      *         reading the first column; also if closing a consumed result set fails
      */
@@ -5903,7 +5914,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @throws IllegalStateException if this query is closed
      * @throws IllegalArgumentException if {@code targetValueType} is null; this query is closed before the exception is thrown
      * @throws RuntimeException if {@link Type#of(Class)} fails for {@code targetValueType}, for example because of a malformed custom type
-     *         handler; whatever it throws is rethrown after closing this query, before the statement runs
+     *         handler; whatever it throws is rethrown after closing this query, before the statement runs; also if the type handler cannot convert
+     *         the value, for example with {@code NumberFormatException}
      * @throws SQLException if executing the query or reading the first column of the first row fails; also if closing a consumed result set
      *         fails
      * @throws NullPointerException if a row is found but its type handler returns Java {@code null}
@@ -5945,6 +5957,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *         returns no rows
      * @throws IllegalStateException if this query is closed
      * @throws IllegalArgumentException if {@code targetValueType} is null; this query is closed before the exception is thrown
+     * @throws RuntimeException if {@code targetValueType} cannot convert the value, for example with {@code NumberFormatException}
      * @throws SQLException if executing the query or reading the first row fails, or {@code targetValueType} throws {@code SQLException} while
      *         reading the first column; also if closing a consumed result set fails
      * @throws NullPointerException if a row is found but its type handler returns Java {@code null}
@@ -5989,7 +6002,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @throws IllegalStateException if this query is closed
      * @throws IllegalArgumentException if {@code targetValueType} is null; this query is closed before the exception is thrown
      * @throws RuntimeException if {@link Type#of(Class)} fails for {@code targetValueType}, for example because of a malformed custom type
-     *         handler; whatever it throws is rethrown after closing this query, before the statement runs
+     *         handler; whatever it throws is rethrown after closing this query, before the statement runs; also if the type handler cannot convert
+     *         the value, for example with {@code NumberFormatException}. The first row is converted before a second one is looked for,
+     *         so this failure takes precedence over {@code DuplicateResultException}
      * @throws SQLException if executing the query, reading the first column of the first row, or advancing to check for a second row fails; also
      *         if closing a consumed result set fails
      * @throws DuplicateResultException if more than one row is found
@@ -6032,6 +6047,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *         the query returns no rows
      * @throws IllegalStateException if this query is closed
      * @throws IllegalArgumentException if {@code targetValueType} is null; this query is closed before the exception is thrown
+     * @throws RuntimeException if {@code targetValueType} cannot convert the value, for example with {@code NumberFormatException}. The first row is
+     *         converted before a second one is looked for, so this failure takes precedence over {@code DuplicateResultException}
      * @throws SQLException if executing the query or advancing to check for a second row fails, or {@code targetValueType} throws {@code
      *         SQLException} while reading the first column; also if closing a consumed result set fails
      * @throws DuplicateResultException if more than one row is found
@@ -6078,7 +6095,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @throws IllegalStateException if this query is closed
      * @throws IllegalArgumentException if {@code targetValueType} is null; this query is closed before the exception is thrown
      * @throws RuntimeException if {@link Type#of(Class)} fails for {@code targetValueType}, for example because of a malformed custom type
-     *         handler; whatever it throws is rethrown after closing this query, before the statement runs
+     *         handler; whatever it throws is rethrown after closing this query, before the statement runs; also if the type handler cannot convert
+     *         the value, for example with {@code NumberFormatException}. The first row is converted before a second one is looked for,
+     *         so this failure takes precedence over {@code DuplicateResultException}
      * @throws SQLException if executing the query, reading the first column of the first row, or advancing to check for a second row fails; also
      *         if closing a consumed result set fails
      * @throws DuplicateResultException if more than one row is found
@@ -6124,6 +6143,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *         returns no rows
      * @throws IllegalStateException if this query is closed
      * @throws IllegalArgumentException if {@code targetValueType} is null; this query is closed before the exception is thrown
+     * @throws RuntimeException if {@code targetValueType} cannot convert the value, for example with {@code NumberFormatException}. The first row is
+     *         converted before a second one is looked for, so this failure takes precedence over {@code DuplicateResultException}
      * @throws SQLException if executing the query or advancing to check for a second row fails, or {@code targetValueType} throws {@code
      *         SQLException} while reading the first column; also if closing a consumed result set fails
      * @throws DuplicateResultException if more than one row is found
@@ -12301,8 +12322,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     }
 
     /**
-     * Thrown by {@link #assertNotClosed()} and {@link #checkOwnerThread()} when they reject a call but leave the query open, so that
-     * a binding method the exception passes through does not close the query either (see {@link #closeAfterFailedBinding(Throwable)}).
+     * Thrown by {@link #assertNotClosed()}, {@link #checkOwnerThread()} and {@link #onClose(Runnable)} when they reject a call but leave the
+     * query open, so that a binding method the exception passes through does not close the query either (see
+     * {@link #closeAfterFailedBinding(Throwable)}).
      */
     private static final class RejectedCallException extends IllegalStateException {
         private static final long serialVersionUID = 7304216985512047361L;
@@ -12423,8 +12445,9 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      *
      * <p>This method is called internally by {@link #close()} to perform the actual statement
      * cleanup. Before closing the statement, it restores the original values (captured the
-     * first time each property was changed via this query's fluent setters — or, for the fetch
-     * direction, when a read applied the implicit {@code FETCH_FORWARD} default) of:</p>
+     * first time each property was changed through this query: by a fluent setter, by a
+     * library-selected fetch size such as that of {@link #configureForLargeResult()}, or, for the fetch
+     * direction, when a read or the query's preparation applied the implicit {@code FETCH_FORWARD} default) of:</p>
      * <ul>
      *   <li>fetch direction</li>
      *   <li>fetch size</li>
@@ -12466,6 +12489,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
             // Drivers such as H2 reject a fetch size above the current nonzero row limit. Relax a
             // temporary cap before raising the fetch size, and lower the size before tightening a cap.
+            // A cap the statement arrived with is lifted only if the driver rejects the reset (see the retry below).
             final boolean restoreLimitFirst = rowLimitReduced && isFetchSizeCaptured;
             if (restoreLimitFirst) {
                 restoreRowLimit();
@@ -12475,7 +12499,10 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                 try {
                     stmt.setFetchSize(defaultFetchSize);
                 } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
-                    logResetFailure(e, "Failed to reset fetch size");
+                    // Only an SQLException can be the driver's rejection of the value.
+                    if (!(e instanceof final SQLException rejection) || !resetFetchSizeAboveRowLimit(rejection)) {
+                        logResetFailure(e, "Failed to reset fetch size");
+                    }
                 }
             }
 
@@ -12509,6 +12536,52 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                     JdbcFailures.propagateCleanupFailure(primaryError, closeError);
                 }
             }
+        }
+    }
+
+    /**
+     * Retries a rejected fetch-size reset with the statement's row limit lifted, then puts that limit back.
+     *
+     * <p>The statement can arrive with a row limit of its own below its fetch size (a limit supplied by a pool or by
+     * {@code configureStatement}, under H2's default fetch size of 100). The driver accepts that state, since only its
+     * {@code setFetchSize} compares the two, but then rejects the original fetch size on close. Without the retry a
+     * borrowed or cached statement keeps the fetch size of this query, and every such query logs a failed reset. Not
+     * attempted when the limit does not explain the rejection.</p>
+     *
+     * @param resetFailure the driver's rejection of the direct reset; a failure of the retry is suppressed on it
+     * @return {@code true} if the original fetch size is restored
+     */
+    private boolean resetFetchSizeAboveRowLimit(final SQLException resetFailure) {
+        try {
+            final int limit = stmt.getMaxRows();
+
+            if (limit <= 0 || defaultFetchSize <= limit) {
+                return false;
+            }
+
+            stmt.setMaxRows(0);
+
+            Throwable failure = null;
+            try {
+                stmt.setFetchSize(defaultFetchSize);
+            } catch (final Throwable e) { // NOSONAR - the limit must be put back first
+                failure = e;
+            }
+            try {
+                stmt.setMaxRows(limit);
+            } catch (final Throwable e) { // NOSONAR
+                // Whichever call it came from, an Error must reach the caller rather than be hidden by the other's SQLException.
+                failure = e instanceof Error && !(failure instanceof Error) ? JdbcFailures.mergePreservingVmError(e, failure)
+                        : JdbcFailures.mergePreservingVmError(failure, e);
+            }
+            if (failure != null) {
+                throw JdbcFailures.rethrow(failure);
+            }
+
+            return true;
+        } catch (final Exception retryFailure) { //NOSONAR - also an undeclared checked exception; an Error skips the remaining resets
+            JdbcFailures.addSuppressed(resetFailure, retryFailure);
+            return false;
         }
     }
 

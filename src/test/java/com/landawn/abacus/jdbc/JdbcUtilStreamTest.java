@@ -30,6 +30,7 @@ import java.sql.Blob;
 import java.sql.Clob;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
+import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
@@ -1414,6 +1415,294 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
 
         verify(mockPreparedStatement).close();
         verify(mockConnection).close();
+    }
+
+    // A page of one "tags" column holding the given JDBC arrays, one per row.
+    private ResultSet arrayPage(final java.sql.Array... handles) throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        when(rows.getMetaData()).thenReturn(mockResultSetMetaData);
+        var next = when(rows.next());
+        for (int i = 0; i < handles.length; i++) {
+            next = next.thenReturn(true);
+        }
+        next.thenReturn(false);
+        if (handles.length > 0) {
+            when(rows.getObject(1)).thenReturn(handles[0], (Object[]) Arrays.copyOfRange(handles, 1, handles.length));
+        }
+        return rows;
+    }
+
+    private void stubArrayPages(final ResultSet... pages) throws SQLException {
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("tags");
+        when(mockPreparedStatement.executeQuery()).thenReturn(pages[0], Arrays.copyOfRange(pages, 1, pages.length));
+    }
+
+    @Test
+    void queryByPage_directCount_releasesHandlesOfCountedPages() throws SQLException {
+        final java.sql.Array first = mock(java.sql.Array.class);
+        final java.sql.Array second = mock(java.sql.Array.class);
+        final java.sql.Array third = mock(java.sql.Array.class);
+        stubArrayPages(arrayPage(first), arrayPage(second, third), arrayPage());
+        final List<Integer> previousSizes = new ArrayList<>();
+
+        try (Stream<Dataset> pages = JdbcUtil.queryByPage(mockConnection, "SELECT tags FROM documents", 10,
+                (query, previous) -> previousSizes.add(previous == null ? -1 : previous.size()))) {
+            // The caller never receives a counted page, so it cannot free the handles in it.
+            assertEquals(2, pages.count());
+        }
+
+        // Each counted page still reaches the setter of the next query.
+        assertEquals(List.of(-1, 1, 2), previousSizes);
+        verify(first).free();
+        verify(second).free();
+        verify(third).free();
+    }
+
+    @Test
+    void queryByPage_step_releasesSteppedOverPagesAndLeavesDeliveredOnesToTheCaller() throws SQLException {
+        final java.sql.Array first = mock(java.sql.Array.class);
+        final java.sql.Array steppedOver = mock(java.sql.Array.class);
+        final java.sql.Array third = mock(java.sql.Array.class);
+        stubArrayPages(arrayPage(first), arrayPage(steppedOver), arrayPage(third), arrayPage());
+
+        try (Stream<Dataset> pages = JdbcUtil.queryByPage(mockConnection, "SELECT tags FROM documents", 10, (query, previous) -> {
+        })) {
+            // step(2) advances the stream past every second page without delivering it.
+            final List<Dataset> delivered = pages.step(2).toList();
+
+            assertEquals(2, delivered.size());
+            assertSame(first, delivered.get(0).get(0, 0));
+            assertSame(third, delivered.get(1).get(0, 0));
+        }
+
+        verify(steppedOver).free();
+        verify(first, never()).free();
+        verify(third, never()).free();
+    }
+
+    @Test
+    void queryByPage_countedHandleReturnedAgainByALaterPage_isFreedOnce() throws SQLException {
+        final java.sql.Array echoed = mock(java.sql.Array.class);
+        stubArrayPages(arrayPage(echoed), arrayPage(echoed), arrayPage());
+
+        try (Stream<Dataset> pages = JdbcUtil.queryByPage(mockConnection, "SELECT tags FROM documents", 10, (query, previous) -> {
+        })) {
+            assertEquals(2, pages.count());
+        }
+
+        verify(echoed, times(1)).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "count", "closeAfterHasNext" })
+    void queryByPage_boundHandleReturnedInUndeliveredPage_staysWithTheCaller(final String mode) throws SQLException {
+        final java.sql.Array bound = mock(java.sql.Array.class);
+        final java.sql.Array owned = mock(java.sql.Array.class);
+        stubArrayPages(arrayPage(bound, owned), arrayPage());
+
+        try (Stream<Dataset> pages = JdbcUtil.queryByPage(mockConnection, "SELECT tags FROM documents WHERE tags = ?", 10,
+                (query, previous) -> query.setArray(1, bound))) {
+            if ("count".equals(mode)) {
+                assertEquals(1, pages.count());
+            } else {
+                assertTrue(Stream.iteratorWithoutCloseWarning(pages).hasNext());
+            }
+        }
+
+        // The driver returned the array that the setter had bound. Only the other one belongs to the stream.
+        verify(owned, times(1)).free();
+        verify(bound, never()).free();
+    }
+
+    @Test
+    void queryByPage_failedReleaseOfCountedPage_endsTheStream() throws SQLException {
+        final java.sql.Array broken = mock(java.sql.Array.class);
+        final java.sql.Array sibling = mock(java.sql.Array.class);
+        final java.sql.Array next = mock(java.sql.Array.class);
+        final SQLException failure = new SQLException("free failed");
+        doThrow(failure).when(broken).free();
+        stubArrayPages(arrayPage(broken, sibling), arrayPage(next), arrayPage());
+
+        try (Stream<Dataset> pages = JdbcUtil.queryByPage(mockConnection, "SELECT tags FROM documents", 10, (query, previous) -> {
+        })) {
+            assertSame(failure, assertThrows(UncheckedSQLException.class, pages::count).getCause());
+        }
+
+        // The first page is released once the second one has been read, which nobody receives either.
+        verify(mockPreparedStatement, times(2)).executeQuery();
+        verify(broken, times(1)).free();
+        verify(sibling, times(1)).free();
+        verify(next, times(1)).free();
+    }
+
+    // Keyset paging by an ARRAY column: the setter of the next query binds a handle of the page that was passed over.
+    @ParameterizedTest
+    @CsvSource({ "count, 4", "step, 2", "skip, 3", "toList, 4" })
+    void queryByPage_jdbcHandleAsCursor_isUsableForTheNextPageOfEveryTraversal(final String traversal, final int expected) throws SQLException {
+        try (Connection connection = DriverManager.getConnection("jdbc:h2:mem:")) {
+            JdbcUtil.executeUpdate(connection, "CREATE TABLE documents (tags INT ARRAY)");
+            JdbcUtil.executeUpdate(connection, "INSERT INTO documents VALUES (ARRAY[1]), (ARRAY[2]), (ARRAY[3]), (ARRAY[4])");
+
+            try (Stream<Dataset> pages = JdbcUtil.queryByPage(connection, "SELECT tags FROM documents WHERE tags > ? ORDER BY tags LIMIT 1", 1,
+                    (query, previous) -> query.setArray(1,
+                            previous == null ? connection.createArrayOf("INTEGER", new Object[] { 0 }) : previous.<java.sql.Array> get(0, 0)))) {
+                assertEquals(expected, switch (traversal) {
+                    case "count" -> pages.count();
+                    case "step" -> pages.step(2).toList().size();
+                    case "skip" -> pages.skip(1).toList().size();
+                    default -> pages.toList().size();
+                });
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "nextRead", "failedQuery", "closedBySetter", "closedByCaller" })
+    void queryByPage_handlesOfASkippedPage_areFreedOnceWhenTheNextQueryIsDone(final String ending) throws SQLException {
+        final java.sql.Array skipped = mock(java.sql.Array.class);
+        final ResultSet first = arrayPage(skipped);
+        final ResultSet last = arrayPage();
+        final SQLException failure = new SQLException("second query failed");
+        stubArrayPages(first, last);
+        final AtomicInteger executions = new AtomicInteger();
+        doAnswer(call -> {
+            if (executions.incrementAndGet() == 1) {
+                return first;
+            }
+            // The driver can read a bound handle as late as this.
+            verify(skipped, never()).free();
+            if ("failedQuery".equals(ending)) {
+                throw failure;
+            }
+            return last;
+        }).when(mockPreparedStatement).executeQuery();
+        final AtomicReference<Stream<Dataset>> opened = new AtomicReference<>();
+
+        try (Stream<Dataset> pages = JdbcUtil.queryByPage(mockConnection, "SELECT tags FROM documents WHERE tags > ?", 10, (query, previous) -> {
+            if (previous != null) {
+                if ("closedBySetter".equals(ending)) {
+                    opened.get().close();
+                }
+                verify(skipped, never()).free();
+                query.setArray(1, previous.<java.sql.Array> get(0, 0));
+            }
+        })) {
+            opened.set(pages);
+            final ObjIteratorEx<Dataset> iterator = (ObjIteratorEx<Dataset>) Stream.iteratorWithoutCloseWarning(pages);
+            iterator.advance(1);
+            verify(skipped, never()).free();
+
+            if ("failedQuery".equals(ending)) {
+                assertSame(failure, assertThrows(UncheckedSQLException.class, iterator::hasNext).getCause());
+            } else if (!"closedByCaller".equals(ending)) {
+                assertFalse(iterator.hasNext());
+            }
+        }
+
+        verify(skipped, times(1)).free();
+        assertEquals("nextRead".equals(ending) || "failedQuery".equals(ending) ? 2 : 1, executions.get());
+    }
+
+    // A handle bound to the first query only, which the driver returns in both pages, stays the caller's.
+    @Test
+    void queryByPage_handleOfTheCallerInSeveralSkippedPages_isNeverFreed() throws SQLException {
+        final java.sql.Array input = mock(java.sql.Array.class);
+        final java.sql.Array owned = mock(java.sql.Array.class);
+        stubArrayPages(arrayPage(input), arrayPage(input, owned), arrayPage());
+
+        try (Stream<Dataset> pages = JdbcUtil.queryByPage(mockConnection, "SELECT tags FROM documents WHERE tags > ?", 10, (query, previous) -> {
+            if (previous == null) {
+                query.setArray(1, input);
+            }
+        })) {
+            assertEquals(2, pages.count());
+        }
+
+        verify(mockPreparedStatement, times(3)).executeQuery();
+        verify(input, never()).free();
+        verify(owned, times(1)).free();
+    }
+
+    // The driver returned the handle in the first page. The type handler of a property that lends it for the second one owns it.
+    @Test
+    void queryByPage_handleOfASkippedPageLentByATypeHandlerForTheNextPage_isNotFreed() throws SQLException {
+        final java.sql.Blob shared = mock(java.sql.Blob.class);
+        final java.sql.Blob owned = mock(java.sql.Blob.class);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("payload");
+        when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("borrowed");
+        final ResultSet first = mock(ResultSet.class);
+        final ResultSet second = mock(ResultSet.class);
+        final ResultSet last = mock(ResultSet.class);
+        for (final ResultSet page : List.of(first, second, last)) {
+            when(page.getMetaData()).thenReturn(mockResultSetMetaData);
+        }
+        when(first.next()).thenReturn(true, false);
+        when(first.getBlob(1)).thenReturn(shared);
+        when(second.next()).thenReturn(true, false);
+        when(second.getBlob(1)).thenReturn(owned);
+        when(second.getBlob("borrowed")).thenReturn(shared);
+        when(mockPreparedStatement.executeQuery()).thenReturn(first, second, last);
+
+        try (Stream<Dataset> pages = JdbcUtil.queryByPage(mockConnection, "SELECT payload, borrowed FROM documents", 10, (query, previous) -> {
+        }, Jdbc.ResultExtractor.toDataset(DaoImplAnnotatedResultTest.HandleRow.class))) {
+            assertEquals(2, pages.count());
+        }
+
+        verify(second).getBlob("borrowed");
+        verify(shared, never()).free();
+        verify(owned, times(1)).free();
+    }
+
+    // A driver can return the handle bound from the skipped page once more. It then belongs to the page it came with.
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void queryByPage_handleOfASkippedPageReturnedByTheNextPage_livesAsLongAsThatPage(final boolean delivered) throws SQLException {
+        final java.sql.Array echoed = mock(java.sql.Array.class);
+        final java.sql.Array other = mock(java.sql.Array.class);
+        stubArrayPages(arrayPage(echoed, other), arrayPage(echoed), arrayPage());
+
+        try (Stream<Dataset> pages = JdbcUtil.queryByPage(mockConnection, "SELECT tags FROM documents WHERE tags > ?", 10, (query, previous) -> {
+            if (previous != null) {
+                query.setArray(1, previous.<java.sql.Array> get(0, 0));
+            }
+        })) {
+            final ObjIteratorEx<Dataset> iterator = (ObjIteratorEx<Dataset>) Stream.iteratorWithoutCloseWarning(pages);
+            iterator.advance(1);
+            assertTrue(iterator.hasNext());
+            verify(other, times(1)).free();
+            verify(echoed, never()).free();
+
+            if (delivered) {
+                assertSame(echoed, iterator.next().get(0, 0));
+                assertFalse(iterator.hasNext());
+            }
+        }
+
+        verify(other, times(1)).free();
+        verify(echoed, times(delivered ? 0 : 1)).free();
+    }
+
+    @Test
+    void queryByPage_directCountOfCustomExtractorPages_leavesTheirHandlesAlone() throws SQLException {
+        final java.sql.Array custom = mock(java.sql.Array.class);
+        stubArrayPages(arrayPage(custom), arrayPage());
+        final Jdbc.ResultExtractor<List<Object>> extractor = rows -> {
+            final List<Object> values = new ArrayList<>();
+            while (rows.next()) {
+                values.add(rows.getObject(1));
+            }
+            return values;
+        };
+
+        try (Stream<List<Object>> pages = JdbcUtil.queryByPage(mockConnection, "SELECT tags FROM documents", 10, (query, previous) -> {
+        }, extractor)) {
+            assertEquals(1, pages.count());
+        }
+
+        // A custom extractor may return values it does not own.
+        verify(custom, never()).free();
     }
 
     @ParameterizedTest(name = "dataSource={0}, named={1}, extractor={2}")

@@ -35,12 +35,20 @@ import com.landawn.abacus.jdbc.annotation.NonDBOperation;
  * collations. Two distinct stored keys that compare equal under an unrecognized rule can otherwise
  * split one association across two owners.</p>
  *
- * <p>Materialized reads check required keys before loading multiple associations. Streams check
+ * <p>A join entity class or join property name listed more than once in a collection is processed once.
+ * Materialized reads check required keys before loading multiple associations. Streams check
  * each batch as it arrives. A database or mapping failure can leave earlier associations populated.
  * In a transaction on the DAO's data source, parallel loaders run on the calling thread so they see
  * uncommitted changes. They run one at a time and stop at the first failure. They also stay on that
  * thread when transaction ownership cannot be determined, or when the DAO's {@code dataSource()} returns {@code null}.
  * If the ownership check reports an interruption of the caller, its interrupt status is restored.</p>
+ *
+ * <p><b>Result Caches:</b> When join entities are requested, the built-in {@code findFirst}, {@code findOnlyOne} and
+ * {@code list} reads and the ID-based {@code get}, {@code getOrNull} and {@code batchGet} reads bypass result caches for
+ * the parent lookup and the assembled result. This keeps the in-place changes isolated from a cached parent and lets the
+ * next call see changes in the related tables. Within a
+ * {@link com.landawn.abacus.jdbc.JdbcUtil#openDaoCacheScope() cache scope}, a join delete invalidates the entries of the
+ * source and referenced tables, including any junction tables mapped to that target by the source DAO.</p>
  *
  * <p><b>Streams and Connection Holding:</b> Join-loading {@code stream(...)} methods are lazily
  * evaluated and keep the parent query cursor's connection open while per-batch join queries execute.

@@ -28,6 +28,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -36,6 +37,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 import javax.sql.DataSource;
 
@@ -49,6 +51,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestInstance.Lifecycle;
 import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.annotation.Id;
@@ -1655,6 +1660,37 @@ public class JoinEntityHelperIntegrationTest extends TestBase {
     public interface LenientJnkUserDao extends CrudDao<JnkUser, Long, LenientJnkUserDao>, CrudJoinEntityHelper<JnkUser, Long, LenientJnkUserDao> {
     }
 
+    // A join key computed by its getter: 1 on the first read and 2 on every later one.
+    public static class JnkMovingUser {
+        final AtomicInteger idReads = new AtomicInteger();
+
+        @JoinedBy("id=JnkOrder.userId")
+        private List<JnkOrder> orders;
+
+        public Long getId() {
+            return idReads.incrementAndGet() == 1 ? 1L : 2L;
+        }
+
+        public void setId(final Long id) {
+            // Computed.
+        }
+
+        public List<JnkOrder> getOrders() {
+            return orders;
+        }
+
+        public void setOrders(final List<JnkOrder> orders) {
+            this.orders = orders;
+        }
+    }
+
+    public interface JnkMovingUserDao extends Dao<JnkMovingUser, JnkMovingUserDao>, JoinEntityHelper<JnkMovingUser, JnkMovingUserDao> {
+    }
+
+    @DaoConfig(allowNullOrDefaultJoinKeys = true)
+    public interface LenientJnkMovingUserDao extends Dao<JnkMovingUser, LenientJnkMovingUserDao>, JoinEntityHelper<JnkMovingUser, LenientJnkMovingUserDao> {
+    }
+
     @Nested
     @TestInstance(Lifecycle.PER_CLASS)
     class NullElementAndNullKeyTests {
@@ -2018,6 +2054,50 @@ public class JoinEntityHelperIntegrationTest extends TestBase {
             final JnkUser user = checkedDao.findFirst(List.of("name"), JnkOrder.class, cond).orElseThrow();
             assertEquals(2, user.getOrders().size());
             assertFalse(uncheckedDao.list(List.of("name"), true, cond).isEmpty());
+        }
+
+        // The checked key is the one that is bound, and by which a batch assigns the loaded rows. With a second read, a delete
+        // removed the rows of another owner than the one that was checked.
+        @ParameterizedTest(name = "lenient = {0}, owners = {1}")
+        @CsvSource({ "false, 0", "false, 1", "false, 2", "true, 0", "true, 1", "true, 2" })
+        void joinKeyIsReadOnceForTheCheckAndTheStatement(final boolean lenient, final int owners) throws SQLException {
+            final JoinEntityHelper<JnkMovingUser, ?> dao = lenient ? JdbcUtil.createDao(LenientJnkMovingUserDao.class, jnkDs)
+                    : JdbcUtil.createDao(JnkMovingUserDao.class, jnkDs);
+            final List<JnkMovingUser> loaded = List.of(new JnkMovingUser(), new JnkMovingUser()).subList(0, Math.max(owners, 1));
+            final List<JnkMovingUser> deleted = List.of(new JnkMovingUser(), new JnkMovingUser()).subList(0, Math.max(owners, 1));
+
+            if (owners == 0) { // the overload for a single entity
+                dao.loadJoinEntities(loaded.get(0), "orders");
+            } else {
+                dao.loadJoinEntities(loaded, "orders");
+            }
+
+            for (final JnkMovingUser user : loaded) {
+                assertEquals(Set.of(10L, 11L), user.getOrders().stream().map(JnkOrder::getId).collect(Collectors.toSet()));
+                assertEquals(1, user.idReads.get());
+            }
+
+            assertEquals(2, owners == 0 ? dao.deleteJoinEntities(deleted.get(0), "orders") : dao.deleteJoinEntities(deleted, "orders"));
+            assertEquals(1, orderCount(), "the order of owner 2 is left");
+            deleted.forEach(user -> assertEquals(1, user.idReads.get()));
+        }
+
+        // One DELETE removed the rows of both owners when the getter returned another key for the second mention.
+        @ParameterizedTest(name = "lenient = {0}")
+        @ValueSource(booleans = { false, true })
+        void ownerListedTwice_hasOneJoinKey(final boolean lenient) throws SQLException {
+            final JoinEntityHelper<JnkMovingUser, ?> dao = lenient ? JdbcUtil.createDao(LenientJnkMovingUserDao.class, jnkDs)
+                    : JdbcUtil.createDao(JnkMovingUserDao.class, jnkDs);
+            final JnkMovingUser loaded = new JnkMovingUser();
+            final JnkMovingUser deleted = new JnkMovingUser();
+
+            dao.loadJoinEntities(List.of(loaded, loaded), "orders");
+            assertEquals(Set.of(10L, 11L), loaded.getOrders().stream().map(JnkOrder::getId).collect(Collectors.toSet()));
+            assertEquals(1, loaded.idReads.get());
+
+            assertEquals(2, dao.deleteJoinEntities(List.of(deleted, deleted), "orders"));
+            assertEquals(1, orderCount(), "the order of owner 2 is left");
+            assertEquals(1, deleted.idReads.get());
         }
 
         @Test

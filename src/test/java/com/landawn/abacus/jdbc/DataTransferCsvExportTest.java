@@ -357,6 +357,24 @@ class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
         assertTrue(csvContent.contains("null"));
     }
 
+    // Class documentation, "CSV records": a binary value is written as the list of its byte values, the header is
+    // followed by a line feed, data rows are separated by one and the last row is not followed by one.
+    @Test
+    @Tag("integration")
+    void exportCsv_binaryValuesAndRecordTerminators_followTheDocumentedFormat() throws Exception {
+        try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:")) {
+            final StringWriter rows = new StringWriter();
+
+            assertEquals(2, DataTransferUtil.exportCsv(conn, "SELECT X'0102' AS bin, CAST(X'03' AS BLOB) AS lob FROM SYSTEM_RANGE(1, 2)", rows));
+            assertEquals("\"BIN\",\"LOB\"\n\"[1, 2]\",\"[3]\"\n\"[1, 2]\",\"[3]\"", rows.toString());
+
+            final StringWriter headerOnly = new StringWriter();
+
+            assertEquals(0, DataTransferUtil.exportCsv(conn, "SELECT 1 AS id WHERE 1 = 0", headerOnly));
+            assertEquals("\"ID\"\n", headerOnly.toString());
+        }
+    }
+
     @Test
     public void testExportCSVWithEmptySelectedColumnsExportsAllColumns() throws SQLException, IOException {
         Writer writer = new StringWriter();

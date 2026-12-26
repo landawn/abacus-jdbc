@@ -898,6 +898,26 @@ class JoinEntityReadOpsTest extends TestBase {
         assertDoesNotThrow(() -> uDao.loadJoinEntitiesIfAbsent(noToArray, List.of(), true));
     }
 
+    @ParameterizedTest(name = "unchecked={0}")
+    @ValueSource(booleans = { false, true })
+    void loadAllInParallel_noEntities_returnsWithoutInvokingExecutor(final boolean unchecked) {
+        final JoinEntityHelper<ValAddrUser, ?> dao = unchecked ? mock(UncheckedValAddrUserDao.class, CALLS_REAL_METHODS)
+                : mock(CheckedValAddrUserDao.class, CALLS_REAL_METHODS);
+        doAnswer(inv -> {
+            throw new AssertionError("executor() must not be called");
+        }).when(dao).executor();
+
+        for (final Collection<ValAddrUser> none : Arrays.<Collection<ValAddrUser>> asList(null, List.of(), new ArrayList<>())) {
+            assertDoesNotThrow(() -> dao.loadAllJoinEntities(none, true));
+            assertDoesNotThrow(() -> dao.loadAllJoinEntitiesIfAbsent(none, true));
+        }
+
+        // With an owner to load, the executor is requested as before.
+        final List<ValAddrUser> owners = List.of(new ValAddrUser(1L, 5L));
+        assertThrows(AssertionError.class, () -> dao.loadAllJoinEntities(owners, true));
+        assertThrows(AssertionError.class, () -> dao.loadAllJoinEntitiesIfAbsent(owners, true));
+    }
+
     interface StandaloneUncheckedJoinOnly extends UncheckedJoinEntityHelper<ValAddrUser, UncheckedValAddrUserDao> {
     }
 

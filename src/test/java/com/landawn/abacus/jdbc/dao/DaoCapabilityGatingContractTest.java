@@ -183,6 +183,73 @@ public class DaoCapabilityGatingContractTest extends TestBase {
         assertThrows(UnsupportedOperationException.class, () -> dao.prepareQuery("DELETE FROM account"));
     }
 
+    interface OverwritingInsertQueryDao extends NonUpdateDao<Account, OverwritingInsertQueryDao> {
+        @com.landawn.abacus.jdbc.annotation.Query("INSERT INTO account (id, name) VALUES (:id, :name) ON CONFLICT (id) DO UPDATE SET name = :name")
+        void put(Account account) throws SQLException;
+    }
+
+    interface WritingSelectQueryDao extends ReadOnlyDao<Account, WritingSelectQueryDao> {
+        @com.landawn.abacus.jdbc.annotation.Query("SELECT * INTO account_copy FROM account")
+        List<Account> copy() throws SQLException;
+    }
+
+    // The non-update gate admits an INSERT only while it can add rows: one that can overwrite a row is an update.
+    @Test
+    public void nonUpdateDaoSqlGate_insertThatCanOverwriteRows_rejectedLikeAnUpdate() throws SQLException {
+        final DataSource ds = newDataSource();
+        final NuCrudDao dao = JdbcUtil.createDao(NuCrudDao.class, ds);
+        final UncheckedNuCrudDao uncheckedDao = JdbcUtil.createDao(UncheckedNuCrudDao.class, ds);
+        final Account account = new Account();
+        account.setId(1);
+        account.setName("a");
+
+        for (final String sql : List.of("INSERT INTO account (id, name) VALUES (:id, :name) ON DUPLICATE KEY UPDATE name = :name",
+                "INSERT INTO account (id, name) VALUES (:id, :name) ON CONFLICT (id) DO UPDATE SET name = :name",
+                "INSERT OR REPLACE INTO account (id, name) VALUES (:id, :name)", "REPLACE INTO account (id, name) VALUES (:id, :name)",
+                "MERGE INTO account (id, name) KEY (id) VALUES (:id, :name)")) {
+            assertThrows(UnsupportedOperationException.class, () -> dao.prepareQuery(sql), sql);
+            assertThrows(UnsupportedOperationException.class, () -> dao.prepareNamedQuery(sql), sql);
+            assertThrows(UnsupportedOperationException.class, () -> dao.save(sql, account), sql);
+            assertThrows(UnsupportedOperationException.class, () -> dao.insert(sql, account), sql);
+            assertThrows(UnsupportedOperationException.class, () -> dao.batchSave(sql, List.of(), 1), sql);
+            assertThrows(UnsupportedOperationException.class, () -> dao.batchInsert(sql, List.of(account), 1), sql);
+            assertThrows(UnsupportedOperationException.class, () -> uncheckedDao.save(sql, account), sql);
+            assertThrows(UnsupportedOperationException.class, () -> uncheckedDao.insert(sql, account), sql);
+        }
+
+        final UnsupportedOperationException ex = assertThrows(UnsupportedOperationException.class,
+                () -> JdbcUtil.createDao(OverwritingInsertQueryDao.class, ds));
+        assertTrue(ex.getMessage().contains("non-update DAO"), ex.getMessage());
+
+        // Guard: skipping an existing row never overwrites it.
+        try (var query = dao.prepareNamedQuery("INSERT INTO account (id, name) VALUES (:id, :name) ON CONFLICT DO NOTHING")) {
+            assertNotNull(query);
+        }
+    }
+
+    // A statement that starts as a SELECT but writes is no read for either restriction level.
+    @Test
+    public void restrictedDaoSqlGate_selectThatWrites_rejected() throws SQLException {
+        final DataSource ds = newDataSource();
+        final RoCrudDao readOnlyDao = JdbcUtil.createDao(RoCrudDao.class, ds);
+        final NuCrudDao nonUpdateDao = JdbcUtil.createDao(NuCrudDao.class, ds);
+
+        for (final String sql : List.of("SELECT * INTO account_copy FROM account", "WITH gone AS (DELETE FROM account RETURNING *) SELECT * FROM gone")) {
+            assertThrows(UnsupportedOperationException.class, () -> readOnlyDao.prepareQuery(sql), sql);
+            assertThrows(UnsupportedOperationException.class, () -> readOnlyDao.prepareNamedQuery(sql), sql);
+            assertThrows(UnsupportedOperationException.class, () -> nonUpdateDao.prepareQuery(sql), sql);
+            assertThrows(UnsupportedOperationException.class, () -> nonUpdateDao.prepareNamedQuery(sql), sql);
+        }
+
+        final UnsupportedOperationException ex = assertThrows(UnsupportedOperationException.class, () -> JdbcUtil.createDao(WritingSelectQueryDao.class, ds));
+        assertTrue(ex.getMessage().contains("read-only DAO"), ex.getMessage());
+
+        // Guard: a common table expression that only reads stays a SELECT.
+        try (var query = readOnlyDao.prepareQuery("WITH recent AS (SELECT * FROM account) SELECT * FROM recent")) {
+            assertNotNull(query);
+        }
+    }
+
     @Test
     public void testNonUpdateCrudDao_InsertWithSqlGate() throws SQLException {
         final JdbcDataSource ds = new JdbcDataSource();
@@ -262,6 +329,62 @@ public class DaoCapabilityGatingContractTest extends TestBase {
         assertNotNull(dao.prepareQuery("SELECT * FROM account"));
         assertNotNull(dao.prepareQuery("UPDATE account SET name = 'x'"));
         assertNotNull(dao.prepareQuery("DELETE FROM account"));
+    }
+
+    // The SQL gate of the prepare methods declared by DaoBase and UncheckedDaoBase, as their Javadoc describes it: a
+    // statement that starts as a SELECT but writes is not a read, and an INSERT that can overwrite a row is treated like
+    // an UPDATE.
+    @Test
+    public void prepareGate_selectThatWritesOrInsertThatCanOverwriteRows_isRejectedByEveryGatedOverload() throws SQLException {
+        final DataSource ds = newDataSource();
+        final List<String> writingSelects = List.of("SELECT * INTO account_copy FROM account",
+                "WITH gone AS (DELETE FROM account RETURNING id) SELECT id FROM gone");
+        final List<String> overwritingInserts = List.of("INSERT INTO account(id, name) VALUES (1, 'a') ON DUPLICATE KEY UPDATE name = 'b'",
+                "INSERT INTO account(id, name) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name",
+                "INSERT OR REPLACE INTO account(id, name) VALUES (1, 'a')", "REPLACE INTO account(id, name) VALUES (1, 'a')",
+                "MERGE INTO account (id, name) KEY (id) VALUES (1, 'a')");
+        final String addingInsert = "INSERT INTO account(id, name) VALUES (1, 'a') ON CONFLICT DO NOTHING";
+
+        for (final DaoBase<Account, ?> readOnlyDao : List.<DaoBase<Account, ?>> of(JdbcUtil.createDao(RoCrudDao.class, ds),
+                JdbcUtil.createDao(UncheckedAndCheckedReadOnlyDao.class, ds))) {
+            for (final String sql : writingSelects) {
+                assertRejectedByEveryGatedPrepare(readOnlyDao, sql);
+            }
+
+            assertRejectedByEveryGatedPrepare(readOnlyDao, addingInsert);
+            assertNotNull(readOnlyDao.prepareQueryForLargeResult("SELECT * FROM account"));
+            assertNotNull(readOnlyDao.prepareNamedQueryForLargeResult(com.landawn.abacus.query.ParsedSql.parse("SELECT * FROM account")));
+        }
+
+        for (final DaoBase<Account, ?> nonUpdateDao : List.<DaoBase<Account, ?>> of(JdbcUtil.createDao(NuCrudDao.class, ds),
+                JdbcUtil.createDao(UncheckedNuCrudDao.class, ds))) {
+            for (final String sql : writingSelects) {
+                assertRejectedByEveryGatedPrepare(nonUpdateDao, sql);
+            }
+
+            for (final String sql : overwritingInserts) {
+                assertRejectedByEveryGatedPrepare(nonUpdateDao, sql);
+            }
+
+            // An INSERT that only adds rows passes every gated overload.
+            assertNotNull(nonUpdateDao.prepareQuery(addingInsert));
+            assertNotNull(nonUpdateDao.prepareQueryForLargeResult(addingInsert));
+            assertNotNull(nonUpdateDao.prepareNamedQuery(addingInsert));
+            assertNotNull(nonUpdateDao.prepareNamedQuery(com.landawn.abacus.query.ParsedSql.parse(addingInsert)));
+            assertNotNull(nonUpdateDao.prepareNamedQueryForLargeResult(addingInsert));
+            assertNotNull(nonUpdateDao.prepareNamedQueryForLargeResult(com.landawn.abacus.query.ParsedSql.parse(addingInsert)));
+        }
+    }
+
+    private static void assertRejectedByEveryGatedPrepare(final DaoBase<Account, ?> dao, final String sql) {
+        final com.landawn.abacus.query.ParsedSql parsed = com.landawn.abacus.query.ParsedSql.parse(sql);
+
+        assertThrows(UnsupportedOperationException.class, () -> dao.prepareQuery(sql), sql);
+        assertThrows(UnsupportedOperationException.class, () -> dao.prepareQueryForLargeResult(sql), sql);
+        assertThrows(UnsupportedOperationException.class, () -> dao.prepareNamedQuery(sql), sql);
+        assertThrows(UnsupportedOperationException.class, () -> dao.prepareNamedQuery(parsed), sql);
+        assertThrows(UnsupportedOperationException.class, () -> dao.prepareNamedQueryForLargeResult(sql), sql);
+        assertThrows(UnsupportedOperationException.class, () -> dao.prepareNamedQueryForLargeResult(parsed), sql);
     }
 
     // ==================== Capability Composition Graph ====================

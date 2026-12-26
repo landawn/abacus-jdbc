@@ -752,8 +752,10 @@ public final class DBLock implements AutoCloseable {
      *        an internal minimum (1 ms) delay is used to avoid a tight spin loop. Must be non-negative.
      * @return a unique {@code String} code representing the acquired lock, or {@code null} if the lock
      *         could not be acquired within the retry budget, or if the thread is or was interrupted before the acquisition.
-     *         An exception from an individual acquisition attempt is logged. An {@link Error}
-     *         (for example a driver {@link LinkageError}) propagates.
+     *         An exception from an individual acquisition attempt is logged, and the last attempt's exception is logged
+     *         as a warning when the budget runs out. The insert being rejected by the unique constraint, as told by the
+     *         SQLState or vendor code of common databases, means that the target is held and is logged at debug level only.
+     *         An {@link Error} (for example a driver {@link LinkageError}) propagates.
      * @throws IllegalStateException if the lock is closed before a retry or acquisition. If a concurrent
      *         acquisition inserted a row, deletion of that row is attempted and no lock
      *         code is returned. If deletion fails, the row remains until it expires or is reclaimed as stale.
@@ -809,8 +811,18 @@ public final class DBLock implements AutoCloseable {
                     throw JdbcFailures.rethrow(failure);
                 }
                 JdbcFailures.restoreInterruptIfInterrupted(e);
-                logFailure(e, () -> logger.debug(e, "Failed to acquire DB lock(target={}, attempt={})", target, attempt));
-                lastException = e;
+
+                if (isTargetHeld(e)) {
+                    // WHY not a failure: the unique constraint rejecting the INSERT is how a held target is detected, so this
+                    // is the ordinary outcome of contention. Reported like a failure, every caller that merely lost the race
+                    // logged a warning with the driver's duplicate-key stack trace. This attempt reached the database, so an
+                    // earlier attempt's failure is no longer the reason for the outcome either.
+                    logFailure(e, () -> logger.debug("DB lock is held by another owner(target={}, attempt={}): {}", target, attempt, e.getMessage()));
+                    lastException = null;
+                } else {
+                    logFailure(e, () -> logger.debug(e, "Failed to acquire DB lock(target={}, attempt={})", target, attempt));
+                    lastException = e;
+                }
             }
 
             if (insertedAt != null) {
@@ -918,6 +930,42 @@ public final class DBLock implements AutoCloseable {
 
     private boolean acquisitionCancelled() {
         return isClosed || Thread.currentThread().isInterrupted();
+    }
+
+    /**
+     * Recognizes the INSERT being rejected by a unique constraint of the lock table, which for a table created by this class
+     * is the one on {@code target}: a row for the target exists.
+     *
+     * <p>WHY only what is known to be a duplicate key: a violation of another kind of constraint is a real failure. A lock
+     * table that was not created by this class can have, for example, a further {@code NOT NULL} column, and would reject
+     * every acquisition. MySQL, MariaDB, SQL Server and Oracle report all of them with the same SQLState 23000 and exception
+     * type, so only the vendor code tells them apart. A duplicate key that is not recognized here is still handled correctly,
+     * but logged as a failure.</p>
+     *
+     * @param failure the failure of an acquisition attempt
+     * @return {@code true} if the attempt found the target held
+     */
+    private static boolean isTargetHeld(final Exception failure) {
+        if (!(failure instanceof final SQLException sqlFailure)) {
+            return false;
+        }
+
+        final String sqlState = sqlFailure.getSQLState();
+
+        if ("23505".equals(sqlState)) { // PostgreSQL, H2, HSQLDB, Derby, Db2
+            return true;
+        }
+
+        return "23000".equals(sqlState) && switch (sqlFailure.getErrorCode()) {
+            case 1062, 1586, 1022, // MySQL, MariaDB (1586: with the name of the key; 1022: reported by the storage engine)
+                    2601, 2627, // SQL Server: unique index, unique constraint
+                    2615, 2626, // Sybase, also 2601
+                    335544665, 335544349, // Firebird: unique constraint, unique index
+                    1, // Oracle
+                    301, // SAP HANA
+                    -239, -268 -> true; // Informix: unique index, unique constraint
+            default -> false;
+        };
     }
 
     // One mark per retry loop. JDBC reports successful execution before SQL logging and clearParameters,

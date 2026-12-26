@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
@@ -51,8 +52,10 @@ import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.jdbc.annotation.Handler;
 import com.landawn.abacus.jdbc.annotation.Query;
 import com.landawn.abacus.jdbc.dao.CrudDao;
+import com.landawn.abacus.jdbc.dao.DaoBase;
 import com.landawn.abacus.jdbc.dao.NonUpdateCrudDao;
 import com.landawn.abacus.jdbc.dao.ReadOnlyCrudDao;
+import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.ImmutableList;
 import com.landawn.abacus.util.Seq;
@@ -684,6 +687,60 @@ class DaoImplHandlerTest extends TestBase {
             assertEquals(1, MixedScanDao.AFTER_CALLS.get(), "The external-only handler does not run for the nested call");
             verify(CountingRow.handle, never()).free();
         }
+    }
+
+    // ---- Callback arguments replaced by a handler ----
+
+    public static final class ReplaceCallbacks implements Jdbc.Handler<DaoBase<?, ?>> {
+        @Override
+        public void beforeInvoke(final DaoBase<?, ?> proxy, final Object[] args, final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> signature) {
+            for (int i = 0; i < args.length; i++) {
+                if (!(args[i] instanceof Condition || args[i] instanceof Collection)) {
+                    args[i] = "no callback";
+                }
+            }
+        }
+    }
+
+    @Handler(impl = ReplaceCallbacks.class, filter = { "list", "findFirst", "findOnlyOne", "query" })
+    public interface ReplacedCallbackDao extends CrudDao<ScanItem, Long, ReplacedCallbackDao> {
+    }
+
+    // Nothing closes a query that is prepared before the wrong callback is noticed.
+    @ParameterizedTest
+    @ValueSource(strings = { "list", "listBi", "listFilter", "listBiFilter", "listColumns", "findFirst", "findFirstBi", "findOnlyOne", "findOnlyOneBi",
+            "findFirstColumns", "query", "queryBi", "queryColumns" })
+    void aCallbackOfTheWrongTypeIsRejectedBeforeTheQueryIsPrepared(final String read) throws SQLException {
+        final ReplacedCallbackDao replaced = JdbcUtil.createDao(ReplacedCallbackDao.class, dataSource);
+        final Connection connection = dataSource.getConnection();
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        when(connection.prepareStatement(anyString())).thenReturn(statement);
+        final Condition cond = Filters.eq("id", 1L);
+        final List<String> names = List.of("id");
+        final Jdbc.RowMapper<Long> mapper = rs -> rs.getLong(1);
+        final Jdbc.BiRowMapper<Long> biMapper = (rs, labels) -> rs.getLong(1);
+        final Jdbc.ResultExtractor<Long> extractor = rs -> 1L;
+        final Jdbc.BiResultExtractor<Long> biExtractor = (rs, labels) -> 1L;
+
+        assertThrows(ClassCastException.class, () -> {
+            switch (read) {
+                case "list" -> replaced.list(cond, mapper);
+                case "listBi" -> replaced.list(cond, biMapper);
+                case "listFilter" -> replaced.list(cond, rs -> true, mapper);
+                case "listBiFilter" -> replaced.list(cond, (rs, labels) -> true, biMapper);
+                case "listColumns" -> replaced.list(names, cond, mapper);
+                case "findFirst" -> replaced.findFirst(cond, mapper);
+                case "findFirstBi" -> replaced.findFirst(cond, biMapper);
+                case "findOnlyOne" -> replaced.findOnlyOne(cond, mapper);
+                case "findOnlyOneBi" -> replaced.findOnlyOne(cond, biMapper);
+                case "findFirstColumns" -> replaced.findFirst(names, cond, mapper);
+                case "query" -> replaced.query(cond, extractor);
+                case "queryBi" -> replaced.query(cond, biExtractor);
+                case "queryColumns" -> replaced.query(names, cond, extractor);
+                default -> throw new AssertionError(read);
+            }
+        });
+        verify(connection, never()).prepareStatement(anyString());
     }
 
     // ---- Local handler resolution vs Spring prototype ----

@@ -15,6 +15,8 @@
  */
 package com.landawn.abacus.jdbc;
 
+import java.util.ArrayDeque;
+import java.util.HashSet;
 import java.util.Objects;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Delayed;
@@ -95,6 +97,10 @@ final class JdbcWorkerFactory implements ThreadFactory {
             }
         }
 
+        // Submitted only to make the pool start a worker, which then serves the queue.
+        private static final Runnable START_WORKER = () -> {
+        };
+
         // Queue size accounts for waiting tasks, including concurrent removals, purges and shutdownNow drains.
         // Count only pending submissions and tasks owned by a worker here.
         private final AtomicInteger nonQueuedTasks = new AtomicInteger();
@@ -104,6 +110,7 @@ final class JdbcWorkerFactory implements ThreadFactory {
                 final ElasticTaskQueue workQueue) {
             super(requireCoreWorker(corePoolSize), maximumPoolSize, keepAliveTime, unit, workQueue,
                     (task, executor) -> ((ElasticThreadPoolExecutor) executor).handleRejection(task));
+            setThreadFactory(super.getThreadFactory());
         }
 
         private static int requireCoreWorker(final int size) {
@@ -129,8 +136,71 @@ final class JdbcWorkerFactory implements ThreadFactory {
             return rejectionHandler;
         }
 
+        /**
+         * Creates the threads with the specified factory and tells this pool when one of its workers has left it, for which
+         * {@code ThreadPoolExecutor} has no callback. It obtains this wrapper from {@code getThreadFactory()} for every
+         * worker, so that method can't return the original factory.
+         */
+        private record WorkerThreadFactory(ThreadFactory delegate, ElasticThreadPoolExecutor pool) implements ThreadFactory {
+            @Override
+            public Thread newThread(final Runnable worker) {
+                return delegate.newThread(() -> {
+                    try {
+                        worker.run();
+                    } finally {
+                        // The pool no longer counts this worker.
+                        ((ElasticTaskQueue) pool.getQueue()).forgetRetiredWorker();
+                        pool.startWorkerForQueuedTask();
+                    }
+                });
+            }
+        }
+
+        @Override
+        public void setThreadFactory(final ThreadFactory threadFactory) {
+            Objects.requireNonNull(threadFactory);
+            final ThreadFactory original = threadFactory instanceof final WorkerThreadFactory factory ? factory.delegate : threadFactory;
+            super.setThreadFactory(new WorkerThreadFactory(original, this));
+        }
+
+        /** The factory set for this pool, without the wrapper that {@link #getThreadFactory()} returns. */
+        ThreadFactory originalThreadFactory() {
+            return ((WorkerThreadFactory) getThreadFactory()).delegate;
+        }
+
+        // WHY: ThreadPoolExecutor counts a worker whose keep-alive time ran out against the maximum pool size until it has
+        // left, but lets it leave without a replacement while any other worker exists. A task submitted to a full pool in
+        // between was queued behind the busy workers although one place was about to become free, forever if they wait for
+        // that task. Called after such a task is queued and after a worker has left, so that the later of the two sees both.
+        private void startWorkerForQueuedTask() {
+            if (!((ElasticTaskQueue) getQueue()).needsAnotherWorker(this)) {
+                return;
+            }
+            if (!isShutdown()) {
+                execute(START_WORKER);
+            } else if (!prestartCoreThread()) {
+                // A pool that has been shut down still runs its queued tasks, but execute() starts no worker any more. A larger
+                // core size does, at most one for each queued task. Not getPoolSize() + 1: it doesn't count a worker that is
+                // still being created, so that two workers leaving at once were replaced by a single one.
+                super.setCorePoolSize(getMaximumPoolSize());
+            }
+        }
+
         private void handleRejection(final Runnable task) {
             final ExecuteFrame frame = EXECUTE_FRAME.get();
+            if (task == START_WORKER) {
+                // Another submission took the free place, whose worker serves the queue, or the pool has been shut down.
+                frame.rejected = true;
+                if (!frame.queued) {
+                    nonQueuedTasks.decrementAndGet();
+                }
+                if (isShutdown()) {
+                    // Shut down since startWorkerForQueuedTask() looked: the queued task still needs its worker.
+                    startWorkerForQueuedTask();
+                }
+                return;
+            }
+
             // A concurrent submission can fill the last worker slot after offer() requested another
             // worker. Recover before invoking a policy that could discard, resubmit or run the task.
             if (!frame.queued && !isShutdown() && ((ElasticTaskQueue) getQueue()).forceOffer(task)) {
@@ -145,6 +215,13 @@ final class JdbcWorkerFactory implements ThreadFactory {
                 // A reserved worker might not yet appear in getPoolSize(). As with an ordinary
                 // offer, leave accepted work queued unless shutdown can withdraw this submission.
                 if (!isShutdown() || !remove(task)) {
+                    try {
+                        startWorkerForQueuedTask();
+                    } catch (final Throwable failure) { // No thread could be created. As above, unless the task has started.
+                        if (remove(task)) {
+                            throw failure;
+                        }
+                    }
                     return;
                 }
             }
@@ -220,10 +297,31 @@ final class JdbcWorkerFactory implements ThreadFactory {
     static class ElasticTaskQueue extends LinkedBlockingQueue<Runnable> {
         private static final long serialVersionUID = 1L;
         // A task moving from the queue to a worker must never be absent from both counts.
-        // Only hold this lock for transfers and snapshots, never while waiting for work or calling pool methods.
+        // Only hold this lock for transfers and snapshots, never while waiting for work or calling pool methods
+        // (other than getPoolSize() in offer).
         private final ReentrantLock handoff = new ReentrantLock();
-        private final Condition workAvailable = handoff.newCondition();
+        // Waiting workers, the most recently idle first; guarded by handoff. One shared Condition wakes its waiters in
+        // arrival order, which hands every worker a task before its keep-alive time runs out as soon as tasks arrive
+        // more often than (workers / keep-alive time): the workers of one burst then never retire while any traffic
+        // continues. Waking the most recently idle worker lets the others time out.
+        private final ArrayDeque<IdleWorker> idleWorkers = new ArrayDeque<>();
+        // Workers whose keep-alive wait ran out; guarded by handoff. ThreadPoolExecutor retires such a worker without
+        // looking at the queue while other workers exist, but getPoolSize() counts it until it has left the pool. A task
+        // queued for it in between would wait for a busy worker to finish although the pool could still grow. Each worker
+        // removes itself when it ends: an idle pool must not hold ended threads, whose context class loader a task may
+        // have replaced.
+        private final HashSet<Thread> retiringWorkers = new HashSet<>();
         private volatile ElasticThreadPoolExecutor pool;
+
+        /** A worker's own wake-up; {@code parked} is {@code true} while it is in {@code idleWorkers}. */
+        private static final class IdleWorker {
+            private final Condition wakeUp;
+            private boolean parked;
+
+            IdleWorker(final Condition wakeUp) {
+                this.wakeUp = wakeUp;
+            }
+        }
 
         private int submittedTaskCount(final ElasticThreadPoolExecutor executor) {
             handoff.lock();
@@ -234,8 +332,40 @@ final class JdbcWorkerFactory implements ThreadFactory {
             }
         }
 
+        // Called with handoff held. A worker that has been woken polls the queue before it waits again or leaves.
+        private void wakeIdleWorker() {
+            final IdleWorker worker = idleWorkers.pollFirst();
+            if (worker != null) {
+                worker.parked = false;
+                worker.wakeUp.signal();
+            }
+        }
+
         void bind(final ElasticThreadPoolExecutor executor) {
             pool = executor;
+        }
+
+        private void forgetRetiredWorker() {
+            handoff.lock();
+            try {
+                retiringWorkers.remove(Thread.currentThread());
+            } finally {
+                handoff.unlock();
+            }
+        }
+
+        // Whether a task waits that no present worker is free to take, while the pool has room for another one.
+        private boolean needsAnotherWorker(final ElasticThreadPoolExecutor executor) {
+            handoff.lock();
+            try {
+                if (super.isEmpty()) {
+                    return false;
+                }
+                final int poolSize = executor.getPoolSize(); // For the lock order, see offer().
+                return poolSize < executor.getMaximumPoolSize() && executor.nonQueuedTasks.get() + super.size() > poolSize - retiringWorkers.size();
+            } finally {
+                handoff.unlock();
+            }
         }
 
         boolean forceOffer(final Runnable task) {
@@ -261,7 +391,7 @@ final class JdbcWorkerFactory implements ThreadFactory {
                 frame.queued = true;
                 frame.pool.nonQueuedTasks.decrementAndGet();
             }
-            workAvailable.signal();
+            wakeIdleWorker();
             return true;
         }
 
@@ -284,7 +414,7 @@ final class JdbcWorkerFactory implements ThreadFactory {
         private void signalWorker() {
             handoff.lock();
             try {
-                workAvailable.signal();
+                wakeIdleWorker();
             } finally {
                 handoff.unlock();
             }
@@ -303,15 +433,29 @@ final class JdbcWorkerFactory implements ThreadFactory {
 
         private Runnable awaitTask(final boolean timed, long remainingNanos) throws InterruptedException {
             handoff.lockInterruptibly();
+            IdleWorker self = null;
+            Runnable task = null;
             try {
-                Runnable task;
+                // The pool kept this worker after all: it is the last one and work is queued, or timeouts were switched off.
+                retiringWorkers.remove(Thread.currentThread());
                 while ((task = super.poll()) == null) {
-                    if (!timed) {
-                        workAvailable.await();
-                    } else if (remainingNanos <= 0) {
+                    if (timed && remainingNanos <= 0) {
+                        if (pool != null) {
+                            retiringWorkers.add(Thread.currentThread());
+                        }
                         return null;
+                    }
+                    if (self == null) {
+                        self = new IdleWorker(handoff.newCondition());
+                    }
+                    if (!self.parked) {
+                        self.parked = true;
+                        idleWorkers.addFirst(self);
+                    }
+                    if (timed) {
+                        remainingNanos = self.wakeUp.awaitNanos(remainingNanos);
                     } else {
-                        remainingNanos = workAvailable.awaitNanos(remainingNanos);
+                        self.wakeUp.await();
                     }
                 }
                 final ElasticThreadPoolExecutor executor = pool;
@@ -320,6 +464,17 @@ final class JdbcWorkerFactory implements ThreadFactory {
                 }
                 return task;
             } finally {
+                if (self != null) {
+                    if (self.parked) {
+                        // Timed out, interrupted, or served a task that arrived without a wake-up for this worker.
+                        self.parked = false;
+                        idleWorkers.remove(self);
+                    } else if (task == null && !super.isEmpty()) {
+                        // Woken for a task but leaving without one: an interrupt that arrived before the wake-up is
+                        // reported in its place. Pass the wake-up on, or the task would wait for the next submission.
+                        wakeIdleWorker();
+                    }
+                }
                 handoff.unlock();
             }
         }
@@ -330,12 +485,23 @@ final class JdbcWorkerFactory implements ThreadFactory {
             if (executor == null) {
                 return enqueue(task);
             }
-            // Read pool bounds before acquiring handoff to preserve lock ordering (never call pool methods under handoff).
-            final int currentPoolSize = executor.getPoolSize();
+            if (task == ElasticThreadPoolExecutor.START_WORKER) {
+                // It starts a worker or is dropped. Queued, it would count as a submitted task until a busy worker is free, and
+                // shutdownNow() would return it.
+                return false;
+            }
             final int maxPoolSize = executor.getMaximumPoolSize();
             handoff.lock();
             try {
-                if (executor.nonQueuedTasks.get() + super.size() <= currentPoolSize || currentPoolSize >= maxPoolSize) {
+                // The pool size is read here, after the retiring workers are counted, and not before taking handoff as other
+                // pool state is: a worker that ended (and was forgotten) after an earlier reading would still be counted as
+                // available. getPoolSize() takes the pool's main lock, under which the pool calls none of the methods
+                // overridden here, so the two locks are only ever taken in this order.
+                // A worker that has just left the pool may be subtracted twice for a moment, which only starts a worker where
+                // a task could have queued.
+                final int retiring = retiringWorkers.size();
+                final int availablePoolSize = executor.getPoolSize() - retiring;
+                if (executor.nonQueuedTasks.get() + super.size() <= availablePoolSize || availablePoolSize >= maxPoolSize) {
                     return enqueueLocked(task);
                 }
                 return false;
@@ -343,6 +509,7 @@ final class JdbcWorkerFactory implements ThreadFactory {
                 handoff.unlock();
             }
         }
+
     }
 
     static ScheduledExecutorService newLockScheduler() {

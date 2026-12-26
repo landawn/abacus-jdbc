@@ -3286,6 +3286,56 @@ public class DaoImplTest extends TestBase {
         }
     }
 
+    // Read as MySQL, the # starts a comment that hides the closing parenthesis. That reading only makes the cut point
+    // uncertain: the literal is kept, not rejected as unbalanced.
+    @Test
+    public void stripTrailingRowClauses_literalUnbalancedOnlyUnderMySqlReading_isKept() throws Exception {
+        final Method strip = DaoImpl.class.getDeclaredMethod("stripTrailingRowClauses", SqlExpression.class);
+        strip.setAccessible(true);
+
+        for (final String literal : List.of("(flags # 1) > 0 ORDER BY id", "(data #>> '{a}') IS NOT NULL LIMIT 5", "(a # (b + 1)) = 0 ORDER BY id",
+                "id IN (SELECT id FROM #recent) ORDER BY id")) {
+            final SqlExpression expr = Filters.expr(literal);
+            assertSame(expr, strip.invoke(null, expr), literal);
+        }
+    }
+
+    // The dialect-less SQL builder keeps a '#' only in its #>, #>>, #-, ## and ?# operators, as the prefix of a temporary table
+    // name in a table position, in a subscript and in quoted text. Any other '#' is reported as dropped (and then rejected by
+    // the literal scanner).
+    @Test
+    public void builderDropsHashLine_reportsOnlyAHashTheBuilderCannotKeep() throws Exception {
+        final Method drops = DaoImpl.class.getDeclaredMethod("builderDropsHashLine", String.class, List.class);
+        drops.setAccessible(true);
+
+        for (final String dropped : List.of("a # b", "a #(b)", "a #", "#", "serial# = 5", "a#b", "f(serial#, 1)", "a = 'x'# b", "a = 1# AND b", "a #= b",
+                "a @# b", "a\u00e9# = 1", "a #\uD83D\uDE00", "a #1", "a #_b", "a = #t.x", "a ### b", ":id#1", "(a)#3", "1 #note")) {
+            assertEquals(Boolean.TRUE, drops.invoke(null, dropped, List.of(dropped.lastIndexOf('#'))), dropped);
+        }
+
+        for (final String kept : List.of("a #> b", "a #>> b", "a #- b", "a ## b", "a ?# b", "a <#> b", "serial#>5", "FROM #tmp", "FROM a, #tmp",
+                "JOIN dbo.#tmp", "a[1 # 2]", "$$a # b$$", "$q$a # b$q$ || 'x'")) {
+            assertEquals(Boolean.FALSE, drops.invoke(null, kept, List.of(kept.indexOf('#'))), kept);
+        }
+
+        // The second '#' of "##" belongs to the operator, or to the name of a global temporary table.
+        assertEquals(Boolean.FALSE, drops.invoke(null, "FROM ##tmp", List.of(6)));
+
+        // One pass answers for every '#' of the text, wherever the dropped one is.
+        for (final String dropped : List.of("a # b AND c #> d", "a #> b AND c # d", "a #> b AND c # d AND e #- f", "a #> b # c", "a # b\n AND c #> d",
+                "a # b AND c = $$d # e$$")) {
+            assertEquals(Boolean.TRUE, drops.invoke(null, dropped, hashIndexes(dropped)), dropped);
+        }
+
+        for (final String kept : List.of("a #> b AND c #>> d AND e ## f", "a ## b", "a[1 # 2] #> b[3 # 4]", "a #> b AND c = $$d # e$$ AND f = $$g # h$$")) {
+            assertEquals(Boolean.FALSE, drops.invoke(null, kept, hashIndexes(kept)), kept);
+        }
+    }
+
+    private static List<Integer> hashIndexes(final String sql) {
+        return java.util.stream.IntStream.range(0, sql.length()).filter(i -> sql.charAt(i) == '#').boxed().toList();
+    }
+
     // skipLimitWithoutOrderBy marks a best-effort limit on a dialect (SQL Server) whose LIMIT renders
     // as OFFSET/FETCH requiring ORDER BY: the limit is added only when the condition carries one.
     @Test
@@ -4437,6 +4487,21 @@ public class DaoImplTest extends TestBase {
 
                 assertEquals(1, failures.get());
                 assertSame(pooledDaos().getFirst(), createPoolDao(PooledEntityDao.class, source));
+            });
+        }
+
+        @Test
+        void emptyTargetTableName_isLoggedAsTheDefaultTableByEveryCreationMessage() throws Exception {
+            withIsolatedDaoPool(2, () -> {
+                final AtomicInteger logged = new AtomicInteger();
+
+                FailingLogAppender.withAppender(PooledEntityDao.class, "targetTableName=null", logged, () -> {
+                }, () -> {
+                    final PooledEntityDao dao = DaoImpl.createDao(PooledEntityDao.class, "", mock(DataSource.class), PSC, null, null, null);
+                    assertEquals("pooled_entity", dao.targetTableName());
+                });
+
+                assertEquals(2, logged.get(), "both \"Creating Dao proxy\" and \"Created Dao proxy\" name the default table the same way");
             });
         }
 

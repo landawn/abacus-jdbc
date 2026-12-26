@@ -1552,7 +1552,12 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     default void loadAllJoinEntities(final Collection<T> entities, final boolean inParallel) throws IllegalArgumentException, RejectedExecutionException,
             UncheckedSQLException, SQLException, UnsupportedOperationException, UncheckedInterruptedException {
         if (inParallel) {
-            loadAllJoinEntities(DaoUtil.snapshotJoinOwners(entities), executor());
+            final List<T> owners = DaoUtil.snapshotJoinOwners(entities);
+            // Nothing to load: return without asking the DAO for its executor, as the property-name overloads do.
+            if (owners.isEmpty()) {
+                return;
+            }
+            loadAllJoinEntities(owners, executor());
         } else {
             loadAllJoinEntities(entities);
         }
@@ -2519,7 +2524,12 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
     default void loadAllJoinEntitiesIfAbsent(final Collection<T> entities, final boolean inParallel) throws IllegalArgumentException,
             RejectedExecutionException, UncheckedSQLException, SQLException, UnsupportedOperationException, UncheckedInterruptedException {
         if (inParallel) {
-            loadAllJoinEntitiesIfAbsent(DaoUtil.snapshotJoinOwners(entities), executor());
+            final List<T> owners = DaoUtil.snapshotJoinOwners(entities);
+            // Nothing to load: return without asking the DAO for its executor, as the property-name overloads do.
+            if (owners.isEmpty()) {
+                return;
+            }
+            loadAllJoinEntitiesIfAbsent(owners, executor());
         } else {
             loadAllJoinEntitiesIfAbsent(entities);
         }

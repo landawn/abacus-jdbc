@@ -68,6 +68,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
+import com.landawn.abacus.query.Dsl;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.Holder;
@@ -222,6 +223,21 @@ class DataTransferImportTest extends DataTransferUtilTestSupport {
                 }
                 assertFalse(result.next());
             }
+        }
+    }
+
+    // The importData Javadoc builds the insert SQL with Dsl.PSC from the dataset's column names.
+    @Tag("integration")
+    @Test
+    void importData_insertSqlGeneratedFromDatasetColumnNames_importsEveryColumn() throws Exception {
+        try (Connection connection = DriverManager.getConnection("jdbc:h2:mem:")) {
+            JdbcUtil.executeUpdate(connection, "CREATE TABLE users (first_name VARCHAR(20), age INT)");
+            final Dataset dataset = Dataset.rows(List.of("firstName", "age"), new Object[][] { { "John", 25 }, { "Jane", 30 } });
+            final List<String> columnNameList = new ArrayList<>(dataset.columnNames());
+            final String sql = Dsl.PSC.insert(columnNameList).into("users").build().query();
+
+            assertEquals(2, DataTransferUtil.importData(dataset, connection, sql));
+            assertEquals(List.of("John", "Jane"), JdbcUtil.prepareQuery(connection, "SELECT first_name FROM users ORDER BY age").list(String.class));
         }
     }
 
@@ -1453,21 +1469,21 @@ class DataTransferImportTest extends DataTransferUtilTestSupport {
                 .parameterSetter((q, row) -> q.setInt(1, Integer.parseInt(row[0])))
                 .to(mockDataSource, "INSERT INTO t VALUES (?)");
         assertEquals(2L, fromDs);
-        assertEquals(1, directoryChecks.get(), "validateConfiguration must run once for to(DataSource, sql)");
+        assertEquals(1, directoryChecks.get(), "the file must be checked once for to(DataSource, sql)");
 
         directoryChecks.set(0);
         final long fromConn = DataTransferUtil.importCsvFrom(countingFile)
                 .parameterSetter((q, row) -> q.setInt(1, Integer.parseInt(row[0])))
                 .to(mockConnection, "INSERT INTO t VALUES (?)");
         assertEquals(2L, fromConn);
-        assertEquals(1, directoryChecks.get(), "validateConfiguration must run once for to(Connection, sql)");
+        assertEquals(1, directoryChecks.get(), "the file must be checked once for to(Connection, sql)");
 
         directoryChecks.set(0);
         final long fromStmt = DataTransferUtil.importCsvFrom(countingFile)
                 .parameterSetter((q, row) -> q.setInt(1, Integer.parseInt(row[0])))
                 .to(mockPreparedStatement);
         assertEquals(2L, fromStmt);
-        assertEquals(1, directoryChecks.get(), "validateConfiguration must run once for to(PreparedStatement)");
+        assertEquals(1, directoryChecks.get(), "the file must be checked once for to(PreparedStatement)");
 
         // Reader and Iterator sources also work through DataSource, Connection, and PreparedStatement terminals.
         assertEquals(1L,

@@ -874,7 +874,7 @@ public final class DaoUtil {
      * local Java equality. Retain the full precision in the hint and check unresolved predicates in
      * SQL. Only exact scalar types ({@link #mayHaveKeyAliases(Class)} is {@code false}), exact
      * {@link BigDecimal} (canonicalized by {@code stripTrailingZeros()}), and floating-point signed
-     * zero ({@code float}/{@code double}) are fully covered by local hints.
+     * zero ({@code float}/{@code double}, in a column of the same precision) are fully covered by local hints.
      *
      * @param type the declared key component type, or {@code null} if unknown
      * @return whether an unmatched key can need a further SQL lookup; {@code true} for {@code null}
@@ -914,7 +914,7 @@ public final class DaoUtil {
      * distinct integer for each constant, so two constants can never select the same row.
      *
      * @param property the key property, possibly {@code null}
-     * @return whether this component can need verification against the database
+     * @return whether this component can need verification against the database; {@code true} for {@code null}
      */
     @Internal
     public static boolean mayHaveKeyAliasesFor(final PropInfo property) {
@@ -939,7 +939,7 @@ public final class DaoUtil {
      * an exact key (see {@link #mayHaveKeyAliasesFor(PropInfo)}).
      *
      * @param property the key property, possibly {@code null}
-     * @return whether an unmatched key can need a further SQL lookup
+     * @return whether an unmatched key can need a further SQL lookup; {@code true} for {@code null}
      */
     @Internal
     public static boolean mayMatchOutsideHintFor(final PropInfo property) {

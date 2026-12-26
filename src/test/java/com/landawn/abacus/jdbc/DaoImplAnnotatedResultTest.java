@@ -63,12 +63,15 @@ import com.landawn.abacus.jdbc.DaoImplReadOperationsTestSupport.Record;
 import com.landawn.abacus.jdbc.annotation.Bind;
 import com.landawn.abacus.jdbc.annotation.CacheResult;
 import com.landawn.abacus.jdbc.annotation.FetchColumnByEntityClass;
+import com.landawn.abacus.jdbc.annotation.Handler;
 import com.landawn.abacus.jdbc.annotation.MappedByKey;
 import com.landawn.abacus.jdbc.annotation.MergedById;
 import com.landawn.abacus.jdbc.annotation.PrefixFieldMapping;
 import com.landawn.abacus.jdbc.annotation.Query;
+import com.landawn.abacus.jdbc.annotation.Transactional;
 import com.landawn.abacus.jdbc.dao.CrudDao;
 import com.landawn.abacus.jdbc.dao.Dao;
+import com.landawn.abacus.jdbc.dao.DaoBase;
 import com.landawn.abacus.jdbc.dao.ReadOnlyDao;
 import com.landawn.abacus.jdbc.dao.UncheckedCrudDao;
 import com.landawn.abacus.jdbc.dao.UncheckedNonUpdateCrudDao;
@@ -83,6 +86,7 @@ import com.landawn.abacus.util.ImmutableNavigableSet;
 import com.landawn.abacus.util.ImmutableSortedSet;
 import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.Tuple.Tuple2;
+import com.landawn.abacus.util.Tuple.Tuple3;
 import com.landawn.abacus.util.u;
 import com.landawn.abacus.util.u;
 
@@ -207,6 +211,18 @@ class DaoImplAnnotatedResultTest extends DaoImplAnnotatedQueryTestSupport {
         verify(connection).close();
     }
 
+    // A bare method name does not tell which of an application's DAO interfaces returned the extra row.
+    @Test
+    void voidSelect_secondRowOfUniqueQuery_namesTheDaoInterfaceAndMethod() throws SQLException {
+        final ResultDao dao = create(ResultDao.class);
+        when(statement.execute()).thenReturn(true);
+        when(rows.next()).thenReturn(true, true, false);
+
+        final DuplicateResultException e = assertThrows(DuplicateResultException.class, () -> dao.lockOne(7));
+
+        assertTrue(e.getMessage().contains("ResultDao.lockOne"), e.getMessage());
+    }
+
     @Test
     void voidSelect_driverReportsNoCursor_skipsResultAccess() throws SQLException {
         final ResultDao dao = create(ResultDao.class);
@@ -269,6 +285,17 @@ class DaoImplAnnotatedResultTest extends DaoImplAnnotatedQueryTestSupport {
         assertThrows(DuplicateResultException.class, () -> dao.mergedOne(7));
         assertEquals(List.of(8L, 3L), dao.mergedSet(7).stream().map(Record::getId).toList());
         verify(rows, times(3)).close();
+    }
+
+    @Test
+    void mergedResults_secondEntityOfUniqueQuery_namesTheDaoInterfaceAndMethod() throws SQLException {
+        final ResultDao dao = create(ResultDao.class);
+        when(rows.next()).thenReturn(true, true, false);
+        when(rows.getObject(1)).thenReturn(3L, 5L);
+
+        final DuplicateResultException e = assertThrows(DuplicateResultException.class, () -> dao.mergedOne(7));
+
+        assertTrue(e.getMessage().contains("ResultDao.mergedOne"), e.getMessage());
     }
 
     @Test
@@ -618,9 +645,173 @@ class DaoImplAnnotatedResultTest extends DaoImplAnnotatedQueryTestSupport {
         verify(blob, never()).free();
     }
 
+    // ---- Handles of a rejected read that belong to someone else ----
+
+    public static final class RejectRead implements Jdbc.Handler<DaoBase<?, ?>> {
+        @Override
+        public void afterInvoke(final Object result, final DaoBase<?, ?> dao, final Object[] args,
+                final Tuple3<Method, ImmutableList<Class<?>>, Class<?>> signature) {
+            throw new IllegalStateException("rejected");
+        }
+    }
+
+    @Handler(impl = RejectRead.class)
+    public interface RejectedHandleDao extends ReadOnlyDao<HandleRow, RejectedHandleDao> {
+        @FetchColumnByEntityClass
+        @Query("SELECT payload, borrowed FROM handle_row")
+        Dataset annotatedCells() throws SQLException;
+    }
+
+    // A driver may return the very handle it was given for the condition. That one is the caller's; any other is freed.
+    @ParameterizedTest(name = "{0}, echoed = {1}, cache scope = {2}")
+    @CsvSource({ "query,true,false", "query,true,true", "query,false,false", "queryColumns,true,false", "queryColumns,true,true", "queryColumns,false,true",
+            "single,true,false", "single,true,true", "single,false,false", "unique,true,false", "unique,false,true", "singleNonNull,true,false",
+            "singleNonNull,false,false", "uniqueNonNull,true,true", "uniqueNonNull,false,false", "singleMapper,true,false", "singleMapper,false,false",
+            "uniqueMapper,true,true", "uniqueMapper,false,false" })
+    void rejectedBuiltInRead_keepsTheHandleBoundByTheCaller(final String read, final boolean echoed, final boolean cacheScope) throws SQLException {
+        final RejectedHandleDao dao = create(RejectedHandleDao.class);
+        final Blob input = mock(Blob.class);
+        final Blob returned = echoed ? input : mock(Blob.class);
+        final Condition cond = Filters.eq("payload", input);
+        final Jdbc.RowMapper<Blob> mapper = Jdbc.Columns.ColumnOne.GET_BLOB;
+        when(columns.getColumnLabel(1)).thenReturn("payload");
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getBlob(1)).thenReturn(returned);
+
+        try (var scope = cacheScope ? JdbcUtil.openDaoCacheScope() : null) {
+            final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> {
+                switch (read) {
+                    case "query" -> dao.query(cond);
+                    case "queryColumns" -> dao.query(List.of("payload"), cond);
+                    case "single" -> dao.queryForSingleValue("payload", cond, Blob.class);
+                    case "unique" -> dao.queryForUniqueValue("payload", cond, Blob.class);
+                    case "singleNonNull" -> dao.queryForSingleNonNull("payload", cond, Blob.class);
+                    case "uniqueNonNull" -> dao.queryForUniqueNonNull("payload", cond, Blob.class);
+                    case "singleMapper" -> dao.queryForSingleNonNull("payload", cond, mapper);
+                    case "uniqueMapper" -> dao.queryForUniqueNonNull("payload", cond, mapper);
+                    default -> throw new AssertionError(read);
+                }
+            });
+            assertEquals("rejected", failure.getMessage());
+        }
+
+        verify(statement).setBlob(1, input);
+        verify(input, never()).free();
+        if (!echoed) {
+            verify(returned).free();
+        }
+    }
+
+    // The same when the read runs with a rewritten copy of the condition: here without the line comment of the literal.
+    @ParameterizedTest(name = "{0}, cache scope = {1}")
+    @CsvSource({ "query,false", "query,true", "queryColumns,false", "queryColumns,true", "single,false", "single,true", "uniqueNonNull,false",
+            "singleMapper,true" })
+    void rejectedBuiltInRead_withARewrittenLiteral_keepsTheHandleBoundByTheCaller(final String read, final boolean cacheScope) throws SQLException {
+        final RejectedHandleDao dao = create(RejectedHandleDao.class);
+        final Blob input = mock(Blob.class);
+        final Condition cond = Filters.and(Filters.expr("1 = 1 --note\n"), Filters.eq("payload", input));
+        when(columns.getColumnLabel(1)).thenReturn("payload");
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getBlob(1)).thenReturn(input);
+
+        try (var scope = cacheScope ? JdbcUtil.openDaoCacheScope() : null) {
+            final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> {
+                switch (read) {
+                    case "query" -> dao.query(cond);
+                    case "queryColumns" -> dao.query(List.of("payload"), cond);
+                    case "single" -> dao.queryForSingleValue("payload", cond, Blob.class);
+                    case "uniqueNonNull" -> dao.queryForUniqueNonNull("payload", cond, Blob.class);
+                    case "singleMapper" -> dao.queryForSingleNonNull("payload", cond, Jdbc.Columns.ColumnOne.GET_BLOB);
+                    default -> throw new AssertionError(read);
+                }
+            });
+            assertEquals("rejected", failure.getMessage());
+        }
+
+        verify(statement).setBlob(1, input);
+        verify(input, never()).free();
+    }
+
+    public record BlobKeyRow(@Id Blob id, Blob payload) {
+    }
+
+    @Handler(impl = RejectRead.class)
+    public interface RejectedBlobKeyDao extends CrudDao<BlobKeyRow, Blob, RejectedBlobKeyDao> {
+    }
+
+    @ParameterizedTest(name = "{0}, echoed = {1}")
+    @CsvSource({ "single,true", "single,false", "unique,true", "singleNonNull,true", "uniqueNonNull,true", "singleMapper,true", "uniqueMapper,true",
+            "uniqueMapper,false" })
+    void rejectedReadById_keepsAHandleUsedAsTheId(final String read, final boolean echoed) throws SQLException {
+        final RejectedBlobKeyDao dao = create(RejectedBlobKeyDao.class);
+        final Blob id = mock(Blob.class);
+        final Blob returned = echoed ? id : mock(Blob.class);
+        final Jdbc.RowMapper<Blob> mapper = Jdbc.Columns.ColumnOne.GET_BLOB;
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getBlob(1)).thenReturn(returned);
+
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> {
+            switch (read) {
+                case "single" -> dao.queryForSingleValue("payload", id, Blob.class);
+                case "unique" -> dao.queryForUniqueValue("payload", id, Blob.class);
+                case "singleNonNull" -> dao.queryForSingleNonNull("payload", id, Blob.class);
+                case "uniqueNonNull" -> dao.queryForUniqueNonNull("payload", id, Blob.class);
+                case "singleMapper" -> dao.queryForSingleNonNull("payload", id, mapper);
+                case "uniqueMapper" -> dao.queryForUniqueNonNull("payload", id, mapper);
+                default -> throw new AssertionError(read);
+            }
+        });
+
+        assertEquals("rejected", failure.getMessage());
+        verify(statement).setBlob(1, id);
+        verify(id, never()).free();
+        if (!echoed) {
+            verify(returned).free();
+        }
+    }
+
+    // The type handler of a property keeps the ownership of a handle it lends; the driver's own handle beside it is freed.
+    @ParameterizedTest
+    @ValueSource(strings = { "query", "queryColumns", "annotated" })
+    void rejectedDataset_keepsTheHandleLentByACustomPropertyHandler(final String read) throws SQLException {
+        final RejectedHandleDao dao = create(RejectedHandleDao.class);
+        final Blob owned = mock(Blob.class);
+        final Blob lent = mock(Blob.class);
+        when(columns.getColumnCount()).thenReturn(2);
+        when(columns.getColumnLabel(1)).thenReturn("payload");
+        when(columns.getColumnLabel(2)).thenReturn("borrowed");
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getBlob(1)).thenReturn(owned);
+        when(rows.getBlob("borrowed")).thenReturn(lent);
+
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> {
+            switch (read) {
+                case "query" -> dao.query(ALL_HANDLES);
+                case "queryColumns" -> dao.query(List.of("payload", "borrowed"), ALL_HANDLES);
+                case "annotated" -> dao.annotatedCells();
+                default -> throw new AssertionError(read);
+            }
+        });
+
+        assertEquals("rejected", failure.getMessage());
+        verify(rows).getBlob("borrowed");
+        verify(owned).free();
+        verify(lent, never()).free();
+    }
+
     // ---- Non-null RowMapper handle release ----
 
     public interface DocumentDao extends CrudDao<Document, Long, DocumentDao> {
+    }
+
+    public interface TransactionalDocumentDao extends CrudDao<Document, Long, TransactionalDocumentDao> {
+        @Override
+        @Transactional
+        <V> u.Optional<V> queryForSingleNonNull(String singleSelectPropName, Condition cond, Jdbc.RowMapper<? extends V> rowMapper) throws SQLException;
+
+        @Override
+        @Transactional
+        <V> u.Optional<V> queryForUniqueNonNull(String singleSelectPropName, Condition cond, Jdbc.RowMapper<? extends V> rowMapper) throws SQLException;
     }
 
     public static class Document {
@@ -653,10 +844,11 @@ class DaoImplAnnotatedResultTest extends DaoImplAnnotatedQueryTestSupport {
         private final Blob blob = mock(Blob.class);
         private DocumentDao dao;
 
+        private final DataSource ds = mock(DataSource.class);
+        private final Connection conn = mock(Connection.class);
+
         @BeforeEach
         void createDocumentDao() throws SQLException {
-            final DataSource ds = mock(DataSource.class);
-            final Connection conn = mock(Connection.class);
             final PreparedStatement stmt = mock(PreparedStatement.class);
             final DatabaseMetaData dbMeta = mock(DatabaseMetaData.class);
             when(dbMeta.getDatabaseProductName()).thenReturn("H2");
@@ -699,6 +891,31 @@ class DaoImplAnnotatedResultTest extends DaoImplAnnotatedQueryTestSupport {
 
             assertSame(failure, assertThrows(SQLException.class, () -> read(unique, byId)));
             verify(blob).free();
+        }
+
+        // The read succeeded, so only the invocation scope can release the Blob when its commit fails afterwards.
+        @ParameterizedTest(name = "unique = {0}")
+        @ValueSource(booleans = { false, true })
+        void failedCommit_freesTheUndeliveredHandleOfAnOwnedMapper(final boolean unique) throws SQLException {
+            final TransactionalDocumentDao txDao = JdbcUtil.createDao(TransactionalDocumentDao.class, ds);
+            final Jdbc.RowMapper<Blob> mapper = Jdbc.Columns.ColumnOne.GET_BLOB;
+            final Condition cond = Filters.eq("id", DOC_ID);
+            when(docRows.next()).thenReturn(true, false);
+            doThrow(new SQLException("commit failed")).when(conn).commit();
+
+            assertThrows(UncheckedSQLException.class,
+                    () -> (unique ? txDao.queryForUniqueNonNull("content", cond, mapper) : txDao.queryForSingleNonNull("content", cond, mapper)).isPresent());
+            verify(blob).free();
+        }
+
+        @Test
+        void failedCommit_keepsTheHandleLentByACallback() throws SQLException {
+            final TransactionalDocumentDao txDao = JdbcUtil.createDao(TransactionalDocumentDao.class, ds);
+            when(docRows.next()).thenReturn(true, false);
+            doThrow(new SQLException("commit failed")).when(conn).commit();
+
+            assertThrows(UncheckedSQLException.class, () -> txDao.<Blob> queryForSingleNonNull("content", Filters.eq("id", DOC_ID), rs -> rs.getBlob(1)));
+            verify(blob, never()).free();
         }
 
         @ParameterizedTest(name = "unique = {0}, byId = {1}")

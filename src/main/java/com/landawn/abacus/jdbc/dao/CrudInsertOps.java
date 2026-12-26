@@ -216,7 +216,7 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      *                                  other than the reserved {@code now}, {@code sysTime} and {@code sysDate}
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertWithSqlIfIdNotSet()} is
      *         enabled and the entity's ID is not set, but {@link #generateId()} has not been overridden; or if this is a non-update DAO (such as a
-     *         {@link NonUpdateCrudDao}) and {@code namedInsertSql} is not a {@code SELECT} or {@code INSERT} statement
+     *         {@link NonUpdateCrudDao}) and {@code namedInsertSql} is not a {@code SELECT} or an {@code INSERT} that only adds rows
      * @throws IllegalStateException if the ownership of a Spring connection holder bound to the data source cannot be determined (the
      *         insert registers the put-back of the entity's ID with a transaction enclosing it)
      * @throws UncheckedSQLException if direct connection acquisition fails or the DAO cannot read auto-commit
@@ -422,7 +422,7 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      *                                  or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertWithSqlIfIdNotSet()} is
      *         enabled and an entity's ID is not set, but {@link #generateId()} has not been overridden; or if this is a non-update DAO (such as a
-     *         {@link NonUpdateCrudDao}) and {@code namedInsertSql} is not a {@code SELECT} or {@code INSERT} statement (also when {@code entities}
+     *         {@link NonUpdateCrudDao}) and {@code namedInsertSql} is not a {@code SELECT} or an {@code INSERT} that only adds rows (also when {@code entities}
      *         is {@code null} or empty)
      * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
      *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if the DAO cannot
@@ -471,7 +471,7 @@ sealed interface CrudInsertOps<T, ID, TD extends DaoBase<T, TD>> extends InsertO
      *                                  or if an element of {@code entities} is {@code null} (checked for every element before any row is written)
      * @throws UnsupportedOperationException if {@link com.landawn.abacus.jdbc.annotation.DaoConfig#callGenerateIdForInsertWithSqlIfIdNotSet()} is
      *         enabled and an entity's ID is not set, but {@link #generateId()} has not been overridden; or if this is a non-update DAO (such as a
-     *         {@link NonUpdateCrudDao}) and {@code namedInsertSql} is not a {@code SELECT} or {@code INSERT} statement (also when {@code entities}
+     *         {@link NonUpdateCrudDao}) and {@code namedInsertSql} is not a {@code SELECT} or an {@code INSERT} that only adds rows (also when {@code entities}
      *         is {@code null} or empty)
      * @throws IllegalStateException if a transaction scope is required (more than one element) and the DAO's
      *         {@code dataSource()} returns {@code null} (rejected before any statement runs), or if the DAO cannot

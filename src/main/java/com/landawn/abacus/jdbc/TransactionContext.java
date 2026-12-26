@@ -200,6 +200,16 @@ final class TransactionContext {
         this(ds, conn, isolationLevel, creator, closeConnection, springParticipating, null);
     }
 
+    /**
+     * As {@link #TransactionContext(javax.sql.DataSource, Connection, IsolationLevel, CreatedBy, boolean, boolean)}, also for a
+     * transaction of its own on a connection that Spring has bound to the thread for synchronization only (a {@code SUPPORTS}
+     * scope, or a Spring transaction on another data source).
+     *
+     * @param localBinding the resources Spring bound for {@code ds} that way when {@code conn} was acquired, or {@code null}
+     *        if it bound none (always {@code null} for a participating transaction): the connection is released to that
+     *        binding, whatever Spring binds when the transaction completes, and the binding is hidden from the thread while the
+     *        outermost scope completes, so that a callback run then gets a connection of its own
+     */
     @SuppressWarnings("deprecation")
     TransactionContext(final javax.sql.DataSource ds, final Connection conn, final IsolationLevel isolationLevel, final CreatedBy creator,
             final boolean closeConnection, final boolean springParticipating, final JdbcUtil.SpringBinding localBinding)

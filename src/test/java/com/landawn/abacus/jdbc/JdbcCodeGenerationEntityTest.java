@@ -849,6 +849,23 @@ public class JdbcCodeGenerationEntityTest extends JdbcCodeGenerationUtilTestSupp
         assertTrue(result.contains("createdAtOverride"));
     }
 
+    // Pins what EntityCodeConfig.customFieldMappings documents for several mappings of one column: the column's own
+    // name is preferred to its camelCase form, and of mappings with the same column name (ignoring case) the last is used.
+    @Test
+    public void generateEntityClass_severalCustomFieldMappingsForOneColumn_prefersColumnNameThenLastMapping() throws SQLException {
+        setupFullGenerateEntityClassMock();
+        final JdbcCodeGenerationUtil.EntityCodeConfig config = JdbcCodeGenerationUtil.EntityCodeConfig.builder()
+                .customFieldMappings(List.of(new FieldMapping("createdAt", "byCamelCaseFirst", null), new FieldMapping("created_at", "byColumnFirst", null),
+                        new FieldMapping("CREATED_AT", "byColumnLast", null), new FieldMapping("CREATEDAT", "byCamelCaseLast", null),
+                        new FieldMapping("STATUS", "firstStatus", null), new FieldMapping("status", "lastStatus", null)))
+                .build();
+        final String code = JdbcCodeGenerationUtil.generateEntityClassByQuery(connection, "order_history", "SELECT * FROM order_history WHERE 1 > 2", config);
+
+        assertTrue(code.contains(" byColumnLast;"), code);
+        assertTrue(code.contains(" lastStatus;"), code);
+        assertFalse(code.contains("byColumnFirst") || code.contains("byCamelCase") || code.contains("firstStatus"), code);
+    }
+
     // customizedField._3 (field type override via customized class) — L484-L487
     @Test
     public void testGenerateEntityClass_WithCustomizedFieldType() throws SQLException {

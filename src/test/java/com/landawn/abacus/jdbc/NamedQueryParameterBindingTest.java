@@ -875,6 +875,143 @@ class NamedQueryParameterBindingTest extends NamedQueryBindingTestSupport {
     }
 
     @Test
+    void addBatchParameters_collectionOverload_keepsInheritedValidationAndBindsRowsByName() throws SQLException {
+        // A collection whose iterator() returns null is rejected, and the query is closed, before any row is bound.
+        final Collection<Object> nullIterator = new java.util.AbstractCollection<>() {
+            @Override
+            public Iterator<Object> iterator() {
+                return null;
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+        final IllegalArgumentException rejected = assertThrows(IllegalArgumentException.class, () -> namedQuery.addBatchParameters(nullIterator));
+        assertEquals("'batchParameters.iterator()' can't be null", rejected.getMessage());
+        assertTrue(namedQuery.isClosed);
+        verify(mockPreparedStatement).close();
+        verify(mockPreparedStatement, org.mockito.Mockito.never()).addBatch();
+
+        // A closed query is reported before the null argument.
+        assertThrows(IllegalStateException.class, () -> namedQuery.addBatchParameters((Collection<?>) null));
+
+        // Rows are still bound by name (param2 precedes param1 in the map), not by position.
+        final NamedQuery query = new NamedQuery(mockPreparedStatement, mockParsedSql);
+        final Map<String, Object> row = new java.util.LinkedHashMap<>();
+        row.put("param2", 2);
+        row.put("param1", "one");
+        assertSame(query, query.addBatchParameters(List.of(row)));
+        verify(mockPreparedStatement).setString(1, "one");
+        verify(mockPreparedStatement).setInt(2, 2);
+        verify(mockPreparedStatement).addBatch();
+        assertFalse(query.isClosed);
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "collection, 'v,v'", "iterator, 'v,v'", "collection, 'v,a,b,c,v'", "iterator, 'v,a,b,c,v'" })
+    void addBatchParameters_typedOverloads_bindEveryOccurrenceOfTheFirstName(final String overload, final String layout) throws SQLException {
+        final String[] names = layout.split(",");
+        final NamedQuery query = createQueryWithParameters(ImmutableList.copyOf(Arrays.asList(names)));
+        final int last = names.length;
+        clearInvocations(mockPreparedStatement);
+
+        final List<String> rows = Arrays.asList("x", null, "y");
+        assertSame(query,
+                "collection".equals(overload) ? query.addBatchParameters(rows, String.class) : query.addBatchParameters(rows.iterator(), String.class));
+
+        final InOrder order = inOrder(mockPreparedStatement);
+        for (final String row : rows) {
+            order.verify(mockPreparedStatement).setString(1, row);
+            order.verify(mockPreparedStatement).setString(last, row);
+            order.verify(mockPreparedStatement).addBatch();
+        }
+        // The other names (a, b, c) keep whatever was bound to them: nothing else is bound or cleared.
+        verifyNoMoreInteractions(mockPreparedStatement);
+        assertFalse(query.isClosed);
+    }
+
+    @Test
+    void addBatchParameters_typedOverloads_singleOccurrenceAndNoPlaceholderStillBindPositionOne() throws SQLException {
+        // The first name occurs once: only position 1 is bound, the second name stays as pre-bound.
+        namedQuery.addBatchParameters(List.of(7, 8), Integer.class);
+        final InOrder order = inOrder(mockPreparedStatement);
+        order.verify(mockPreparedStatement).setInt(1, 7);
+        order.verify(mockPreparedStatement).addBatch();
+        order.verify(mockPreparedStatement).setInt(1, 8);
+        order.verify(mockPreparedStatement).addBatch();
+        verifyNoMoreInteractions(mockPreparedStatement);
+
+        // Without a placeholder the element still goes to position 1, where the driver rejects it.
+        final NamedQuery noParameters = createQueryWithParameters(ImmutableList.empty());
+        clearInvocations(mockPreparedStatement);
+        final SQLException invalidIndex = new SQLException("Invalid value \"1\" for parameter \"parameterIndex\"");
+        doThrow(invalidIndex).when(mockPreparedStatement).setString(1, "x");
+        assertSame(invalidIndex, assertThrows(SQLException.class, () -> noParameters.addBatchParameters(List.of("x").iterator(), String.class)));
+        assertTrue(noParameters.isClosed);
+        verify(mockPreparedStatement, never()).addBatch();
+    }
+
+    @Test
+    void addBatchParameters_typedOverload_replaysARepeatedStreamForEveryRow() throws Exception {
+        final NamedQuery query = createQueryWithParameters(ImmutableList.of("v", "other", "v"));
+        clearInvocations(mockPreparedStatement);
+        final List<byte[]> bound = new ArrayList<>();
+        Mockito.doAnswer(invocation -> {
+            // Read as an eager driver does, so a shared stream would be empty at its second position.
+            bound.add(invocation.getArgument(1, java.io.InputStream.class).readAllBytes());
+            return null;
+        }).when(mockPreparedStatement).setBinaryStream(anyInt(), Mockito.any(java.io.InputStream.class));
+
+        query.addBatchParameters(List.of(new ByteArrayInputStream(new byte[] { 1, 2 }), new ByteArrayInputStream(new byte[] { 3 })), java.io.InputStream.class);
+
+        final InOrder order = inOrder(mockPreparedStatement);
+        for (int row = 0; row < 2; row++) {
+            order.verify(mockPreparedStatement).setBinaryStream(eq(1), Mockito.any(java.io.InputStream.class));
+            order.verify(mockPreparedStatement).setBinaryStream(eq(3), Mockito.any(java.io.InputStream.class));
+            order.verify(mockPreparedStatement).addBatch();
+        }
+        verifyNoMoreInteractions(mockPreparedStatement);
+        assertEquals(4, bound.size());
+        Assertions.assertArrayEquals(new byte[] { 1, 2 }, bound.get(0));
+        Assertions.assertArrayEquals(new byte[] { 1, 2 }, bound.get(1));
+        Assertions.assertArrayEquals(new byte[] { 3 }, bound.get(2));
+        Assertions.assertArrayEquals(new byte[] { 3 }, bound.get(3));
+    }
+
+    @Test
+    void addBatchParameters_typedOverloads_validateBeforeBindingAndCloseOnFailure() throws SQLException {
+        final NamedQuery query = createQueryWithParameters(ImmutableList.of("v", "v"));
+        clearInvocations(mockPreparedStatement);
+
+        // An empty batch adds nothing and leaves the query open.
+        assertSame(query, query.addBatchParameters(List.<String> of(), String.class));
+        assertSame(query, query.addBatchParameters(List.<String> of().iterator(), String.class));
+        verifyNoInteractions(mockPreparedStatement);
+        assertFalse(query.isClosed);
+
+        // A failure at the second occurrence closes the query before the row is queued.
+        final SQLException failure = new SQLException("second occurrence");
+        doThrow(failure).when(mockPreparedStatement).setString(2, "x");
+        assertSame(failure, assertThrows(SQLException.class, () -> query.addBatchParameters(List.of("x"), String.class)));
+        assertTrue(query.isClosed);
+        verify(mockPreparedStatement).setString(1, "x");
+        verify(mockPreparedStatement, never()).addBatch();
+        verify(mockPreparedStatement).close();
+
+        // A closed query is reported before a null argument; null arguments close an open query.
+        assertThrows(IllegalStateException.class, () -> query.addBatchParameters((Collection<String>) null, String.class));
+        assertThrows(IllegalStateException.class, () -> query.addBatchParameters((Iterator<String>) null, String.class));
+        final NamedQuery nullBatch = createQueryWithParameters(ImmutableList.of("v", "v"));
+        assertThrows(IllegalArgumentException.class, () -> nullBatch.addBatchParameters((Collection<String>) null, String.class));
+        assertTrue(nullBatch.isClosed);
+        final NamedQuery nullType = createQueryWithParameters(ImmutableList.of("v", "v"));
+        assertThrows(IllegalArgumentException.class, () -> nullType.addBatchParameters(List.of("x").iterator(), (Class<String>) null));
+        assertTrue(nullType.isClosed);
+    }
+
+    @Test
     void testAddBatchParameters_NullElement() throws Exception {
         when(mockParsedSql.namedParameters()).thenReturn(ImmutableList.of("a"));
         when(mockParsedSql.parameterCount()).thenReturn(1);

@@ -1355,11 +1355,28 @@ public final class JdbcCodeGenerationUtil {
                     return loadClassByCanonicalNameQuietly(type + name.substring(first.length()));
                 }
             }
-            if (dot >= 0) {
-                return loadClassByCanonicalNameQuietly(name);
+            // The first segment of a qualified name is not always a package: "System.Logger" is java.lang.System.Logger. A name
+            // that is no class as written is therefore looked up like a simple one: in the generated package, which shadows
+            // the on-demand imports (JLS 6.4.1), then in java.lang and those imports. If several of them supply the name,
+            // javac reports it as ambiguous whichever is taken here.
+            Class<?> base = dot < 0 ? null : loadClassByCanonicalNameQuietly(name);
+            if (base == null) {
+                base = loadClassByCanonicalNameQuietly(Strings.isEmpty(config.packageName()) ? name : config.packageName() + "." + name);
             }
-            final Class<?> local = loadClassByCanonicalNameQuietly(Strings.isEmpty(config.packageName()) ? name : config.packageName() + "." + name);
-            return local != null ? local : loadClassByCanonicalNameQuietly("java.lang." + name);
+            if (base == null) {
+                base = loadClassByCanonicalNameQuietly("java.lang." + name);
+            }
+            if (base == null) {
+                for (final String imported : config.requestedImports().keySet()) {
+                    if (imported.endsWith(".*")) {
+                        base = loadClassByCanonicalNameQuietly(imported.substring(imported.startsWith("static ") ? 7 : 0, imported.length() - 1) + name);
+                        if (base != null) {
+                            break;
+                        }
+                    }
+                }
+            }
+            return base;
         }
     }
 
@@ -2750,6 +2767,8 @@ public final class JdbcCodeGenerationUtil {
      * @param builderToStringGenerated whether Lombok may generate the {@code toString} of the builder class: the builder
      *        is generated, and the additional body declares no builder class with a {@code toString} callable without arguments
      *        (see {@link #builderClassDeclaresToString(JavaMembers, String)})
+     * @param additionalMemberTypeNames the names of the types the additional body declares at its top level, one of which may
+     *        shadow the {@code Default} of {@code @Builder.Default}
      * @param normalizedRequestedImports the requested imports used to resolve {@code @Builder.Default}
      * @throws IllegalArgumentException if a field named {@code java} certainly breaks the code Lombok generates
      */
@@ -7096,9 +7115,10 @@ public final class JdbcCodeGenerationUtil {
      *       identifiers, so quotes or comment markers inside a bracketed alias remain literal.</li>
      *   <li>For MySQL/MariaDB, {@code #} also starts a line comment (except in a {@code #{name}} named-parameter placeholder,
      *       which is copied like any other value text), a {@code --} line comment must be followed by whitespace or a
-     *       control character, and block comments do not nest. For PostgreSQL, CockroachDB, SQL Server and H2, block comments nest.
-     *       For other databases (for example Oracle, SQLite and HSQLDB), block comments do not nest. Outside MySQL/MariaDB,
-     *       {@code --} always starts a line comment. H2 and Snowflake also accept {@code //} line comments.</li>
+     *       control character, and block comments do not nest. For PostgreSQL, CockroachDB, DuckDB, Vertica,
+     *       Db2, Derby, SQL Server and H2, block comments nest. For other databases (for example Oracle, SQLite and HSQLDB),
+     *       block comments do not nest. Outside MySQL/MariaDB, {@code --} always starts a line comment. H2 and Snowflake
+     *       also accept {@code //} line comments.</li>
      *   <li>Multi-row value tuples and trailing clauses are rejected rather than silently discarded. A single trailing
      *       semicolon is accepted. Comments between the column list, {@code VALUES} and the value list are skipped, and
      *       comments after the value list or its semicolon are dropped. A MySQL/MariaDB executable comment in these
@@ -7869,7 +7889,7 @@ public final class JdbcCodeGenerationUtil {
         H2(StringEscapes.STANDARD),
         /** HSQLDB ends a line comment at the next CR if present, otherwise at the next LF. */
         HSQLDB(StringEscapes.STANDARD),
-        /** PostgreSQL supports nested block comments and explicit escape strings. */
+        /** PostgreSQL, DuckDB, Vertica, Db2 and Derby nest block comments. Explicit escape strings are recognized. */
         NESTED_BLOCKS(StringEscapes.E_PREFIX),
         /** CockroachDB nests block comments and keeps CR inside a line comment. */
         COCKROACHDB(StringEscapes.E_PREFIX),
@@ -7933,7 +7953,8 @@ public final class JdbcCodeGenerationUtil {
                 return SQL_SERVER;
             } else if (Strings.containsIgnoreCase(productName, "CockroachDB")) {
                 return COCKROACHDB;
-            } else if (dbProductInfo != null && dbProductInfo.isPostgreSQL()) {
+            } else if (dbProductInfo != null
+                    && (dbProductInfo.isPostgreSQL() || dbProductInfo.isDB2() || Strings.containsAnyIgnoreCase(productName, "DuckDB", "Derby", "Vertica"))) {
                 return NESTED_BLOCKS;
             } else if (Strings.containsIgnoreCase(productName, "Snowflake")) {
                 return SNOWFLAKE;
@@ -8034,8 +8055,8 @@ public final class JdbcCodeGenerationUtil {
     }
 
     /**
-     * Finds the end of a SQL line comment or a block comment. Block comments nest only with
-     * PostgreSQL, CockroachDB, SQL Server and H2. Otherwise the first {@code *}{@code /} closes the comment.
+     * Finds the end of a SQL line comment or a block comment. Where block comments do not nest
+     * ({@link SqlCommentStyle#nestsBlockComments()}), the first {@code *}{@code /} closes the comment.
      *
      * @param sql the SQL text containing the comment
      * @param startIndex the position to inspect
@@ -9369,6 +9390,8 @@ public final class JdbcCodeGenerationUtil {
          * A {@code null} list supplies no overrides; {@code null} elements are rejected when generation starts.
          * A mapping that selects no generated column (another table's column, or an excluded one) is ignored, so one list
          * can be shared by the configurations of many tables.
+         * When several mappings select the same column, one that names the column itself is preferred to one that names
+         * its camelCase form, and of mappings with the same column name (ignoring case) the last one in the list is used.
          */
         private List<FieldMapping> customFieldMappings;
 
@@ -9695,6 +9718,8 @@ public final class JdbcCodeGenerationUtil {
          * Whether to generate an inner interface containing property-name constants.
          * The interface is named {@code x} (see {@link JdbcCodeGenerationUtil#X}) and contains
          * {@code String} constants for each field name, providing compile-time-safe field-name references.
+         * Inside the class the interface hides a top-level package named {@code x}: an entity that names a type of such
+         * a package does not compile with it.
          * Default is {@code false}.
          */
         private boolean generatePropNameTable;

@@ -61,6 +61,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
 
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.Table;
@@ -996,6 +997,87 @@ class DaoImplReadOperationsTest extends DaoImplReadOperationsTestSupport {
 
                 assertEquals(connectionsBefore, connectionCount.get(), "a rejected call must not obtain a connection");
             }
+        }
+
+        @Test
+        void conditionRead_nullConditionOrCallback_isRejectedInDeclarationOrderWithoutAConnection() throws Exception {
+            final DataSource untouched = mock(DataSource.class);
+            final Map<Class<?>, Object> daos = new LinkedHashMap<>();
+            daos.put(FetchCheckedUserDao.class, JdbcUtil.createDao(FetchCheckedUserDao.class, untouched));
+            daos.put(FetchUserDao.class, JdbcUtil.createDao(FetchUserDao.class, untouched));
+
+            // The arguments that must not be null, with the name each is reported under. A null projection selects every property.
+            final Map<Class<?>, String> argNames = new LinkedHashMap<>();
+            argNames.put(Condition.class, "cond");
+            argNames.put(Jdbc.RowFilter.class, "rowFilter");
+            argNames.put(Jdbc.BiRowFilter.class, "rowFilter");
+            argNames.put(Jdbc.RowMapper.class, "rowMapper");
+            argNames.put(Jdbc.BiRowMapper.class, "rowMapper");
+            argNames.put(Jdbc.ResultExtractor.class, "resultExtractor");
+            argNames.put(Jdbc.BiResultExtractor.class, "resultExtractor");
+            argNames.put(Class.class, "targetValueType");
+
+            final Map<Class<?>, Object> argValues = new LinkedHashMap<>();
+            argValues.put(Collection.class, List.of("name"));
+            argValues.put(String.class, "name");
+            argValues.put(Condition.class, Filters.eq("id", 1L));
+            argValues.put(Jdbc.RowFilter.class, (Jdbc.RowFilter) rs -> true);
+            argValues.put(Jdbc.BiRowFilter.class, (Jdbc.BiRowFilter) (rs, labels) -> true);
+            argValues.put(Jdbc.RowMapper.class, (Jdbc.RowMapper<String>) rs -> rs.getString(1));
+            argValues.put(Jdbc.BiRowMapper.class, (Jdbc.BiRowMapper<String>) (rs, labels) -> rs.getString(1));
+            argValues.put(Jdbc.ResultExtractor.class, (Jdbc.ResultExtractor<String>) rs -> "rows");
+            argValues.put(Jdbc.BiResultExtractor.class, (Jdbc.BiResultExtractor<String>) (rs, labels) -> "rows");
+            argValues.put(Class.class, String.class);
+
+            final List<String> rowReads = List.of("findFirst", "findOnlyOne", "list", "query");
+            final List<String> valueReads = List.of("queryForSingleValue", "queryForSingleNonNull", "queryForUniqueValue", "queryForUniqueNonNull");
+
+            for (final Map.Entry<Class<?>, Object> daoEntry : daos.entrySet()) {
+                final Map<String, Method> reads = new TreeMap<>();
+
+                for (final Method method : daoEntry.getKey().getMethods()) {
+                    final Class<?>[] paramTypes = method.getParameterTypes();
+                    final boolean rowRead = rowReads.contains(method.getName()) && Arrays.asList(paramTypes).contains(Condition.class)
+                            && Stream.of(paramTypes).allMatch(type -> type == Collection.class || (type != Class.class && argNames.containsKey(type)));
+                    final boolean valueRead = valueReads.contains(method.getName()) && paramTypes.length == 3 && paramTypes[0] == String.class
+                            && paramTypes[1] == Condition.class;
+
+                    if (rowRead || valueRead) {
+                        reads.putIfAbsent(method.getName() + Arrays.toString(paramTypes), method);
+                    }
+                }
+
+                // findFirst and findOnlyOne: 6 each; list: 10; query: 6; the value reads: 4 by type and 2 by row mapper.
+                assertEquals(34, reads.size(), reads.keySet().toString());
+
+                for (final Map.Entry<String, Method> readEntry : reads.entrySet()) {
+                    final Method method = readEntry.getValue();
+                    final Class<?>[] paramTypes = method.getParameterTypes();
+                    method.setAccessible(true);
+
+                    for (int nullIndex = 0; nullIndex < paramTypes.length; nullIndex++) {
+                        if (!argNames.containsKey(paramTypes[nullIndex])) {
+                            continue;
+                        }
+
+                        // Every later argument is null as well: the first one in declaration order is the one reported.
+                        final Object[] args = new Object[paramTypes.length];
+                        for (int i = 0; i < nullIndex; i++) {
+                            args[i] = argValues.get(paramTypes[i]);
+                        }
+
+                        final String label = daoEntry.getKey().getSimpleName() + "." + readEntry.getKey() + " with null from argument " + nullIndex;
+                        final InvocationTargetException e = assertThrows(InvocationTargetException.class, () -> method.invoke(daoEntry.getValue(), args),
+                                label);
+
+                        assertTrue(e.getCause() instanceof IllegalArgumentException, label + ": " + e.getCause());
+                        assertTrue(e.getCause().getMessage().contains("'" + argNames.get(paramTypes[nullIndex]) + "'"),
+                                label + ": " + e.getCause().getMessage());
+                    }
+                }
+            }
+
+            Mockito.verifyNoInteractions(untouched);
         }
     }
 

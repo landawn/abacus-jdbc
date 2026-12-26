@@ -160,6 +160,70 @@ class JdbcResultExtractionTest extends JdbcTestSupport {
         assertEquals(4, composed.apply(mockResultSet, Arrays.asList("col1")));
     }
 
+    @Test
+    void andThen_ownedBiResultExtractor_composedExtractorDoesNotOwnHandles() {
+        final BiResultExtractor<List<Object>> owned = BiResultExtractor.toList(Object.class);
+
+        assertEquals(Jdbc.ResultShape.CELLS, Jdbc.ResultShape.forExtractor(owned, false));
+        assertEquals(Jdbc.ResultShape.OTHER, Jdbc.ResultShape.forExtractor(owned.andThen(List::size), false));
+        assertEquals(Jdbc.ResultShape.CELLS, Jdbc.ResultShape.forExtractor(BiResultExtractor.TO_DATASET, false));
+        assertEquals(Jdbc.ResultShape.OTHER, Jdbc.ResultShape.forExtractor(BiResultExtractor.TO_DATASET.andThen(Dataset::size), false));
+    }
+
+    // Two columns "a" and "b". The first row is complete; the second returns its first column and fails on the second.
+    private static ResultSet secondRowFailsAfterItsFirstColumn(final java.sql.Array completed, final java.sql.Array partial, final SQLException failure)
+            throws SQLException {
+        final ResultSet rs = mock(ResultSet.class);
+        final ResultSetMetaData metaData = mock(ResultSetMetaData.class);
+        when(rs.getMetaData()).thenReturn(metaData);
+        when(metaData.getColumnCount()).thenReturn(2);
+        when(metaData.getColumnLabel(1)).thenReturn("a");
+        when(metaData.getColumnLabel(2)).thenReturn("b");
+        when(rs.next()).thenReturn(true, true, false);
+        when(rs.getInt(3)).thenReturn(1, 2);
+        when(rs.getObject(1)).thenReturn(completed, partial);
+        when(rs.getObject(2)).thenReturn("x").thenThrow(failure);
+        return rs;
+    }
+
+    @Test
+    void mapAndGroupingBiResultExtractors_failedExtraction_releaseOnlyTheIncompleteRow() throws SQLException {
+        final Jdbc.BiRowMapper<Integer> key = (rs, labels) -> rs.getInt(3);
+        final Jdbc.BiRowMapper<Object[]> value = Jdbc.BiRowMapper.TO_ARRAY;
+        final List<BiResultExtractor<?>> extractors = List.of(BiResultExtractor.toMap(key, value), BiResultExtractor.toMultimap(key, value),
+                BiResultExtractor.groupTo(key, value), BiResultExtractor.groupTo(key, value, Collectors.toList()));
+
+        for (final BiResultExtractor<?> extractor : extractors) {
+            final java.sql.Array completed = mock(java.sql.Array.class);
+            final java.sql.Array partial = mock(java.sql.Array.class);
+            final SQLException failure = new SQLException("second row");
+            final ResultSet rs = secondRowFailsAfterItsFirstColumn(completed, partial, failure);
+
+            assertEquals(Jdbc.ResultShape.OTHER, Jdbc.ResultShape.forExtractor(extractor, false));
+            assertSame(failure, assertThrows(SQLException.class, () -> extractor.apply(rs, List.of("a", "b"))));
+            // The built-in value mapper releases the row it could not complete. Nothing tracks the row already in the result.
+            verify(partial).free();
+            verify(completed, never()).free();
+        }
+    }
+
+    @Test
+    void listAndDatasetBiResultExtractors_failedExtraction_releaseCompletedAndIncompleteRows() throws SQLException {
+        final List<BiResultExtractor<?>> extractors = List.of(BiResultExtractor.TO_DATASET, BiResultExtractor.toList(Jdbc.BiRowMapper.TO_ARRAY),
+                BiResultExtractor.toList(Object[].class));
+
+        for (final BiResultExtractor<?> extractor : extractors) {
+            final java.sql.Array completed = mock(java.sql.Array.class);
+            final java.sql.Array partial = mock(java.sql.Array.class);
+            final SQLException failure = new SQLException("second row");
+            final ResultSet rs = secondRowFailsAfterItsFirstColumn(completed, partial, failure);
+
+            assertSame(failure, assertThrows(SQLException.class, () -> extractor.apply(rs, List.of("a", "b"))));
+            verify(completed).free();
+            verify(partial).free();
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
     void groupingUsesTheSuppliedComparatorBeforeFinishing(final boolean withLabels) throws SQLException {
@@ -287,6 +351,38 @@ class JdbcResultExtractionTest extends JdbcTestSupport {
         Jdbc.ResultExtractor<String> extractor = rs -> "test";
         Jdbc.ResultExtractor<Integer> composed = extractor.andThen(String::length);
         assertEquals(4, composed.apply(mockResultSet));
+    }
+
+    // The interface documents which factories release undelivered JDBC handles. A composed extractor is not one of them.
+    @Test
+    void andThen_ownedExtractor_composedExtractorDoesNotOwnHandles() {
+        final ResultExtractor<List<Object>> owned = ResultExtractor.toList(Object.class);
+
+        assertEquals(Jdbc.ResultShape.CELLS, Jdbc.ResultShape.forExtractor(owned, false));
+        assertEquals(Jdbc.ResultShape.OTHER, Jdbc.ResultShape.forExtractor(owned.andThen(List::size), false));
+        assertEquals(Jdbc.ResultShape.CELLS, Jdbc.ResultShape.forExtractor(ResultExtractor.TO_DATASET, false));
+        assertEquals(Jdbc.ResultShape.OTHER, Jdbc.ResultShape.forExtractor(ResultExtractor.toDatasetAndThen(Dataset::size), false));
+    }
+
+    @Test
+    void mapAndGroupingExtractors_failedExtraction_leaveHandlesWithTheirCallbacks() throws SQLException {
+        final Jdbc.RowMapper<Integer> key = rs -> rs.getInt(2);
+        final Jdbc.RowMapper<java.sql.Blob> value = Jdbc.Columns.ColumnOne.GET_BLOB;
+        final List<ResultExtractor<?>> extractors = List.of(ResultExtractor.toMap(key, value), ResultExtractor.toMultimap(key, value),
+                ResultExtractor.groupTo(key, value), ResultExtractor.groupTo(key, value, Collectors.toList()));
+
+        for (final ResultExtractor<?> extractor : extractors) {
+            final java.sql.Blob blob = mock(java.sql.Blob.class);
+            final SQLException failure = new SQLException("second row");
+            final ResultSet rs = mock(ResultSet.class);
+            when(rs.next()).thenReturn(true, true, false);
+            when(rs.getInt(2)).thenReturn(1).thenThrow(failure);
+            when(rs.getBlob(1)).thenReturn(blob);
+
+            assertEquals(Jdbc.ResultShape.OTHER, Jdbc.ResultShape.forExtractor(extractor, false));
+            assertSame(failure, assertThrows(SQLException.class, () -> extractor.apply(rs)));
+            verify(blob, never()).free();
+        }
     }
 
     @Test

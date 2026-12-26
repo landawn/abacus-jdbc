@@ -43,6 +43,7 @@ import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.query.AbstractQueryBuilder.SP;
 import com.landawn.abacus.query.Dsl;
 import com.landawn.abacus.query.Filters;
+import com.landawn.abacus.query.QueryUtil;
 import com.landawn.abacus.query.SqlBuilder;
 import com.landawn.abacus.query.SqlDialect;
 import com.landawn.abacus.query.SqlDialect.SqlPolicy;
@@ -256,7 +257,9 @@ public final class JoinInfo {
      *   <li>Checks that the referenced type is a valid entity class</li>
      *   <li>Validates nonempty join column pairs, rejects missing sides or repeated {@code =} separators, verifies referenced and junction join keys are mapped columns, and checks type compatibility</li>
      *   <li>For many-to-many joins, verifies the intermediate entity class exists and is properly configured; it is
-     *       resolved in the entity's package through the entity class's own class loader</li>
+     *       resolved in the entity's package through the entity class's own class loader, so a nested class is named by
+     *       its binary name without the package (e.g. {@code Outer$EmployeeProject.employeeId}). The optional qualifier of
+     *       a source or referenced property is the simple class name of its entity (e.g. {@code Employee.employeeId})</li>
      * </ul>
      *
      * <p>This constructor is package-private and intended for internal use. Application code should
@@ -480,7 +483,7 @@ public final class JoinInfo {
 
             planBuilder = dsl -> {
                 final String middleSelectSql = dsl.select(middleSelectPropNames).from(middleEntityClass).where(middleEntityCond).build().query();
-                final String leftSelectSql = dsl.selectFrom(referencedEntityClass).where(cond).build().query();
+                final String leftSelectSql = selectReferenced(dsl).where(cond).build().query();
 
                 final int whereIndex = clauseOffset(leftSelectSql, "WHERE");
                 N.checkState(whereIndex >= 0, "SQL query does not contain ' WHERE ' clause: %s", leftSelectSql);
@@ -665,7 +668,7 @@ public final class JoinInfo {
             final Condition cond = splitJoinPairs.length == 1 ? conds.get(0) : Filters.and(conds);
 
             planBuilder = dsl -> {
-                final String selectSql = dsl.selectFrom(referencedEntityClass).where(cond).build().query();
+                final String selectSql = selectReferenced(dsl).where(cond).build().query();
                 final String deleteSql = dsl.deleteFrom(referencedEntityClass).where(cond).build().query();
 
                 final Function<Collection<String>, String> sqlBuilder = selectPropNames -> {
@@ -690,7 +693,7 @@ public final class JoinInfo {
                 if (referencedPropInfos.length == 1) {
                     // A single-key IN list differs between chunks only in its placeholder count. Render the default
                     // SELECT and the DELETE once here and repeat the placeholder, rather than rebuilding them per chunk.
-                    selectInTemplate = aroundPlaceholder(keyIn(dsl.selectFrom(referencedEntityClass), 1).query());
+                    selectInTemplate = aroundPlaceholder(keyIn(selectReferenced(dsl), 1).query());
                     deleteInTemplate = aroundPlaceholder(keyIn(dsl.deleteFrom(referencedEntityClass), 1).query());
                     selectSingleCond = null;
                     selectSuffix = null;
@@ -851,12 +854,14 @@ public final class JoinInfo {
     /**
      * Assigns one owner's association. A missing row yields an empty collection or map, or {@code null} for a scalar property.
      *
-     * @param entity the owner whose join property receives the result
+     * @param owner the owner whose join property receives the result: an entity, or one captured by {@link #captureOwner(Object)}
      * @param query the prepared query bound to this owner's key
      * @throws SQLException if reading the association fails
      * @throws IllegalArgumentException if a map entry would have more than one value for the same owner key
      */
-    void loadSingle(final Object entity, final PreparedQuery query) throws SQLException {
+    void loadSingle(final Object owner, final PreparedQuery query) throws SQLException {
+        final Object entity = ownerEntity(owner);
+
         if (joinPropInfo.type.isCollection()) {
             final List<?> rows = query.list(referencedEntityClass);
             final Class<?> type = joinPropInfo.clazz;
@@ -867,7 +872,7 @@ public final class JoinInfo {
                             : copyJoinCollection(rows));
         } else if (joinPropInfo.type.isMap()) {
             final List<?> rows = loadAtMostTwoRows(query);
-            setJoinMap(entity, rows.size() == 1 ? srcEntityKeyExtractor.apply(entity) : null, rows);
+            setJoinMap(entity, rows.size() == 1 ? srcEntityKeyExtractor.apply(owner) : null, rows);
         } else {
             joinPropInfo.setPropValue(entity, query.setFetchSizeHint(1).findFirstOrNull(referencedEntityClass));
         }
@@ -928,7 +933,8 @@ public final class JoinInfo {
      * rows per key so duplicate matches can be rejected after key verification.
      * Many-to-many queries must append the junction table's owner key after the entity columns.
      *
-     * @param entities the owners whose join properties receive the grouped rows
+     * @param entities the owners whose join properties receive the grouped rows: entities, or owners captured by
+     *        {@link #captureOwners(Collection)}
      * @param query the prepared query bound to the batch of owner keys
      * @param queryForOwners prepares a query with the same projection for a subset of owners, using the single-owner plan for one owner
      * @throws SQLException if reading the associations fails
@@ -1482,7 +1488,7 @@ public final class JoinInfo {
     /**
      * Assigns the matched join entities to each source entity; see {@link #setJoinPropEntities(Collection, Map)}.
      *
-     * @param entities the source entities to populate
+     * @param entities the source entities to populate, or their owners captured by {@link #captureOwners(Collection)}
      * @param propEntitiesByKey the join entities grouped by {@link #comparisonKey(Object)}. May be {@code null} only when {@code entities} is empty
      * @param ownerKeys the owner keys captured during SQL verification, or {@code null} to read them here
      */
@@ -1498,8 +1504,9 @@ public final class JoinInfo {
         Set<List<Object>> assignedGroups = null;
 
         int index = 0;
-        for (final Object entity : entities) {
-            final Object joinKey = ownerKeys == null ? srcEntityKeyExtractor.apply(entity) : ownerKeys[index++];
+        for (final Object owner : entities) {
+            final Object joinKey = ownerKeys == null ? srcEntityKeyExtractor.apply(owner) : ownerKeys[index++];
+            final Object entity = ownerEntity(owner);
             // Immutable maps such as Map.of() also reject a null lookup key outright.
             final List<Object> matchedPropEntities = allowNullOrDefaultJoinKeys && !hasCompleteJoinKey(joinKey) ? null
                     : propEntitiesByKey.get(comparisonKey(joinKey));
@@ -1637,6 +1644,10 @@ public final class JoinInfo {
     private Object getJoinPropValue(final PropInfo propInfo, final Object entity) throws IllegalArgumentException {
         N.checkArgNotNull(entity, cs.entity);
 
+        if (entity instanceof final JoinOwner owner) {
+            return owner.keyOf(propInfo, srcPropInfos);
+        }
+
         final Object value = propInfo.getPropValue(entity);
 
         if (!allowNullOrDefaultJoinKeys && JdbcUtil.isNullOrDefault(value)) {
@@ -1672,6 +1683,81 @@ public final class JoinInfo {
 
         for (final PropInfo srcPropInfo : srcPropInfos) {
             getJoinPropValue(srcPropInfo, entity);
+        }
+    }
+
+    /**
+     * Reads and checks the source join keys of {@code entity} once, for a load or delete that binds and matches them later.
+     *
+     * <p>WHY: the keys must be checked before the data source is chosen and the statement prepared. A property whose field has
+     * another name is read through its getter, which can return another value the next time, and an overriding
+     * {@code dataSource()} is application code that can change the entity. The statement, for example a DELETE, would then use
+     * a key that was never checked, and a load could not match its rows to their owner.</p>
+     *
+     * @param entity the source entity
+     * @return the owner to pass instead of {@code entity} to the parameter setters of this join's plans,
+     *         {@link #loadSingle(Object, PreparedQuery)} and {@link #loadBatch(List, PreparedQuery, Throwables.Function)}
+     * @throws IllegalArgumentException as thrown by {@link #checkJoinKeys(Object)}
+     */
+    Object captureOwner(final Object entity) throws IllegalArgumentException {
+        final Object[] keys = new Object[srcPropInfos.length];
+
+        for (int i = 0; i < keys.length; i++) {
+            keys[i] = getJoinPropValue(srcPropInfos[i], entity);
+        }
+
+        return new JoinOwner(entity, keys);
+    }
+
+    /**
+     * Applies {@link #captureOwner(Object)} to every element of {@code entities}. An entity listed more than once is captured once.
+     *
+     * @param entities the source entities
+     * @return the owners in the order of {@code entities}
+     * @throws IllegalArgumentException as thrown by {@link #checkAllJoinKeys(Collection)}
+     */
+    List<Object> captureOwners(final Collection<?> entities) throws IllegalArgumentException {
+        final List<Object> owners = new ArrayList<>(entities.size());
+        // WHY: a key computed by a getter could differ the second time, and one DELETE then removed the rows of two owners.
+        final Map<Object, Object> captured = entities.size() > 1 ? new IdentityHashMap<>(entities.size()) : null;
+
+        for (final Object entity : entities) {
+            Object owner = captured == null ? null : captured.get(entity);
+
+            if (owner == null) {
+                owner = captureOwner(entity);
+
+                if (captured != null) {
+                    captured.put(entity, owner);
+                }
+            }
+
+            owners.add(owner);
+        }
+
+        return owners;
+    }
+
+    private static Object ownerEntity(final Object owner) {
+        return owner instanceof final JoinOwner captured ? captured.entity : owner;
+    }
+
+    // A class, not a record: neither the identity nor the text of an owner may call methods of the entity.
+    private static final class JoinOwner {
+        private final Object entity;
+        private final Object[] keys; // in the order of srcPropInfos
+
+        JoinOwner(final Object entity, final Object[] keys) {
+            this.entity = entity;
+            this.keys = keys;
+        }
+
+        Object keyOf(final PropInfo propInfo, final PropInfo[] srcPropInfos) {
+            int index = 0;
+            while (srcPropInfos[index] != propInfo) {
+                index++;
+            }
+            return keys[index];
         }
     }
 
@@ -2020,6 +2106,21 @@ public final class JoinInfo {
     private static int clauseOffset(final String sql, final String keyword) {
         final int index = templateTokenIndex(sql, keyword);
         return index > 0 ? index - 1 : -1;
+    }
+
+    /**
+     * Starts the default SELECT of the referenced entity, with its {@code @Table} alias if it declares one.
+     *
+     * <p>The query builder leaves out sub-entity properties, but a {@code Map}-valued {@code @JoinedBy} property of the
+     * referenced entity looks like a persistable column to it. {@code selectFrom(Class)} would then select a column
+     * that does not exist, so such an entity is selected by its mapped column properties, as its own DAO selects it.</p>
+     */
+    private SqlBuilder selectReferenced(final Dsl dsl) {
+        final Collection<String> mapped = JdbcUtil.getSelectPropNames(referencedEntityClass);
+
+        // The mapped columns are the builder's own default selection without the @JoinedBy properties left in it.
+        return mapped.size() == QueryUtil.selectPropNames(referencedEntityClass, false, null).size() ? dsl.selectFrom(referencedEntityClass)
+                : dsl.select(mapped).from(referencedEntityClass);
     }
 
     /** Appends the single referenced key's {@code IN} list with {@code batchSize} placeholders and builds the statement. */
