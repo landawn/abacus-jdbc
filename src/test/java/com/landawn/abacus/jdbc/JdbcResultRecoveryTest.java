@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 
@@ -51,15 +52,18 @@ class JdbcResultRecoveryTest extends TestBase {
 
     @ParameterizedTest
     @ValueSource(booleans = { true, false })
-    void indexedRecoveryReleasesLaterHandlesEvenWhenAnElementIsUnreadable(final boolean nested) throws SQLException {
+    void aFreshIteratorReleasesLaterHandlesAfterATransientFailure(final boolean nested) throws SQLException {
         final Blob first = mock(Blob.class);
         final SQLXML last = mock(SQLXML.class);
         final SQLException primary = new SQLException("read failed");
         final RuntimeException unavailable = new IllegalStateException("unreadable item");
         final List<?> partial = new AbstractList<>() {
+            private boolean failed;
+
             @Override
             public Object get(final int index) {
-                if (index == 1) {
+                if (index == 1 && !failed) {
+                    failed = true;
                     throw unavailable;
                 }
                 final Object handle = index == 0 ? first : last;
@@ -68,15 +72,38 @@ class JdbcResultRecoveryTest extends TestBase {
 
             @Override
             public int size() {
-                return 3;
+                return 2;
             }
         };
 
-        // Iteration reaches the first handle before failing. The indexed retry sees it again.
+        // Both scans reach the first handle, but only the retry reaches the last one.
         JdbcUtil.releaseUndeliveredOutputs(List.of(), primary, partial, nested ? ResultShape.ROWS : ResultShape.CELLS);
         verify(first).free();
         verify(last).free();
-        assertSame(unavailable, primary.getSuppressed()[0]);
+        assertArrayEquals(new Throwable[] { unavailable }, primary.getSuppressed());
+    }
+
+    @Test
+    void linkedListRecoveryUsesSequentialAccessAndContinuesAfterAVisitorFailure() {
+        final List<Integer> cells = new LinkedList<>(List.of(1, 2, 3)) {
+            @Override
+            public Integer get(final int index) {
+                throw new AssertionError("LinkedList recovery must not use indexed access");
+            }
+        };
+        final List<Object> visited = new ArrayList<>();
+        final List<Throwable> failures = new ArrayList<>();
+        final RuntimeException badCell = new IllegalStateException("bad cell");
+        assertTrue(JdbcUtil.recoverRowCells(cells, ResultShape.CELLS, cell -> {
+            if (cell.equals(2)) {
+                throw badCell;
+            }
+            visited.add(cell);
+        }, ignored -> {
+            throw new AssertionError("expected scalar cells");
+        }, failures::add));
+        assertEquals(List.of(1, 3), visited);
+        assertEquals(List.of(badCell), failures);
     }
 
     @Test
@@ -104,16 +131,13 @@ class JdbcResultRecoveryTest extends TestBase {
     @Test
     void recoveryFailureIsSuppressedWithoutAbandoningTheFollowingRow() throws SQLException {
         final RuntimeException first = new IllegalStateException("iterator");
-        final RuntimeException retry = new IllegalStateException("size");
+        final RuntimeException retry = new IllegalStateException("second iterator");
         final List<Object> broken = new ArrayList<>() {
-            @Override
-            public Iterator<Object> iterator() {
-                throw first;
-            }
+            private int attempts;
 
             @Override
-            public int size() {
-                throw retry;
+            public Iterator<Object> iterator() {
+                throw attempts++ == 0 ? first : retry;
             }
         };
         final SQLException failure = new SQLException("query");

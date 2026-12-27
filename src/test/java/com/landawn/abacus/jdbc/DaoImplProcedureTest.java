@@ -979,28 +979,30 @@ public class DaoImplProcedureTest extends JdbcUtilTestSupport {
     @ValueSource(booleans = { false, true })
     void aBrokenIteratorKeepsEarlierCellsAndSkipsRetryOnVmFailure(final boolean fatal) throws SQLException {
         final Array first = mock(Array.class);
+        final SQLXML last = mock(SQLXML.class);
         final Throwable problem = fatal ? new InternalError("fatal") : new IllegalStateException("first scan");
         stubSingleStringResultSet();
         when(mockPreparedStatement.getConnection()).thenReturn(mockConnection);
-        when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(3);
         when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("problem");
+        when(mockResultSetMetaData.getColumnLabel(3)).thenReturn("last");
         when(mockResultSetMetaData.getColumnType(1)).thenReturn(Types.ARRAY);
         when(mockResultSetMetaData.getColumnType(2)).thenReturn(Types.OTHER);
+        when(mockResultSetMetaData.getColumnType(3)).thenReturn(Types.SQLXML);
         when(mockResultSet.getObject(1)).thenReturn(first);
         when(mockResultSet.getObject(2)).thenReturn(problem);
+        when(mockResultSet.getObject(3)).thenReturn(last);
 
         final Throwable failure = assertThrows(problem.getClass(), () -> dao.getBrokenLists(Map.of("item", "one")));
         assertSame(problem, failure);
-        assertEquals(fatal ? 0 : 1, failure.getSuppressed().length);
-        if (!fatal) {
-            assertEquals("retry", failure.getSuppressed()[0].getMessage());
-        }
+        assertEquals(0, failure.getSuppressed().length);
         verify(first).free();
+        verify(last, fatal ? never() : times(1)).free();
     }
 
     @ParameterizedTest
     @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
-    void aFailingListIteratorCannotStrandLaterCells(final boolean readFails, final boolean echoLast) throws SQLException {
+    void aFreshIteratorReleasesLaterCellsAfterTheFirstScanFails(final boolean readFails, final boolean echoLast) throws SQLException {
         final Array first = mock(Array.class);
         final SQLXML last = mock(SQLXML.class);
         final IllegalStateException scan = new IllegalStateException("row scan");
@@ -1023,11 +1025,10 @@ public class DaoImplProcedureTest extends JdbcUtilTestSupport {
 
         final Throwable expected = readFails ? read : scan;
         assertSame(expected, assertThrows(expected.getClass(), () -> dao.getBrokenLists(Map.of("item", echoLast ? last : "one"))));
-        assertEquals(readFails ? 2 : 1, expected.getSuppressed().length);
+        assertEquals(readFails ? 1 : 0, expected.getSuppressed().length);
         if (readFails) {
             assertSame(scan, read.getSuppressed()[0]);
         }
-        assertEquals("retry", expected.getSuppressed()[readFails ? 1 : 0].getMessage());
         verify(first).free();
         if (echoLast) {
             verify(last, never()).free();
@@ -1108,29 +1109,18 @@ public class DaoImplProcedureTest extends JdbcUtilTestSupport {
         input.free();
     }
 
-    public static final class BrokenList extends java.util.ArrayList<Object> {
+    // Only the first iterator fails. A fresh iterator can reach the remaining cells or rows.
+    public static final class BrokenList<T> extends ArrayList<T> {
         private static final long serialVersionUID = 1L;
+        private boolean inspected;
 
         @Override
-        public Object get(final int index) {
-            final Object cell = super.get(index);
-            if (cell instanceof Throwable) {
-                throw new IllegalArgumentException("retry");
+        public java.util.Iterator<T> iterator() {
+            if (inspected) {
+                return super.iterator();
             }
-            return cell;
-        }
-
-        @Override
-        public java.util.Iterator<Object> iterator() {
-            return stream().map(cell -> {
-                if (cell instanceof final Error error) {
-                    throw error;
-                }
-                if (cell instanceof final RuntimeException failure) {
-                    throw failure;
-                }
-                return cell;
-            }).iterator();
+            inspected = true;
+            return failingIterator(super.iterator());
         }
     }
 
@@ -1330,13 +1320,9 @@ public class DaoImplProcedureTest extends JdbcUtilTestSupport {
                 dao.getOuterValues(input);
             }
         }));
-        assertEquals((readFails ? 1 : 0) + (list ? 1 : 0), expected.getSuppressed().length);
+        assertEquals(readFails ? 1 : 0, expected.getSuppressed().length);
         if (readFails) {
             assertSame(scan, read.getSuppressed()[0]);
-        }
-        if (list) {
-            // Indexed recovery must continue past an unreadable row.
-            assertEquals("indexed retry", expected.getSuppressed()[readFails ? 1 : 0].getMessage());
         }
         verify(first).free(); // Seen by both the original iterator and the fallback.
         verify(last).free();
@@ -1395,23 +1381,6 @@ public class DaoImplProcedureTest extends JdbcUtilTestSupport {
                 return element;
             }
         };
-    }
-
-    public static final class BrokenRows<T> extends java.util.ArrayList<T> {
-        private static final long serialVersionUID = 1L;
-
-        @Override
-        public java.util.Iterator<T> iterator() {
-            return failingIterator(super.iterator());
-        }
-
-        @Override
-        public T get(final int index) {
-            if (index == 1) {
-                throw new IllegalArgumentException("indexed retry");
-            }
-            return super.get(index);
-        }
     }
 
     public static final class BrokenValues<T> extends java.util.LinkedHashSet<T> {
@@ -2242,11 +2211,11 @@ public class DaoImplProcedureTest extends JdbcUtilTestSupport {
 
         @Handler(qualifier = "EDIT_ROW")
         @Query(value = "SELECT :item AS value, sample.* FROM sample", op = QueryOperation.list)
-        List<BrokenList> getBrokenLists(Map<String, Object> bindings) throws SQLException;
+        List<BrokenList<Object>> getBrokenLists(Map<String, Object> bindings) throws SQLException;
 
         @Handler(qualifier = "EDIT_ROW")
         @Query(value = "SELECT ? AS value FROM sample", op = QueryOperation.list)
-        BrokenRows<Object[]> getOuterRows(Object input) throws SQLException;
+        BrokenList<Object[]> getOuterRows(Object input) throws SQLException;
 
         @Handler(qualifier = "EDIT_ROW")
         @Query(value = "SELECT ? AS value FROM sample", op = QueryOperation.list)

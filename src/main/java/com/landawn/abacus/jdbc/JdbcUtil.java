@@ -14466,11 +14466,9 @@ public final class JdbcUtil {
         } else if (value instanceof final Collection<?> items) {
             final Consumer<Object> visit = shape == ResultShape.CELLS ? visitCell : visitRow;
             if (items instanceof final List<?> list) {
-                // The iterator may have failed. Read each index independently so one bad item cannot hide later handles.
-                final int size = list.size();
-                for (int i = 0; i < size; i++) {
+                for (Object element : list) {
                     try {
-                        visit.accept(list.get(i));
+                        visit.accept(element);
                     } catch (final Throwable failure) { // NOSONAR - try the remaining indexes
                         reportCellFailure(failure, onFailure);
                     }
