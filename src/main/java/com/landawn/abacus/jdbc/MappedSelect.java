@@ -544,10 +544,7 @@ final class MappedSelect {
 
     private static boolean matchesKeyword(final String sql, final int offset, final String keyword) {
         final int kwLen = keyword.length();
-        if (offset < 0 || offset + kwLen > sql.length()) {
-            return false;
-        }
-        if (offset > 0 && isWordChar(sql.charAt(offset - 1))) {
+        if (offset < 0 || offset + kwLen > sql.length() || (offset > 0 && isWordChar(sql.charAt(offset - 1)))) {
             return false;
         }
         if (offset + kwLen < sql.length() && isWordChar(sql.charAt(offset + kwLen))) {

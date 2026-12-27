@@ -14,23 +14,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-import com.landawn.abacus.annotation.Id;
-import com.landawn.abacus.jdbc.annotation.CacheResult;
-import com.landawn.abacus.jdbc.annotation.CacheSerialization;
-import com.landawn.abacus.jdbc.dao.NonUpdateCrudDao;
-import com.landawn.abacus.TestBase;
-import com.landawn.abacus.util.ImmutableBiMap;
-import com.landawn.abacus.util.ImmutableCollection;
-import com.landawn.abacus.util.ImmutableList;
-import com.landawn.abacus.util.ImmutableMap;
-import com.landawn.abacus.util.ImmutableNavigableMap;
-import com.landawn.abacus.util.ImmutableNavigableSet;
-import com.landawn.abacus.util.ImmutableSet;
-import com.landawn.abacus.util.ImmutableSortedMap;
-import com.landawn.abacus.util.ImmutableSortedSet;
-import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.Tuple;
-import com.landawn.abacus.util.u;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDate;
@@ -40,14 +23,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.ConcurrentNavigableMap;
-import java.util.concurrent.ConcurrentSkipListMap;
-import java.util.concurrent.PriorityBlockingQueue;
-import java.util.concurrent.TimeUnit;
 import java.util.Deque;
-import java.util.function.Supplier;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -60,20 +36,47 @@ import java.util.SortedMap;
 import java.util.SortedSet;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentNavigableMap;
+import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.PriorityBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
+
 import javax.sql.DataSource;
+
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DynamicTest;
-import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestFactory;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.TestInstance.Lifecycle;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.junit.jupiter.api.Nested;
-import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.TestInstance.Lifecycle;
+
+import com.landawn.abacus.TestBase;
+import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.jdbc.annotation.CacheResult;
+import com.landawn.abacus.jdbc.annotation.CacheSerialization;
+import com.landawn.abacus.jdbc.dao.NonUpdateCrudDao;
+import com.landawn.abacus.util.ImmutableBiMap;
+import com.landawn.abacus.util.ImmutableCollection;
+import com.landawn.abacus.util.ImmutableList;
+import com.landawn.abacus.util.ImmutableMap;
+import com.landawn.abacus.util.ImmutableNavigableMap;
+import com.landawn.abacus.util.ImmutableNavigableSet;
+import com.landawn.abacus.util.ImmutableSet;
+import com.landawn.abacus.util.ImmutableSortedMap;
+import com.landawn.abacus.util.ImmutableSortedSet;
+import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.Tuple;
+import com.landawn.abacus.util.u;
 
 /**
  * Tests for DAO cache container serialization: immutable containers (JSON & Kryo), outer containers,
@@ -1994,7 +1997,7 @@ public class DaoCacheJsonContainerSerializationTest extends TestBase {
             assertEquals("a", cachedValues.get(0).getName(), "the cached copy is isolated");
 
             // An empty EnumMap keeps its key type.
-            results.put("emptyEnumMap", new java.util.EnumMap<Status, Long>(Status.class));
+            results.put("emptyEnumMap", new java.util.EnumMap<>(Status.class));
             dao.getStatusCounts("emptyEnumMap");
             results.put("emptyEnumMap", null);
             final Map<Status, Long> emptyCopy = dao.getStatusCounts("emptyEnumMap");

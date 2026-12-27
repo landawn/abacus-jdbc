@@ -343,7 +343,7 @@ class SpringTransactionTrackerTest extends TestBase {
             final DataSourceTransactionManager manager = new DataSourceTransactionManager(proxied);
             manager.setRollbackOnCommitFailure(false);
             if (!synchronizedMode) {
-                manager.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+                manager.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
             }
             SpringTransactionTracker.register(manager);
 
@@ -391,7 +391,7 @@ class SpringTransactionTrackerTest extends TestBase {
             final NestedRowDao proxiedDao = JdbcUtil.createDao(NestedRowDao.class, proxied);
             final DataSourceTransactionManager manager = new DataSourceTransactionManager(proxied);
             if (!synchronizedMode) {
-                manager.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+                manager.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
             }
             SpringTransactionTracker.register(manager);
 

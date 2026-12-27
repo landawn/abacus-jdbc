@@ -24,7 +24,7 @@ import com.landawn.abacus.jdbc.JdbcUtil;
 /**
  * Unchecked-exception delete capability of {@link UncheckedCrudDao}: the {@link CrudDeleteOps} operations
  * re-declared to throw {@link UncheckedSQLException}.
- * 
+ *
  * @param <T> entity type
  * @param <ID> id type
  * @param <TD> self DAO type

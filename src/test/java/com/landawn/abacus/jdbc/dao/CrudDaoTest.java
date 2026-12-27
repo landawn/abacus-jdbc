@@ -1506,7 +1506,10 @@ public class CrudDaoTest extends TestBase {
                     final Object[] arguments = invocation.getArgument(3);
                     seen.add(arguments[0]);
                     return null;
-                }).when(cache).update(Mockito.anyString(), Mockito.isNull(), Mockito.same(dao), Mockito.any(), Mockito.any());
+                })
+                        .when(cache)
+                        .update(ArgumentMatchers.anyString(), ArgumentMatchers.isNull(), ArgumentMatchers.same(dao), ArgumentMatchers.any(),
+                                ArgumentMatchers.any());
 
                 try (JdbcUtil.DaoCacheScope scope = JdbcUtil.openDaoCacheScope(cache);
                      var transaction = afterCommit ? JdbcUtil.beginTransaction(source) : null) {

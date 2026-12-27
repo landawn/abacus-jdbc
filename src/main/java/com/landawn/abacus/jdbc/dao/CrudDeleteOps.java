@@ -24,7 +24,7 @@ import com.landawn.abacus.jdbc.JdbcUtil;
 /**
  * Delete capability of {@link CrudDao}: {@code delete}/{@code deleteById}/{@code batchDelete}/{@code batchDeleteByIds}.
  * Extends {@link DeleteOps}.
- * 
+ *
  * @param <T> entity type
  * @param <ID> id type
  * @param <TD> self DAO type

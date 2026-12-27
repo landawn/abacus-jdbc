@@ -995,7 +995,7 @@ class JdbcResultExtractionTest extends JdbcTestSupport {
 
         assertSame(failure, assertThrows(SQLException.class, () -> extractor.apply(threeGroupedRows())));
         assertEquals(List.of("a"), new ArrayList<>(captured.keySet()));
-        final Object unfinished = ((Map) captured).get("a");
+        final Object unfinished = captured.get("a");
         assertTrue(unfinished instanceof StringBuilder, String.valueOf(unfinished));
         assertEquals("12", unfinished.toString());
 
@@ -1005,7 +1005,7 @@ class JdbcResultExtractionTest extends JdbcTestSupport {
 
         assertSame(failure, assertThrows(SQLException.class, () -> biExtractor.apply(threeGroupedRows(), List.of("k", "v"))));
         assertEquals(List.of("a"), new ArrayList<>(biCaptured.keySet()));
-        final Object biUnfinished = ((Map) biCaptured).get("a");
+        final Object biUnfinished = biCaptured.get("a");
         assertTrue(biUnfinished instanceof StringBuilder, String.valueOf(biUnfinished));
         assertEquals("12", biUnfinished.toString());
 

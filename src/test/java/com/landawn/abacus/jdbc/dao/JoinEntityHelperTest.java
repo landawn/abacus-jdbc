@@ -3824,7 +3824,7 @@ public class JoinEntityHelperTest extends TestBase {
         void sourceSide_keySelectedUnderColumnSpelling_selectionUnchanged() {
             for (final boolean mixed : new boolean[] { true, false }) {
                 final JoinEntityHelper dao = mock(JoinEntityHelper.class);
-                when(dao.targetDaoInterface()).thenReturn((Class) srcDaoClass(mixed));
+                when(dao.targetDaoInterface()).thenReturn(srcDaoClass(mixed));
                 when(dao.targetEntityClass()).thenReturn(srcClass(mixed));
                 when(dao.targetTableName()).thenReturn(srcTable(mixed));
 
@@ -3877,7 +3877,7 @@ public class JoinEntityHelperTest extends TestBase {
             assertNull(ParserUtil.getBeanInfo(LongColumnJoinSource.class).getPropInfo(mixedCaseColumn));
 
             final LongColumnJoinDao dao = mock(LongColumnJoinDao.class);
-            when(dao.targetDaoInterface()).thenReturn((Class) LongColumnJoinDao.class);
+            when(dao.targetDaoInterface()).thenReturn(LongColumnJoinDao.class);
             when(dao.targetEntityClass()).thenReturn(LongColumnJoinSource.class);
             when(dao.targetTableName()).thenReturn("long_column_join_source");
 
@@ -4038,8 +4038,7 @@ public class JoinEntityHelperTest extends TestBase {
                         }
 
                         executed.clear();
-                        final List<Object> sources = new ArrayList<>(
-                                ((UncheckedJoinEntityHelper) dao).list(selection, childClass(mixed), Filters.alwaysTrue()));
+                        final List<Object> sources = new ArrayList<>(dao.list(selection, childClass(mixed), Filters.alwaysTrue()));
 
                         assertEquals(2, selectColumns(executed.get(0)).size(), message + shorten(executed.get(0)));
                         assertEquals(3, sources.size(), message);

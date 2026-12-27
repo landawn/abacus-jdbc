@@ -133,7 +133,7 @@ class JdbcUtilConnectionTest extends JdbcUtilTestSupport {
         assertFalse(STRING_NON_DRIVER_INITIALIZED.get(), "createConnection(String, ...) must not run <clinit> on a non-Driver");
 
         final Class rawClass = NonDriverForClassTest.class;
-        assertThrows(ClassCastException.class, () -> JdbcUtil.createConnection((Class<? extends Driver>) rawClass, "jdbc:h2:mem:ignored", "sa", ""));
+        assertThrows(ClassCastException.class, () -> JdbcUtil.createConnection(rawClass, "jdbc:h2:mem:ignored", "sa", ""));
         assertFalse(CLASS_NON_DRIVER_INITIALIZED.get(), "createConnection(Class, ...) must not run <clinit> on a non-Driver");
     }
 
@@ -327,7 +327,7 @@ class JdbcUtilConnectionTest extends JdbcUtilTestSupport {
             final UncheckedSQLException failure = assertThrows(UncheckedSQLException.class,
                     () -> JdbcUtil.createConnection(child, "jdbc:unavailable-child-driver:test", null, null));
             assertTrue(failure.getCause().getMessage().contains("No suitable driver"));
-            assertEquals("08001", ((SQLException) failure.getCause()).getSQLState());
+            assertEquals("08001", failure.getCause().getSQLState());
         }
         try (Connection connection = JdbcUtil.createConnection(child, RegistrationDriver.URL, null, null)) {
             assertNotNull(connection);

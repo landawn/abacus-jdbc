@@ -82,7 +82,7 @@ class NamedQueryStreamBindingTest extends NamedQueryBindingTestSupport {
     @ParameterizedTest(name = "{0}")
     @EnumSource(ParameterLayout.class)
     void setAsciiStreamLong_matchesNamedParameterPositions(final ParameterLayout layout) throws Exception {
-        assertStreamBinding(layout, (query, parameter, value) -> query.setAsciiStream(parameter, value, (long) PAYLOAD.length()),
+        assertStreamBinding(layout, (query, parameter, value) -> query.setAsciiStream(parameter, value, PAYLOAD.length()),
                 (statement, index, value) -> statement.setAsciiStream(index, value, eq((long) PAYLOAD.length())));
     }
 
@@ -119,7 +119,7 @@ class NamedQueryStreamBindingTest extends NamedQueryBindingTestSupport {
     @ParameterizedTest(name = "{0}")
     @EnumSource(ParameterLayout.class)
     void setBinaryStreamLong_matchesNamedParameterPositions(final ParameterLayout layout) throws Exception {
-        assertStreamBinding(layout, (query, parameter, value) -> query.setBinaryStream(parameter, value, (long) PAYLOAD.length()),
+        assertStreamBinding(layout, (query, parameter, value) -> query.setBinaryStream(parameter, value, PAYLOAD.length()),
                 (statement, index, value) -> statement.setBinaryStream(index, value, eq((long) PAYLOAD.length())));
     }
 
@@ -156,7 +156,7 @@ class NamedQueryStreamBindingTest extends NamedQueryBindingTestSupport {
     @ParameterizedTest(name = "{0}")
     @EnumSource(ParameterLayout.class)
     void setCharacterStreamLong_matchesNamedParameterPositions(final ParameterLayout layout) throws Exception {
-        assertReaderBinding(layout, (query, parameter, value) -> query.setCharacterStream(parameter, value, (long) READER_PAYLOAD.length()),
+        assertReaderBinding(layout, (query, parameter, value) -> query.setCharacterStream(parameter, value, READER_PAYLOAD.length()),
                 (statement, index, value) -> statement.setCharacterStream(index, value, eq((long) READER_PAYLOAD.length())));
     }
 
@@ -193,7 +193,7 @@ class NamedQueryStreamBindingTest extends NamedQueryBindingTestSupport {
     @ParameterizedTest(name = "{0}")
     @EnumSource(ParameterLayout.class)
     void setNCharacterStreamLong_matchesNamedParameterPositions(final ParameterLayout layout) throws Exception {
-        assertReaderBinding(layout, (query, parameter, value) -> query.setNCharacterStream(parameter, value, (long) READER_PAYLOAD.length()),
+        assertReaderBinding(layout, (query, parameter, value) -> query.setNCharacterStream(parameter, value, READER_PAYLOAD.length()),
                 (statement, index, value) -> statement.setNCharacterStream(index, value, eq((long) READER_PAYLOAD.length())));
     }
 
@@ -247,7 +247,7 @@ class NamedQueryStreamBindingTest extends NamedQueryBindingTestSupport {
     @ParameterizedTest(name = "{0}")
     @EnumSource(ParameterLayout.class)
     void setBlobStreamLong_matchesNamedParameterPositions(final ParameterLayout layout) throws Exception {
-        assertStreamBinding(layout, (query, parameter, value) -> query.setBlob(parameter, value, (long) PAYLOAD.length()),
+        assertStreamBinding(layout, (query, parameter, value) -> query.setBlob(parameter, value, PAYLOAD.length()),
                 (statement, index, value) -> statement.setBlob(index, value, eq((long) PAYLOAD.length())));
     }
 
@@ -301,7 +301,7 @@ class NamedQueryStreamBindingTest extends NamedQueryBindingTestSupport {
     @ParameterizedTest(name = "{0}")
     @EnumSource(ParameterLayout.class)
     void setClobReaderLong_matchesNamedParameterPositions(final ParameterLayout layout) throws Exception {
-        assertReaderBinding(layout, (query, parameter, value) -> query.setClob(parameter, value, (long) READER_PAYLOAD.length()),
+        assertReaderBinding(layout, (query, parameter, value) -> query.setClob(parameter, value, READER_PAYLOAD.length()),
                 (statement, index, value) -> statement.setClob(index, value, eq((long) READER_PAYLOAD.length())));
     }
 
@@ -356,7 +356,7 @@ class NamedQueryStreamBindingTest extends NamedQueryBindingTestSupport {
     @ParameterizedTest(name = "{0}")
     @EnumSource(ParameterLayout.class)
     void setNClobReaderLong_matchesNamedParameterPositions(final ParameterLayout layout) throws Exception {
-        assertReaderBinding(layout, (query, parameter, value) -> query.setNClob(parameter, value, (long) READER_PAYLOAD.length()),
+        assertReaderBinding(layout, (query, parameter, value) -> query.setNClob(parameter, value, READER_PAYLOAD.length()),
                 (statement, index, value) -> statement.setNClob(index, value, eq((long) READER_PAYLOAD.length())));
     }
 

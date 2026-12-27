@@ -73,8 +73,8 @@ import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.jdbc.JoinInfo;
 import com.landawn.abacus.jdbc.PreparedQuery;
 import com.landawn.abacus.jdbc.SqlTransaction;
-import com.landawn.abacus.jdbc.annotation.Query;
 import com.landawn.abacus.jdbc.cs;
+import com.landawn.abacus.jdbc.annotation.Query;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
@@ -3267,13 +3267,10 @@ public final class DaoUtil {
 
     private static void suppressOnce(final Throwable carrier, final Throwable unwrapped, final Throwable secondary) {
         final Throwable failure = taskFailureIdentity(secondary);
-        if (alreadySuppressedBy(carrier, secondary, failure)) {
-            return;
-        }
         // WHY: when promoting a carrier wrapping an Error (carrier != unwrapped), the unwrapped
         // failure may already suppress secondary under a different wrapper; check unwrapped too
         // so cleanup failures on secondary transfer to its identity without duplicating it.
-        if (unwrapped != carrier && alreadySuppressedBy(unwrapped, secondary, failure)) {
+        if (alreadySuppressedBy(carrier, secondary, failure) || (unwrapped != carrier && alreadySuppressedBy(unwrapped, secondary, failure))) {
             return;
         }
 

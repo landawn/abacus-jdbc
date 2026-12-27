@@ -41,6 +41,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentMatchers;
 import org.mockito.InOrder;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -463,7 +464,7 @@ class NamedQueryParameterBindingTest extends NamedQueryBindingTestSupport {
             });
             case "setParametersEntityId" -> () -> query.setParameters(entityId);
             case "setParametersBean" -> () -> query.setParameters(new UndeclaredFailureBean());
-            case "setParametersCollection" -> () -> query.setParameters((Object) new java.util.AbstractList<Object>() {
+            case "setParametersCollection" -> () -> query.setParameters((Object) new java.util.AbstractList<>() {
                 @Override
                 public Object get(final int index) {
                     return throwUndeclaredChecked();
@@ -477,7 +478,7 @@ class NamedQueryParameterBindingTest extends NamedQueryBindingTestSupport {
             case "setParametersArray" -> () -> query.setParameters((Object) new Object[] { new UndeclaredFailureValue(), "x" });
             case "setParametersSingleValue" -> () -> query.setParameters(new UndeclaredFailureValue());
             case "setParametersSelectedNames" -> () -> query.setParameters(new UndeclaredFailureBean(), List.of("param1"));
-            case "addBatchParametersRows" -> () -> query.addBatchParameters(new Iterator<Object>() {
+            case "addBatchParametersRows" -> () -> query.addBatchParameters(new Iterator<>() {
                 @Override
                 public boolean hasNext() {
                     return true;
@@ -490,7 +491,7 @@ class NamedQueryParameterBindingTest extends NamedQueryBindingTestSupport {
             });
             case "addBatchParametersBeanRows" -> () -> query.addBatchParameters(List.of(new UndeclaredFailureBean()));
             // BUG FIX: the custom Collection's own isEmpty()/iterator() ran before the iterator overload's cleanup.
-            case "addBatchParametersCollectionIterator" -> () -> query.addBatchParameters(new java.util.AbstractCollection<Object>() {
+            case "addBatchParametersCollectionIterator" -> () -> query.addBatchParameters(new java.util.AbstractCollection<>() {
                 @Override
                 public Iterator<Object> iterator() {
                     return throwUndeclaredChecked();
@@ -501,7 +502,7 @@ class NamedQueryParameterBindingTest extends NamedQueryBindingTestSupport {
                     return 1;
                 }
             });
-            case "addBatchParametersCollectionIsEmpty" -> () -> query.addBatchParameters(new java.util.AbstractCollection<Object>() {
+            case "addBatchParametersCollectionIsEmpty" -> () -> query.addBatchParameters(new java.util.AbstractCollection<>() {
                 @Override
                 public Iterator<Object> iterator() {
                     return List.<Object> of("x").iterator();
@@ -962,14 +963,14 @@ class NamedQueryParameterBindingTest extends NamedQueryBindingTestSupport {
             // Read as an eager driver does, so a shared stream would be empty at its second position.
             bound.add(invocation.getArgument(1, java.io.InputStream.class).readAllBytes());
             return null;
-        }).when(mockPreparedStatement).setBinaryStream(anyInt(), Mockito.any(java.io.InputStream.class));
+        }).when(mockPreparedStatement).setBinaryStream(anyInt(), ArgumentMatchers.any(java.io.InputStream.class));
 
         query.addBatchParameters(List.of(new ByteArrayInputStream(new byte[] { 1, 2 }), new ByteArrayInputStream(new byte[] { 3 })), java.io.InputStream.class);
 
         final InOrder order = inOrder(mockPreparedStatement);
         for (int row = 0; row < 2; row++) {
-            order.verify(mockPreparedStatement).setBinaryStream(eq(1), Mockito.any(java.io.InputStream.class));
-            order.verify(mockPreparedStatement).setBinaryStream(eq(3), Mockito.any(java.io.InputStream.class));
+            order.verify(mockPreparedStatement).setBinaryStream(eq(1), ArgumentMatchers.any(java.io.InputStream.class));
+            order.verify(mockPreparedStatement).setBinaryStream(eq(3), ArgumentMatchers.any(java.io.InputStream.class));
             order.verify(mockPreparedStatement).addBatch();
         }
         verifyNoMoreInteractions(mockPreparedStatement);
@@ -2310,7 +2311,7 @@ class NamedQueryParameterBindingTest extends NamedQueryBindingTestSupport {
                     verify(stmt, Mockito.description(description)).setCharacterStream(1, (java.io.Reader) value);
                 }
 
-                verify(stmt, never().description(description)).setObject(anyInt(), Mockito.any());
+                verify(stmt, never().description(description)).setObject(anyInt(), ArgumentMatchers.any());
             }
         }
     }
@@ -2379,7 +2380,7 @@ class NamedQueryParameterBindingTest extends NamedQueryBindingTestSupport {
                 assertEquals("abc", text.toString());
             }
 
-            verify(stmt, never()).setObject(anyInt(), Mockito.any());
+            verify(stmt, never()).setObject(anyInt(), ArgumentMatchers.any());
         }
     }
 
@@ -2480,9 +2481,9 @@ class NamedQueryParameterBindingTest extends NamedQueryBindingTestSupport {
 
                 verify(stmt).setString(1, "custom:" + value.getClass().getSimpleName());
                 verify(stmt).setString(2, "custom:" + value.getClass().getSimpleName());
-                verify(stmt, never()).setBinaryStream(anyInt(), Mockito.any(java.io.InputStream.class));
-                verify(stmt, never()).setCharacterStream(anyInt(), Mockito.any(java.io.Reader.class));
-                verify(stmt, never()).setObject(anyInt(), Mockito.any());
+                verify(stmt, never()).setBinaryStream(anyInt(), ArgumentMatchers.any(java.io.InputStream.class));
+                verify(stmt, never()).setCharacterStream(anyInt(), ArgumentMatchers.any(java.io.Reader.class));
+                verify(stmt, never()).setObject(anyInt(), ArgumentMatchers.any());
             }
         }
     }

@@ -3,7 +3,6 @@ package com.landawn.abacus.jdbc.dao;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -32,7 +31,6 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
@@ -72,8 +70,6 @@ import com.landawn.abacus.query.condition.Or;
 import com.landawn.abacus.util.ContinuableFuture;
 import com.landawn.abacus.util.EntityId;
 import com.landawn.abacus.util.Seid;
-import com.landawn.abacus.util.Tuple;
-import com.landawn.abacus.util.Wrapper;
 import com.landawn.abacus.util.function.Function;
 
 public class DaoUtilTest extends TestBase {
@@ -354,7 +350,7 @@ public class DaoUtilTest extends TestBase {
         final int[] fetchSize = new int[1];
         final PreparedStatement stmt = DaoTest.fetchTrackingStatement(fetchDirection, fetchSize);
         final java.sql.Connection conn = Mockito.mock(java.sql.Connection.class);
-        Mockito.when(conn.prepareStatement(Mockito.anyString())).thenReturn(stmt);
+        Mockito.when(conn.prepareStatement(ArgumentMatchers.anyString())).thenReturn(stmt);
 
         try (com.landawn.abacus.jdbc.PreparedQuery pq = JdbcUtil.prepareQuery(conn, "SELECT 1")) {
             assertSame(pq, pq.configureForLargeResult());
@@ -367,7 +363,7 @@ public class DaoUtilTest extends TestBase {
         Mockito.clearInvocations(stmt);
         try (com.landawn.abacus.jdbc.PreparedQuery pq = JdbcUtil.prepareQuery(conn, "SELECT 1")) {
             pq.configureForLargeResult();
-            verify(stmt, Mockito.never()).setFetchSize(Mockito.anyInt());
+            verify(stmt, Mockito.never()).setFetchSize(ArgumentMatchers.anyInt());
         }
     }
 
@@ -805,7 +801,7 @@ public class DaoUtilTest extends TestBase {
         // The public entry point fails before any query is run.
         final NestedHolderDao dao = Mockito.mock(NestedHolderDao.class, Mockito.CALLS_REAL_METHODS);
         assertThrows(IllegalArgumentException.class, () -> dao.upsert(holder, List.of("inner.street")));
-        Mockito.verify(dao, Mockito.never()).findOnlyOne(Mockito.any(Condition.class));
+        Mockito.verify(dao, Mockito.never()).findOnlyOne(ArgumentMatchers.any(Condition.class));
     }
 
     interface NestedHolderDao extends Dao<NestedHolder, NestedHolderDao> {
@@ -2397,7 +2393,7 @@ public class DaoUtilTest extends TestBase {
     @Test
     public void testIncludeSourceJoinPropNames_RecognizesCaseVariantAndCustomColumnNames() {
         final CustomColumnJoinDao dao = Mockito.mock(CustomColumnJoinDao.class);
-        Mockito.when(dao.targetDaoInterface()).thenReturn((Class) CustomColumnJoinDao.class);
+        Mockito.when(dao.targetDaoInterface()).thenReturn(CustomColumnJoinDao.class);
         Mockito.when(dao.targetEntityClass()).thenReturn(CustomColumnJoinSource.class);
         Mockito.when(dao.targetTableName()).thenReturn("custom_column_join_source");
 
@@ -2459,7 +2455,7 @@ public class DaoUtilTest extends TestBase {
     @Test
     public void testIncludeSourceJoinPropNames_OtherPropertyNamedLikeJoinKeyColumn() {
         final OwnerColumnJoinDao dao = Mockito.mock(OwnerColumnJoinDao.class);
-        Mockito.when(dao.targetDaoInterface()).thenReturn((Class) OwnerColumnJoinDao.class);
+        Mockito.when(dao.targetDaoInterface()).thenReturn(OwnerColumnJoinDao.class);
         Mockito.when(dao.targetEntityClass()).thenReturn(OwnerColumnJoinSource.class);
         Mockito.when(dao.targetTableName()).thenReturn("owner_column_join_source");
 

@@ -22,6 +22,7 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.jdbc.JdbcCodeGenerationUtil.DollarQuoteMode;
@@ -226,7 +227,7 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
         final var unexpected = new IllegalStateException("Identifier rendering failed");
 
         try (var identifiers = Mockito.mockStatic(SqlIdentifierUtil.class)) {
-            identifiers.when(() -> SqlIdentifierUtil.renderTableName(Mockito.eq("records"), Mockito.any())).thenThrow(invalid, unexpected);
+            identifiers.when(() -> SqlIdentifierUtil.renderTableName(ArgumentMatchers.eq("records"), ArgumentMatchers.any())).thenThrow(invalid, unexpected);
 
             assertSame(invalid, assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(connection, sql)));
             final var wrapped = assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(connection, sql));

@@ -68,6 +68,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Answers;
+import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.TestBase;
@@ -3762,7 +3763,7 @@ public class DaoImplQueryValidationTest extends TestBase {
             when(vmDs.getConnection()).thenReturn(vmConn);
             when(vmConn.prepareStatement(anyString())).thenReturn(vmPs);
             when(vmPs.getConnection()).thenReturn(vmConn);
-            Mockito.doThrow(new SQLException("bind-fail")).when(vmPs).setLong(anyInt(), Mockito.anyLong());
+            Mockito.doThrow(new SQLException("bind-fail")).when(vmPs).setLong(anyInt(), ArgumentMatchers.anyLong());
             Mockito.doThrow(new OutOfMemoryError("close-oom")).when(vmPs).close();
 
             final CloseVmErrorQueryDao vmDao = JdbcUtil.createDao(CloseVmErrorQueryDao.class, vmDs);
@@ -3880,7 +3881,7 @@ public class DaoImplQueryValidationTest extends TestBase {
             final Method resolveSyntax = DaoImpl.class.getDeclaredMethod("resolveRowSyntax", com.landawn.abacus.jdbc.dao.DaoBase.class,
                     com.landawn.abacus.util.Holder.class, java.util.concurrent.atomic.AtomicReference.class);
             resolveSyntax.setAccessible(true);
-            final var cachedRef = new java.util.concurrent.atomic.AtomicReference<Object>(h2Syntax);
+            final var cachedRef = new java.util.concurrent.atomic.AtomicReference<>(h2Syntax);
             assertSame(h2Syntax, resolveSyntax.invoke(null, null, null, cachedRef));
             final CloseVmErrorQueryDao h2Dao = JdbcUtil.createDao(CloseVmErrorQueryDao.class, h2);
             assertNotNull(resolveSyntax.invoke(null, h2Dao, null, null));

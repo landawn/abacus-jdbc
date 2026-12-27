@@ -88,7 +88,6 @@ import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.Tuple.Tuple3;
 import com.landawn.abacus.util.u;
-import com.landawn.abacus.util.u;
 
 class DaoImplAnnotatedResultTest extends DaoImplAnnotatedQueryTestSupport {
     private static final String SELECT = "SELECT id FROM coverage_record WHERE score >= ?";

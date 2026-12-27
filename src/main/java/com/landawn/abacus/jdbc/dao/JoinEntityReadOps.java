@@ -36,8 +36,8 @@ import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.stream.Stream;
 import com.landawn.abacus.util.u.Optional;
+import com.landawn.abacus.util.stream.Stream;
 
 /**
  * Read-side view of {@link JoinEntityHelper}: declares the join-entity <i>load</i> operations

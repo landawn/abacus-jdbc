@@ -70,6 +70,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.AdditionalAnswers;
+import org.mockito.ArgumentMatchers;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.stubbing.Answer;
@@ -756,7 +757,7 @@ class DaoCacheRoutingAndInvalidationTest extends TestBase {
                     seen[args.length] = args[0];
                 }
                 return null;
-            }).when(cache).update(Mockito.anyString(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
+            }).when(cache).update(ArgumentMatchers.anyString(), ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any());
 
             try (Connection connection = source.getConnection();
                  Statement statement = connection.createStatement();
@@ -1368,9 +1369,11 @@ class DaoCacheRoutingAndInvalidationTest extends TestBase {
                 }
             }
             Mockito.verify(custom, Mockito.times(spring ? 2 : 1))
-                    .update(Mockito.contains("#jc_child#"), Mockito.eq(1), Mockito.any(), Mockito.any(), Mockito.any());
+                    .update(ArgumentMatchers.contains("#jc_child#"), ArgumentMatchers.eq(1), ArgumentMatchers.any(), ArgumentMatchers.any(),
+                            ArgumentMatchers.any());
             Mockito.verify(custom, Mockito.never())
-                    .update(Mockito.contains("#jc_child#"), Mockito.any(), Mockito.any(), Mockito.argThat(args -> args.length == 3), Mockito.any());
+                    .update(ArgumentMatchers.contains("#jc_child#"), ArgumentMatchers.any(), ArgumentMatchers.any(),
+                            ArgumentMatchers.argThat(args -> args.length == 3), ArgumentMatchers.any());
         }
 
         @Test
@@ -1392,8 +1395,8 @@ class DaoCacheRoutingAndInvalidationTest extends TestBase {
                             assertThrows(RejectedExecutionException.class, () -> parents.deleteJoinEntities(parent, List.of("children"), executor)));
                 }
                 Mockito.verify(custom)
-                        .update(Mockito.contains("#jc_child#"), Mockito.isNull(), Mockito.same(parents), Mockito.argThat(args -> args[2] == executor),
-                                Mockito.any());
+                        .update(ArgumentMatchers.contains("#jc_child#"), ArgumentMatchers.isNull(), ArgumentMatchers.same(parents),
+                                ArgumentMatchers.argThat(args -> args[2] == executor), ArgumentMatchers.any());
                 assertTrue(children.get(10L).isEmpty());
                 assertTrue(links.get(1L).isEmpty());
             }
@@ -1431,7 +1434,8 @@ class DaoCacheRoutingAndInvalidationTest extends TestBase {
                 return null;
             })
                     .when(custom)
-                    .update(Mockito.anyString(), Mockito.eq(1), Mockito.same(routed), Mockito.eq(new Object[] { parent, "children" }), Mockito.notNull());
+                    .update(ArgumentMatchers.anyString(), ArgumentMatchers.eq(1), ArgumentMatchers.same(routed),
+                            ArgumentMatchers.eq(new Object[] { parent, "children" }), ArgumentMatchers.notNull());
 
             try (var scope = JdbcUtil.openDaoCacheScope(custom);
                  var transaction = JdbcUtil.beginTransaction(source)) {
@@ -1451,7 +1455,10 @@ class DaoCacheRoutingAndInvalidationTest extends TestBase {
         void failingCacheCannotPreventInvalidationOfOtherTablesOrScopes() throws SQLException {
             final Jdbc.DaoCache custom = Mockito.mock(Jdbc.DaoCache.class);
             final IllegalStateException failure = new IllegalStateException("source cache failed");
-            Mockito.doThrow(failure).when(custom).update(Mockito.contains("#jc_parent#"), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any());
+            Mockito.doThrow(failure)
+                    .when(custom)
+                    .update(ArgumentMatchers.contains("#jc_parent#"), ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.any(),
+                            ArgumentMatchers.any());
             try (var outer = JdbcUtil.openDaoCacheScope()) {
                 final JoinParent parent = parents.get(1L).get();
                 assertTrue(children.get(10L).isPresent());
@@ -1462,7 +1469,9 @@ class DaoCacheRoutingAndInvalidationTest extends TestBase {
                 assertTrue(children.get(10L).isEmpty());
                 assertTrue(links.get(1L).isEmpty());
             }
-            Mockito.verify(custom).update(Mockito.contains("#jc_child#"), Mockito.eq(1), Mockito.same(parents), Mockito.any(), Mockito.any());
+            Mockito.verify(custom)
+                    .update(ArgumentMatchers.contains("#jc_child#"), ArgumentMatchers.eq(1), ArgumentMatchers.same(parents), ArgumentMatchers.any(),
+                            ArgumentMatchers.any());
         }
 
         @ParameterizedTest
@@ -1586,7 +1595,9 @@ class DaoCacheRoutingAndInvalidationTest extends TestBase {
                 assertTrue(nodes.get(10L).isEmpty());
                 assertTrue(nodes.get(20L).isPresent());
             }
-            Mockito.verify(custom).update(Mockito.contains("#jc_child#"), Mockito.eq(1), Mockito.same(nodes), Mockito.any(), Mockito.any());
+            Mockito.verify(custom)
+                    .update(ArgumentMatchers.contains("#jc_child#"), ArgumentMatchers.eq(1), ArgumentMatchers.same(nodes), ArgumentMatchers.any(),
+                            ArgumentMatchers.any());
         }
 
         @Test
@@ -1615,7 +1626,8 @@ class DaoCacheRoutingAndInvalidationTest extends TestBase {
             final Integer count = reject ? null : 1;
             Mockito.doThrow(cacheFailure)
                     .when(custom)
-                    .update(Mockito.contains("#jc_child#"), Mockito.eq(count), Mockito.same(dao), Mockito.any(), Mockito.any());
+                    .update(ArgumentMatchers.contains("#jc_child#"), ArgumentMatchers.eq(count), ArgumentMatchers.same(dao), ArgumentMatchers.any(),
+                            ArgumentMatchers.any());
 
             try (var scope = JdbcUtil.openDaoCacheScope();
                  var pool = Executors.newSingleThreadExecutor()) {
@@ -1638,7 +1650,8 @@ class DaoCacheRoutingAndInvalidationTest extends TestBase {
                 assertTrue(children.get(10L).isEmpty());
                 assertTrue(links.get(1L).isEmpty());
                 Mockito.verify(custom)
-                        .update(Mockito.contains("#jc_link#"), Mockito.eq(count), Mockito.same(dao), Mockito.argThat(args -> args[1] == worker), Mockito.any());
+                        .update(ArgumentMatchers.contains("#jc_link#"), ArgumentMatchers.eq(count), ArgumentMatchers.same(dao),
+                                ArgumentMatchers.argThat(args -> args[1] == worker), ArgumentMatchers.any());
             }
         }
 
@@ -1726,8 +1739,8 @@ class DaoCacheRoutingAndInvalidationTest extends TestBase {
                 return hit;
             })
                     .when(cache)
-                    .get(Mockito.anyString(), Mockito.any(), Mockito.argThat(args -> args.length == (joins ? 3 : 1)),
-                            Mockito.argThat(signature -> signature._1.getName().equals(joins ? "getOrNull" : operation)));
+                    .get(ArgumentMatchers.anyString(), ArgumentMatchers.any(), ArgumentMatchers.argThat(args -> args.length == (joins ? 3 : 1)),
+                            ArgumentMatchers.argThat(signature -> signature._1.getName().equals(joins ? "getOrNull" : operation)));
 
             final SharedJoinParentsDao dao = JdbcUtil.createDao(SharedJoinParentsDao.class, source, JdbcUtil.DaoCreationOptions.builder().cache(cache).build());
             final Throwables.Supplier<JoinParent, SQLException> read = switch (operation) {
@@ -1764,7 +1777,9 @@ class DaoCacheRoutingAndInvalidationTest extends TestBase {
                     }
                 }
                 return entries.get(key);
-            }).when(cache).get(Mockito.anyString(), Mockito.any(), Mockito.argThat(args -> args.length == 4), Mockito.any());
+            })
+                    .when(cache)
+                    .get(ArgumentMatchers.anyString(), ArgumentMatchers.any(), ArgumentMatchers.argThat(args -> args.length == 4), ArgumentMatchers.any());
             Mockito.doAnswer(invocation -> {
                 final Object[] args = invocation.getArgument(5);
                 assertEquals(List.of(1L), args[0]);
@@ -1772,8 +1787,8 @@ class DaoCacheRoutingAndInvalidationTest extends TestBase {
                 return true;
             })
                     .when(cache)
-                    .put(Mockito.anyString(), Mockito.any(), Mockito.anyLong(), Mockito.anyLong(), Mockito.any(), Mockito.argThat(args -> args.length == 4),
-                            Mockito.any());
+                    .put(ArgumentMatchers.anyString(), ArgumentMatchers.any(), ArgumentMatchers.anyLong(), ArgumentMatchers.anyLong(), ArgumentMatchers.any(),
+                            ArgumentMatchers.argThat(args -> args.length == 4), ArgumentMatchers.any());
 
             final SharedBatchReadsDao dao = JdbcUtil.createDao(SharedBatchReadsDao.class, source, JdbcUtil.DaoCreationOptions.builder().cache(cache).build());
             final List<JoinParent> result = dao.batchGet(ids, null, false, 1);
@@ -1803,17 +1818,22 @@ class DaoCacheRoutingAndInvalidationTest extends TestBase {
                 final List<?> key = List.copyOf((Collection<?>) args[0]);
                 lookups.add(key);
                 return entries.get(key);
-            }).when(cache).get(Mockito.anyString(), Mockito.any(), Mockito.argThat(args -> args.length == 4), Mockito.any());
+            })
+                    .when(cache)
+                    .get(ArgumentMatchers.anyString(), ArgumentMatchers.any(), ArgumentMatchers.argThat(args -> args.length == 4), ArgumentMatchers.any());
             final Answer<Boolean> put = invocation -> {
                 final Object[] args = invocation.getArgument(invocation.getArguments().length - 2);
                 entries.put(List.copyOf((Collection<?>) args[0]), invocation.getArgument(1));
                 return true;
             };
-            Mockito.doAnswer(put).when(cache).put(Mockito.anyString(), Mockito.any(), Mockito.any(), Mockito.argThat(args -> args.length == 4), Mockito.any());
             Mockito.doAnswer(put)
                     .when(cache)
-                    .put(Mockito.anyString(), Mockito.any(), Mockito.anyLong(), Mockito.anyLong(), Mockito.any(), Mockito.argThat(args -> args.length == 4),
-                            Mockito.any());
+                    .put(ArgumentMatchers.anyString(), ArgumentMatchers.any(), ArgumentMatchers.any(), ArgumentMatchers.argThat(args -> args.length == 4),
+                            ArgumentMatchers.any());
+            Mockito.doAnswer(put)
+                    .when(cache)
+                    .put(ArgumentMatchers.anyString(), ArgumentMatchers.any(), ArgumentMatchers.anyLong(), ArgumentMatchers.anyLong(), ArgumentMatchers.any(),
+                            ArgumentMatchers.argThat(args -> args.length == 4), ArgumentMatchers.any());
 
             BATCH_ROUTE.set(() -> source);
             try {

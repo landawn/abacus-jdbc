@@ -69,6 +69,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
+import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.type.AbstractType;
@@ -95,7 +96,7 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
             call.<Reader> getArgument(1).transferTo(content);
             values.put(call.getArgument(0), content.toString());
             return null;
-        }).when(callableStatement).setCharacterStream(Mockito.anyString(), Mockito.any(Reader.class));
+        }).when(callableStatement).setCharacterStream(ArgumentMatchers.anyString(), ArgumentMatchers.any(Reader.class));
 
         switch (source) {
             case "map" -> callableQuery.setParameters(Map.of("first", bytes, "second", bytes, "third", text, "fourth", text));
@@ -104,9 +105,9 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
         }
 
         assertEquals(Map.of("third", "a\u03b2", "fourth", "a\u03b2"), values);
-        verify(callableStatement, Mockito.times(2)).setCharacterStream(Mockito.anyString(), Mockito.any(Reader.class));
+        verify(callableStatement, Mockito.times(2)).setCharacterStream(ArgumentMatchers.anyString(), ArgumentMatchers.any(Reader.class));
         final ArgumentCaptor<InputStream> bound = ArgumentCaptor.forClass(InputStream.class);
-        verify(callableStatement, Mockito.times(2)).setBinaryStream(Mockito.anyString(), bound.capture());
+        verify(callableStatement, Mockito.times(2)).setBinaryStream(ArgumentMatchers.anyString(), bound.capture());
         for (final InputStream copy : bound.getAllValues()) {
             assertArrayEquals(new byte[] { 1, 2, 3 }, copy.readAllBytes());
         }
@@ -145,7 +146,7 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
         Mockito.doAnswer(call -> {
             values.put(call.getArgument(0), call.<InputStream> getArgument(1).read());
             return null;
-        }).when(callableStatement).setBinaryStream(Mockito.anyString(), Mockito.any(InputStream.class));
+        }).when(callableStatement).setBinaryStream(ArgumentMatchers.anyString(), ArgumentMatchers.any(InputStream.class));
 
         callableQuery.setParameters(bean, List.of("payload", "PAYLOAD", "payload"));
 
@@ -183,7 +184,7 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
         parameters.put(" ", "invalid");
 
         assertThrows(IllegalArgumentException.class, () -> callableQuery.setParameters(parameters));
-        verify(callableStatement, never()).setBinaryStream(Mockito.anyString(), Mockito.any(InputStream.class));
+        verify(callableStatement, never()).setBinaryStream(ArgumentMatchers.anyString(), ArgumentMatchers.any(InputStream.class));
         verify(callableStatement).close();
         assertEquals(7, input.read());
     }
@@ -199,7 +200,7 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
         };
         final SQLException error = assertThrows(SQLException.class, () -> callableQuery.setParameters(Map.of("first", input, "second", input)));
         assertSame(failure, error.getCause());
-        verify(callableStatement, never()).setBinaryStream(Mockito.anyString(), Mockito.any(InputStream.class));
+        verify(callableStatement, never()).setBinaryStream(ArgumentMatchers.anyString(), ArgumentMatchers.any(InputStream.class));
         verify(callableStatement).close();
     }
 
@@ -1192,7 +1193,7 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
         final Map<Object, Object> parameters = new java.util.LinkedHashMap<>();
         parameters.put("name", "Alice");
         parameters.put(42, "invalid");
-        assertThrows(IllegalArgumentException.class, () -> callableQuery.setParameters((Object) parameters));
+        assertThrows(IllegalArgumentException.class, () -> callableQuery.setParameters(parameters));
         verify(callableStatement).setString("name", "Alice");
         verify(callableStatement).close();
     }
@@ -1258,7 +1259,7 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
         assertTrue(ex.getMessage().contains("whitespace"));
         assertTrue(callableQuery.isClosed);
         verify(callableStatement).close();
-        verify(callableStatement, never()).setString(Mockito.anyString(), Mockito.any());
+        verify(callableStatement, never()).setString(ArgumentMatchers.anyString(), ArgumentMatchers.any());
 
         final CallableStatement byObjectStatement = Mockito.mock(CallableStatement.class);
         final CallableQuery byObjectQuery = new CallableQuery(byObjectStatement);
@@ -1550,7 +1551,7 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
         assertThrows(IllegalArgumentException.class, () -> callableQuery.setParameters(bean, java.util.Collections.singletonList(null)));
         assertTrue(callableQuery.isClosed);
         verify(callableStatement).close();
-        verify(callableStatement, never()).setString(Mockito.anyString(), Mockito.any());
+        verify(callableStatement, never()).setString(ArgumentMatchers.anyString(), ArgumentMatchers.any());
     }
 
     @ParameterizedTest
@@ -1576,12 +1577,12 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
             assertTrue(thrown.getMessage().contains("'parameterName' can't be null or blank"), thrown.getMessage());
             assertTrue(cq.isClosed);
             verify(cs).close();
-            verify(cs, never()).registerOutParameter(Mockito.anyString(), Mockito.anyInt());
-            verify(cs, never()).registerOutParameter(Mockito.anyString(), Mockito.anyInt(), Mockito.anyInt());
-            verify(cs, never()).registerOutParameter(Mockito.anyString(), Mockito.anyInt(), Mockito.anyString());
-            verify(cs, never()).registerOutParameter(Mockito.anyString(), Mockito.any(SQLType.class));
-            verify(cs, never()).registerOutParameter(Mockito.anyString(), Mockito.any(SQLType.class), Mockito.anyInt());
-            verify(cs, never()).registerOutParameter(Mockito.anyString(), Mockito.any(SQLType.class), Mockito.anyString());
+            verify(cs, never()).registerOutParameter(ArgumentMatchers.anyString(), ArgumentMatchers.anyInt());
+            verify(cs, never()).registerOutParameter(ArgumentMatchers.anyString(), ArgumentMatchers.anyInt(), ArgumentMatchers.anyInt());
+            verify(cs, never()).registerOutParameter(ArgumentMatchers.anyString(), ArgumentMatchers.anyInt(), ArgumentMatchers.anyString());
+            verify(cs, never()).registerOutParameter(ArgumentMatchers.anyString(), ArgumentMatchers.any(SQLType.class));
+            verify(cs, never()).registerOutParameter(ArgumentMatchers.anyString(), ArgumentMatchers.any(SQLType.class), ArgumentMatchers.anyInt());
+            verify(cs, never()).registerOutParameter(ArgumentMatchers.anyString(), ArgumentMatchers.any(SQLType.class), ArgumentMatchers.anyString());
         }
     }
 
@@ -1716,7 +1717,7 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
         callableQuery.setParameters(bean, List.of("payload", "payload"));
 
         verify(callableStatement, Mockito.times(1)).setBinaryStream("payload", input);
-        verify(callableStatement, never()).setObject(Mockito.anyString(), Mockito.any());
+        verify(callableStatement, never()).setObject(ArgumentMatchers.anyString(), ArgumentMatchers.any());
     }
 
     public static final class CustomTypedPayloadBean {
@@ -1779,8 +1780,8 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
         }
 
         verify(callableStatement).setString("payload", "custom:ByteArrayInputStream");
-        verify(callableStatement, never()).setBinaryStream(Mockito.anyString(), Mockito.any(InputStream.class));
-        verify(callableStatement, never()).setObject(Mockito.anyString(), Mockito.any());
+        verify(callableStatement, never()).setBinaryStream(ArgumentMatchers.anyString(), ArgumentMatchers.any(InputStream.class));
+        verify(callableStatement, never()).setObject(ArgumentMatchers.anyString(), ArgumentMatchers.any());
     }
 
     public static class NameAndAgeBean {
@@ -1824,8 +1825,8 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
         final CallableStatement cs = Mockito.mock(CallableStatement.class);
         final SQLException rejected = new SQLException("no such parameter");
         final LinkageError closeFailure = new LinkageError("close failed");
-        Mockito.doThrow(rejected).when(cs).setString(Mockito.anyString(), Mockito.anyString());
-        Mockito.doThrow(rejected).when(cs).setInt(Mockito.anyString(), Mockito.anyInt());
+        Mockito.doThrow(rejected).when(cs).setString(ArgumentMatchers.anyString(), ArgumentMatchers.anyString());
+        Mockito.doThrow(rejected).when(cs).setInt(ArgumentMatchers.anyString(), ArgumentMatchers.anyInt());
 
         if (closeFails) {
             Mockito.doThrow(closeFailure).when(cs).close();
@@ -1865,7 +1866,7 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
         assertSame(FailingGetterBean.GETTER_FAILURE, root);
         assertTrue(cq.isClosed);
         verify(cs).close();
-        verify(cs, never()).setString(Mockito.anyString(), Mockito.any());
+        verify(cs, never()).setString(ArgumentMatchers.anyString(), ArgumentMatchers.any());
     }
 
     // A successful bean binding leaves the query open and binds each property once, by its property name.

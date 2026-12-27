@@ -17,16 +17,6 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import com.landawn.abacus.exception.UncheckedSQLException;
-import com.landawn.abacus.util.Tuple.Tuple2;
-import com.mysql.cj.conf.RuntimeProperty;
-import com.mysql.cj.exceptions.CJException;
-import com.mysql.cj.jdbc.JdbcConnection;
-import com.mysql.cj.jdbc.result.ResultSetImpl;
-import com.mysql.cj.jdbc.StatementImpl;
-import com.mysql.cj.protocol.Resultset;
-import com.mysql.cj.protocol.ResultsetRows;
-import com.mysql.cj.Query;
 import java.lang.reflect.Field;
 import java.sql.CallableStatement;
 import java.sql.Connection;
@@ -37,9 +27,10 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
 import java.util.ArrayList;
-import java.util.concurrent.locks.ReentrantLock;
 import java.util.HashSet;
 import java.util.List;
+import java.util.concurrent.locks.ReentrantLock;
+
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -47,6 +38,17 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
+
+import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.util.Tuple.Tuple2;
+import com.mysql.cj.Query;
+import com.mysql.cj.conf.RuntimeProperty;
+import com.mysql.cj.exceptions.CJException;
+import com.mysql.cj.jdbc.JdbcConnection;
+import com.mysql.cj.jdbc.StatementImpl;
+import com.mysql.cj.jdbc.result.ResultSetImpl;
+import com.mysql.cj.protocol.Resultset;
+import com.mysql.cj.protocol.ResultsetRows;
 
 @Tag("2025")
 class CallableQueryExecutionTest extends CallableQueryTestSupport {

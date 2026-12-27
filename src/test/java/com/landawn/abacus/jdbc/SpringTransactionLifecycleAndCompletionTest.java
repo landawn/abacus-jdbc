@@ -1184,9 +1184,9 @@ class SpringTransactionLifecycleAndCompletionTest extends TestBase {
              Connection keeperA2 = dsA2.getConnection();
              Connection keeperB = dsB.getConnection()) {
             final DataSourceTransactionManager managerA1 = SpringTestTransactions.manager(dsA1);
-            managerA1.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+            managerA1.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
             final DataSourceTransactionManager managerA2 = SpringTestTransactions.manager(dsA2);
-            managerA2.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+            managerA2.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
 
             final AtomicInteger ownerBRollbackActionsRan = new AtomicInteger();
             final RuntimeException firstCancelFailure = new IllegalStateException("first-cancel");

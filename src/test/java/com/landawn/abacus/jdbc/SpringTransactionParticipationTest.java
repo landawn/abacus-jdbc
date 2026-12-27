@@ -9,7 +9,6 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -3854,10 +3853,10 @@ class SpringTransactionParticipationTest extends TestBase {
         final DataSourceTransactionManager managerA = SpringTestTransactions.manager(dataSourceA);
         final DataSourceTransactionManager managerB = SpringTestTransactions.manager(dataSourceB);
         if (!syncA) {
-            managerA.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+            managerA.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
         }
         if (!syncB) {
-            managerB.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+            managerB.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
         }
 
         final Item earlier = item(null, "earlier");
@@ -4305,7 +4304,7 @@ class SpringTransactionParticipationTest extends TestBase {
     void aParticipantRollingBackInsideASpringSavepointKeepsEarlierIds(final boolean synchronizedOwner) {
         final DataSourceTransactionManager manager = SpringTestTransactions.manager(dataSourceA);
         if (!synchronizedOwner) {
-            manager.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+            manager.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
         }
         final Item earlier = item(null, "earlier");
         final Item later = item(null, "later");
@@ -4330,7 +4329,7 @@ class SpringTransactionParticipationTest extends TestBase {
     @ValueSource(booleans = { true, false })
     void aParticipantWithLocalActionsCanRollBackInsideAnotherManagersSavepointCallback(final boolean transactional) {
         final DataSourceTransactionManager manager = SpringTestTransactions.manager(dataSourceA);
-        manager.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+        manager.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
         final TransactionTemplate otherManager = new TransactionTemplate(SpringTestTransactions.manager(dataSourceB));
         if (!transactional) {
             otherManager.setPropagationBehavior(TransactionDefinition.PROPAGATION_NOT_SUPPORTED);
@@ -4362,7 +4361,7 @@ class SpringTransactionParticipationTest extends TestBase {
     @CsvSource({ "false,false", "true,false", "true,true" })
     void failedBeginDoesNotLeaveLocalActionsBehindAnotherManagersSavepoint(final boolean rollbackInsideOther, final boolean releaseStatus) {
         final DataSourceTransactionManager manager = SpringTestTransactions.manager(dataSourceA);
-        manager.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+        manager.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
         final List<Object> retained = new ArrayList<>();
         manager.addListener(new TransactionExecutionListener() {
             @Override
@@ -4404,7 +4403,7 @@ class SpringTransactionParticipationTest extends TestBase {
     @Test
     void reentrantBeginReleasesBothHeldAndManualReservationsOnTheOtherManager() {
         final DataSourceTransactionManager managerA = SpringTestTransactions.manager(dataSourceA);
-        managerA.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+        managerA.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
         final DataSourceTransactionManager managerB = SpringTestTransactions.manager(dataSourceB);
         final Item earlier = item(null, "earlier");
         final IllegalStateException refused = new IllegalStateException("stop before A creates its savepoint");
@@ -4558,7 +4557,7 @@ class SpringTransactionParticipationTest extends TestBase {
                     } else {
                         final DataSourceTransactionManager other = SpringTestTransactions.manager(dataSourceB);
                         if ("disabled".equals(synchronization)) {
-                            other.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+                            other.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
                         }
                         new TransactionTemplate(other).executeWithoutResult(b -> nestedWork.run());
                     }
@@ -4580,7 +4579,7 @@ class SpringTransactionParticipationTest extends TestBase {
     @ValueSource(booleans = { false, true })
     void aCompletedSavepointDoesNotLimitALaterUnsynchronizedRollback(final boolean commitNested) {
         final DataSourceTransactionManager manager = SpringTestTransactions.manager(dataSourceA);
-        manager.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+        manager.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
         final Item earlier = item(null, "earlier");
         final Item later = item(null, "later");
         final List<Object> retainedStatuses = new ArrayList<>();
@@ -4626,7 +4625,7 @@ class SpringTransactionParticipationTest extends TestBase {
         final Item item = item(null, "first");
         final List<String> actions = new ArrayList<>();
         final DataSourceTransactionManager manager = SpringTestTransactions.manager(dataSourceB);
-        manager.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+        manager.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
 
         transactionTemplate().executeWithoutResult(a -> {
             new TransactionTemplate(manager).executeWithoutResult(b -> {
@@ -4823,7 +4822,7 @@ class SpringTransactionParticipationTest extends TestBase {
             createNestedSavepointItemsTable(keeper);
             final NestedSavepointItemDao dao = JdbcUtil.createDao(NestedSavepointItemDao.class, ds);
             final DataSourceTransactionManager manager = SpringTestTransactions.manager(ds);
-            manager.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+            manager.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
             final TransactionTemplate outer = new TransactionTemplate(manager);
             final TransactionTemplate nested = nestedTemplate(manager);
 
@@ -4852,7 +4851,7 @@ class SpringTransactionParticipationTest extends TestBase {
     void unsynchronizedNestedRollbackKeepsRestoringIdsWhenTheWarningFails() {
         final JdbcDataSource ds = newNestedSavepointH2DataSource();
         final DataSourceTransactionManager manager = SpringTestTransactions.manager(ds);
-        manager.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+        manager.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
         final AtomicInteger warnings = new AtomicInteger();
         final List<String> calls = new ArrayList<>();
 
@@ -4883,7 +4882,7 @@ class SpringTransactionParticipationTest extends TestBase {
             createNestedSavepointItemsTable(keeper);
             final NestedSavepointItemDao dao = JdbcUtil.createDao(NestedSavepointItemDao.class, ds);
             final DataSourceTransactionManager manager = SpringTestTransactions.manager(ds);
-            manager.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+            manager.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
             final TransactionTemplate outer = new TransactionTemplate(manager);
             final TransactionTemplate nested = nestedTemplate(manager);
 
@@ -5012,7 +5011,7 @@ class SpringTransactionParticipationTest extends TestBase {
             final NestedSavepointItemDao proxyDaoA = JdbcUtil.createDao(NestedSavepointItemDao.class, proxyDsA);
 
             final DataSourceTransactionManager managerA = SpringTestTransactions.manager(dsA);
-            managerA.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+            managerA.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
             final TransactionTemplate outerA = new TransactionTemplate(managerA);
             final TransactionTemplate nestedA = nestedTemplate(managerA);
             final TransactionTemplate otherB = new TransactionTemplate(SpringTestTransactions.manager(dsB));
@@ -5790,7 +5789,7 @@ class SpringTransactionParticipationTest extends TestBase {
         final JdbcDataSource database = isolatedDataSource("participant_lifetime_");
         final DataSourceTransactionManager manager = SpringTestTransactions.manager(database);
         if (!synchronization) {
-            manager.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+            manager.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
         }
 
         final SqlTransaction[] participant = new SqlTransaction[1];

@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -133,7 +134,7 @@ class DaoCacheTransactionTest extends TestBase {
 
         try (JdbcUtil.DaoCacheScope scope = scoped ? JdbcUtil.openDaoCacheScope(custom) : null) {
             assertEquals(1, cached.countAndRefresh());
-            verify(custom).update(anyString(), Mockito.eq(1), Mockito.same(cached), any(), any());
+            verify(custom).update(anyString(), ArgumentMatchers.eq(1), ArgumentMatchers.same(cached), any(), any());
         }
     }
 
@@ -239,7 +240,7 @@ class DaoCacheTransactionTest extends TestBase {
             Mockito.doAnswer(invocation -> {
                 ((Object[]) invocation.getArgument(5))[0] = -1L;
                 return true;
-            }).when(cache).put(anyString(), any(), Mockito.anyLong(), Mockito.anyLong(), any(), any(), any());
+            }).when(cache).put(anyString(), any(), ArgumentMatchers.anyLong(), ArgumentMatchers.anyLong(), any(), any(), any());
         }
 
         try (var scope = scoped ? JdbcUtil.openDaoCacheScope(cache) : null) {
@@ -248,7 +249,7 @@ class DaoCacheTransactionTest extends TestBase {
         if (scoped) {
             verify(cache).put(anyString(), any(), any(), any(), any());
         } else {
-            verify(cache).put(anyString(), any(), Mockito.anyLong(), Mockito.anyLong(), any(), any(), any());
+            verify(cache).put(anyString(), any(), ArgumentMatchers.anyLong(), ArgumentMatchers.anyLong(), any(), any(), any());
         }
     }
 
@@ -278,8 +279,8 @@ class DaoCacheTransactionTest extends TestBase {
             dao.addItem(2);
         }
 
-        verify(custom).update(Mockito.argThat(key -> key.contains("#cache_tx_item#") && !key.endsWith("#")), isNull(), Mockito.same(dao),
-                Mockito.eq(new Object[] { 2L }), notNull());
+        verify(custom).update(ArgumentMatchers.argThat(key -> key.contains("#cache_tx_item#") && !key.endsWith("#")), isNull(), ArgumentMatchers.same(dao),
+                ArgumentMatchers.eq(new Object[] { 2L }), notNull());
     }
 
     @ParameterizedTest

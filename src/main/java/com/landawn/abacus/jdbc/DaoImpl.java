@@ -59,8 +59,8 @@ import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicLongArray;
-import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.regex.Pattern;
 
 import com.landawn.abacus.annotation.Internal;
@@ -75,6 +75,7 @@ import com.landawn.abacus.jdbc.DaoSqlLiterals.LiteralContext;
 import com.landawn.abacus.jdbc.Jdbc.BiParametersSetter;
 import com.landawn.abacus.jdbc.Jdbc.BiRowMapper;
 import com.landawn.abacus.jdbc.Jdbc.Columns.ColumnOne;
+import com.landawn.abacus.jdbc.Jdbc.DaoCache;
 import com.landawn.abacus.jdbc.Jdbc.HandlerFactory;
 import com.landawn.abacus.jdbc.Jdbc.ResultShape;
 import com.landawn.abacus.jdbc.JdbcCodeGenerationUtil.DollarQuoteMode;
@@ -1649,8 +1650,7 @@ final class DaoImpl {
     // A WHERE value can share the same input as a SET value. Finish the whole row together,
     // even if this list is empty and all pending inputs came from SET.
     private static void bindConditionParameters(final PositionalBindings bindings, final ImmutableList<?> params) throws SQLException {
-        for (int i = 0, size = params.size(); i < size; i++) {
-            final Object param = params.get(i);
+        for (final Object param : params) {
             if (param instanceof final DaoUtil.TypedParameter typedParameter) {
                 bindings.add(typedParameter.value(), typedParameter.bindingType());
             } else {
@@ -2167,15 +2167,12 @@ final class DaoImpl {
             throw unsupportedReturnType(returnType, queryOperation, fullClassMethodName);
         }
 
-        if (Dataset.class.isAssignableFrom(returnType) && !(queryOperation == QueryOperation.query || queryOperation == QueryOperation.DEFAULT)) {
-            throw unsupportedReturnType(returnType, queryOperation, fullClassMethodName);
-        }
-
         // java.util.Optional/OptionalInt/OptionalLong/OptionalDouble return types are rejected unconditionally
         // at proxy creation before this factory is invoked, so of the Optional family only the u.* optionals/Nullable can appear here.
-        if (u.Optional.class.isAssignableFrom(returnType) && !(queryOperation == QueryOperation.findFirst || queryOperation == QueryOperation.findOnlyOne
-                || queryOperation == QueryOperation.queryForSingle || queryOperation == QueryOperation.queryForUnique
-                || queryOperation == QueryOperation.DEFAULT)) {
+        if ((Dataset.class.isAssignableFrom(returnType) && !(queryOperation == QueryOperation.query || queryOperation == QueryOperation.DEFAULT))
+                || (u.Optional.class.isAssignableFrom(returnType) && !(queryOperation == QueryOperation.findFirst
+                        || queryOperation == QueryOperation.findOnlyOne || queryOperation == QueryOperation.queryForSingle
+                        || queryOperation == QueryOperation.queryForUnique || queryOperation == QueryOperation.DEFAULT))) {
             throw unsupportedReturnType(returnType, queryOperation, fullClassMethodName);
         }
 
@@ -3666,9 +3663,7 @@ final class DaoImpl {
     private static String singleNonSystemParameterName(final QueryInfo queryInfo, final List<String> paramNames) {
         String result = null;
 
-        for (int i = 0, size = paramNames.size(); i < size; i++) {
-            final String paramName = paramNames.get(i);
-
+        for (final String paramName : paramNames) {
             if (isInjectedTimeParameter(queryInfo, paramName)) {
                 continue;
             }
@@ -3742,8 +3737,7 @@ final class DaoImpl {
             implements FragmentParametersSetter {
         @Override
         public void validate(final List<String> sqlNames) {
-            for (int i = 0, size = sqlNames.size(); i < size; i++) {
-                final String name = sqlNames.get(i);
+            for (final String name : sqlNames) {
                 if (!bound.contains(name) && !isInjectedTimeParameter(queryInfo, name)) {
                     throw new IllegalArgumentException("In method: " + methodName + ", no binding for named parameter in expanded SQL: " + name);
                 }
@@ -4982,10 +4976,7 @@ final class DaoImpl {
         if (syntax == null) {
             return sql.contains("--") || sql.contains("//") || sql.indexOf('#') >= 0;
         }
-        if (syntax.comments() == SqlCommentStyle.MYSQL && sql.indexOf('#') >= 0) {
-            return true;
-        }
-        if (syntax.comments() == SqlCommentStyle.SNOWFLAKE && sql.contains("//")) {
+        if ((syntax.comments() == SqlCommentStyle.MYSQL && sql.indexOf('#') >= 0) || (syntax.comments() == SqlCommentStyle.SNOWFLAKE && sql.contains("//"))) {
             return true; // a line comment the builder does not recognize, see scanRowClauses
         }
         return (syntax.comments() == SqlCommentStyle.HSQLDB || syntax.comments().lineFeedOnly()) && sql.contains("--") && sql.indexOf('\r') >= 0;
@@ -6157,8 +6148,7 @@ final class DaoImpl {
 
             final String idName = idPropNameList.getFirst();
             final BeanInfo bindings = bindingClass == entityInfo.clazz ? entityInfo : ParserUtil.getBeanInfo(bindingClass);
-            for (int i = 0, size = names.size(); i < size; i++) {
-                final String name = names.get(i);
+            for (final String name : names) {
                 final PropInfo property = bindings.getPropInfo(name);
                 if (property != null && idName.equals(property.name)) {
                     return true;
@@ -6315,8 +6305,8 @@ final class DaoImpl {
     }
 
     private static boolean needsCustomCacheKey(final List<Jdbc.DaoCache> caches) {
-        for (int i = 0, size = caches.size(); i < size; i++) {
-            if (!isBuiltInCache(caches.get(i))) {
+        for (DaoCache element : caches) {
+            if (!isBuiltInCache(element)) {
                 return true;
             }
         }
@@ -6364,8 +6354,8 @@ final class DaoImpl {
             }
 
             Throwable failure = priorFailure;
-            for (int i = 0, size = caches.size(); i < size; i++) {
-                failure = update(caches.get(i), failure);
+            for (DaoCache element : caches) {
+                failure = update(element, failure);
             }
             return failure;
         }
@@ -9224,9 +9214,7 @@ final class DaoImpl {
             return declared;
         }
 
-        for (int i = 0, size = defaults.size(); i < size; i++) {
-            final Tuple2<A, Predicate<String>> entry = defaults.get(i);
-
+        for (final Tuple2<A, Predicate<String>> entry : defaults) {
             if (entry._2.test(methodName)) {
                 return entry._1;
             }
@@ -15255,8 +15243,7 @@ final class DaoImpl {
 
             final List<?> list = (List<?>) value;
             boolean adapted = false;
-            for (int i = 0, size = list.size(); i < size; i++) {
-                final Object item = list.get(i);
+            for (final Object item : list) {
                 if (!isScalar(item)) {
                     return Shape.GRAPH;
                 }

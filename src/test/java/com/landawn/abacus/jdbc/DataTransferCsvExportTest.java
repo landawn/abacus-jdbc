@@ -40,7 +40,6 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import javax.sql.DataSource;
@@ -53,6 +52,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentMatchers;
 import org.mockito.MockedConstruction;
 import org.mockito.Mockito;
 
@@ -524,12 +524,12 @@ class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
         when(mockResultSet.getObject(1)).thenReturn("x");
         final Writer writer = Mockito.mock(Writer.class);
         final UncheckedInterruptedException failure = new UncheckedInterruptedException(new InterruptedException());
-        Mockito.doThrow(failure).when(writer).write(Mockito.any(char[].class), anyInt(), anyInt());
+        Mockito.doThrow(failure).when(writer).write(ArgumentMatchers.any(char[].class), anyInt(), anyInt());
 
         try {
             assertSame(failure, assertThrows(UncheckedInterruptedException.class, () -> DataTransferUtil.exportCsv(mockResultSet, writer)));
             // Writing the same output again could duplicate the part that the destination already took.
-            verify(writer).write(Mockito.any(char[].class), anyInt(), anyInt());
+            verify(writer).write(ArgumentMatchers.any(char[].class), anyInt(), anyInt());
             assertEquals(0, failure.getSuppressed().length);
             assertFalse(Thread.currentThread().isInterrupted());
         } finally {

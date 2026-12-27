@@ -7,13 +7,6 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import com.landawn.abacus.annotation.Id;
-import com.landawn.abacus.annotation.Table;
-import com.landawn.abacus.jdbc.annotation.CacheResult;
-import com.landawn.abacus.jdbc.annotation.CacheSerialization;
-import com.landawn.abacus.jdbc.dao.UncheckedNonUpdateCrudDao;
-import com.landawn.abacus.TestBase;
-import com.landawn.abacus.util.u;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.lang.reflect.TypeVariable;
@@ -26,7 +19,6 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -36,13 +28,24 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
+
 import javax.sql.DataSource;
+
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.TestInstance.Lifecycle;
-import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.TestInstance.Lifecycle;
+
+import com.landawn.abacus.TestBase;
+import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.annotation.Table;
+import com.landawn.abacus.jdbc.annotation.CacheResult;
+import com.landawn.abacus.jdbc.annotation.CacheSerialization;
+import com.landawn.abacus.jdbc.dao.UncheckedNonUpdateCrudDao;
+import com.landawn.abacus.util.u;
 
 /**
  * Tests for JSON DAO-cache copies of generic return types: bound type variables from generic
@@ -1066,7 +1069,7 @@ public class DaoCacheJsonGenericTypeSerializationTest extends TestBase {
             final List<Map<String, Object>> wildcardRows = new ArrayList<>(List.of(row("c", "1", "b", "2", "a", "3")));
             SOURCE.put("wildcardRows", wildcardRows);
             final Map<String, List<? extends Map<String, Object>>> nestedWildcardRows = new LinkedHashMap<>();
-            nestedWildcardRows.put("k", new ArrayList<Map<String, Object>>(List.of(row("c", "4", "b", "5", "a", "6"))));
+            nestedWildcardRows.put("k", new ArrayList<>(List.of(row("c", "4", "b", "5", "a", "6"))));
             SOURCE.put("nestedWildcardRows", nestedWildcardRows);
 
             assertSame(nested, dao.getCachedNested("nestedRows"));
@@ -1138,12 +1141,12 @@ public class DaoCacheJsonGenericTypeSerializationTest extends TestBase {
                 assertEquals(LinkedHashMap.class, copy.getClass());
                 assertEquals(List.of("z", "a"), List.copyOf(copy.keySet()));
                 // Not the Integer of an untyped JSON number.
-                assertEquals(Long.class, ((Map) copy).get("z").getClass());
+                assertEquals(Long.class, copy.get("z").getClass());
                 assertEquals(counts, copy);
 
                 final Map<String, Long> held = dao.getCachedUOptional("longRow").orElseThrow();
                 assertEquals(LinkedHashMap.class, held.getClass());
-                assertEquals(Long.class, ((Map) held).get("a").getClass());
+                assertEquals(Long.class, held.get("a").getClass());
                 assertEquals(counts, held);
             }
 
@@ -1440,8 +1443,8 @@ public class DaoCacheJsonGenericTypeSerializationTest extends TestBase {
             final List<BtAnimal> mixed = new ArrayList<>(List.of(new BtDog(1, "rex"), new BtCat(2, "tom")));
             SOURCE.put("wildcardMixed", mixed);
             final Map<String, List<? extends BtAnimal>> nested = new LinkedHashMap<>();
-            nested.put("mixed", new ArrayList<BtAnimal>(List.of(new BtDog(3, "max"), new BtCat(4, "kit"))));
-            nested.put("dogs", new ArrayList<BtDog>(List.of(new BtDog(5, "bo"))));
+            nested.put("mixed", new ArrayList<>(List.of(new BtDog(3, "max"), new BtCat(4, "kit"))));
+            nested.put("dogs", new ArrayList<>(List.of(new BtDog(5, "bo"))));
             SOURCE.put("nestedWildcardAnimals", nested);
 
             assertSame(mixed, dao.getCachedWildcardList("wildcardMixed"));
@@ -2017,11 +2020,11 @@ public class DaoCacheJsonGenericTypeSerializationTest extends TestBase {
                 final Map.Entry<String, Long> copy = dao.getCachedList("entries").get(0);
                 assertNotSame(entries.get(0), copy);
                 assertEquals("a", copy.getKey());
-                assertEquals(Long.class, ((Object) copy.getValue()).getClass());
+                assertEquals(Long.class, copy.getValue().getClass());
 
                 final Map.Entry<String, Long> rootCopy = dao.getCachedResult("entry");
                 assertNotSame(entry, rootCopy);
-                assertEquals(Long.class, ((Object) rootCopy.getValue()).getClass());
+                assertEquals(Long.class, rootCopy.getValue().getClass());
                 assertEquals(2L, rootCopy.getValue());
             }
         }
@@ -2745,9 +2748,9 @@ public class DaoCacheJsonGenericTypeSerializationTest extends TestBase {
         @Test
         public void testNestedWildcardOfBoundAbstractTypeIsCopiedByElementClass() {
             final Map<String, List<? extends MbShape>> source = new LinkedHashMap<>();
-            source.put("mixed", new ArrayList<MbShape>(Arrays.asList(new MbCircle("c", 1), null, new MbSquare("s", 2))));
-            source.put("circles", new ArrayList<MbCircle>(List.of(new MbCircle("c1", 3), new MbCircle("c2", 4))));
-            source.put("empty", new ArrayList<MbShape>());
+            source.put("mixed", new ArrayList<>(Arrays.asList(new MbCircle("c", 1), null, new MbSquare("s", 2))));
+            source.put("circles", new ArrayList<>(List.of(new MbCircle("c1", 3), new MbCircle("c2", 4))));
+            source.put("empty", new ArrayList<>());
             SOURCE.put("nestedWildcard", source);
 
             assertSame(source, dao.getCachedNestedWildcard("nestedWildcard"));

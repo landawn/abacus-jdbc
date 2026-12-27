@@ -34,6 +34,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentMatchers;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -112,10 +113,10 @@ class CallableQueryFailureTest extends CallableQueryTestSupport {
         final IOException bindingFailure = new IOException("binding failed");
         Mockito.doAnswer(invocation -> {
             throw bindingFailure;
-        }).when(callableStatement).setString(Mockito.anyString(), Mockito.anyString());
+        }).when(callableStatement).setString(ArgumentMatchers.anyString(), ArgumentMatchers.anyString());
         Mockito.doAnswer(invocation -> {
             throw bindingFailure;
-        }).when(callableStatement).registerOutParameter(Mockito.anyString(), Mockito.anyInt());
+        }).when(callableStatement).registerOutParameter(ArgumentMatchers.anyString(), ArgumentMatchers.anyInt());
 
         assertSame(bindingFailure, assertThrows(Throwable.class, () -> operation.accept(callableQuery)));
         assertEquals(true, callableQuery.isClosed);
@@ -135,7 +136,7 @@ class CallableQueryFailureTest extends CallableQueryTestSupport {
         assertSame(conversionFailure, assertThrows(Throwable.class, () -> callableQuery.setLong("p", failingValue)));
         assertEquals(true, callableQuery.isClosed);
         verify(callableStatement).close();
-        verify(callableStatement, never()).setLong(Mockito.anyString(), Mockito.anyLong());
+        verify(callableStatement, never()).setLong(ArgumentMatchers.anyString(), ArgumentMatchers.anyLong());
     }
 
     @Test

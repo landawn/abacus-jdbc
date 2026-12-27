@@ -16,9 +16,6 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import com.landawn.abacus.exception.UncheckedSQLException;
-import com.landawn.abacus.TestBase;
-import com.landawn.abacus.util.stream.Stream;
 import java.sql.CallableStatement;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
@@ -29,15 +26,20 @@ import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
 import java.sql.Types;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.List;
+
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.stubbing.Answer;
+
+import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.util.stream.Stream;
 
 @Tag("2025")
 class CallableQueryResultExtractionTest extends TestBase {

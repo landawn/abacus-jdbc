@@ -227,7 +227,7 @@ public class SqlTransactionTest extends TestBase {
 
             assertEquals(1, context.depth());
             assertTrue(outer.isActive());
-            verify(connection, never()).setTransactionIsolation(Mockito.anyInt());
+            verify(connection, never()).setTransactionIsolation(ArgumentMatchers.anyInt());
             outer.commit();
             verify(connection).commit();
         }

@@ -4918,11 +4918,8 @@ public final class JdbcCodeGenerationUtil {
         for (final String imported : normalizedRequestedImports) {
             final int lastDot = imported.lastIndexOf('.');
 
-            if (!simpleName.equals(imported.substring(lastDot + 1))) {
-                continue;
-            }
-
-            if (ignoreCompetingBuiltInAnnotations && lastDot > 0 && BUILT_IN_ANNOTATION_PACKAGES.contains(imported.substring(0, lastDot))) {
+            if (!simpleName.equals(imported.substring(lastDot + 1))
+                    || (ignoreCompetingBuiltInAnnotations && lastDot > 0 && BUILT_IN_ANNOTATION_PACKAGES.contains(imported.substring(0, lastDot)))) {
                 continue;
             }
 

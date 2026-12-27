@@ -49,6 +49,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentMatchers;
 import org.mockito.InOrder;
 import org.mockito.Mockito;
 
@@ -509,7 +510,7 @@ class NamedQueryTest extends NamedQueryTestSupport {
             assertSame(query, query.setString("a", (BigInteger) null));
             verify(nullBigIntegerStmt).setNull(1, Types.VARCHAR);
             verify(nullBigIntegerStmt).setNull(lastIndex, Types.VARCHAR);
-            verify(nullBigIntegerStmt, never()).setString(Mockito.anyInt(), Mockito.any());
+            verify(nullBigIntegerStmt, never()).setString(ArgumentMatchers.anyInt(), ArgumentMatchers.any());
         }
     }
 
@@ -547,13 +548,13 @@ class NamedQueryTest extends NamedQueryTestSupport {
     void beanWithRepeatedNameReusesTheScratchValueArray() throws Exception {
         final PreparedStatement stmt = newPreparedStatementMock();
         try (NamedQuery query = new NamedQuery(stmt, ParsedSql.parse("SELECT * FROM t WHERE a = :id OR b = :name OR c = :id"))) {
-            query.setParameters((Object) new ScratchItem("x", "y"));
+            query.setParameters(new ScratchItem("x", "y"));
             final Object[] values = (Object[]) readNamedQueryField(query, "repeatedNameValues");
             assertNotNull(values);
             assertNull(values[0], "the scratch array must not retain a bound value");
             assertNull(readNamedQueryField(query, "repeatedNamePresent"), "a bean call borrows no presence flags");
 
-            query.setParameters((Object) new ScratchItem("p", "q"));
+            query.setParameters(new ScratchItem("p", "q"));
             assertSame(values, readNamedQueryField(query, "repeatedNameValues"));
             assertNull(values[0]);
 
@@ -580,12 +581,12 @@ class NamedQueryTest extends NamedQueryTestSupport {
     void beanWithRepeatedNameKeepsTheScratchArrayAfterAFailure() throws Exception {
         final PreparedStatement stmt = newPreparedStatementMock();
         final NamedQuery query = new NamedQuery(stmt, ParsedSql.parse("SELECT * FROM t WHERE a = :id OR b = :name OR c = :id"));
-        query.setParameters((Object) new ScratchItem("x", "y"));
+        query.setParameters(new ScratchItem("x", "y"));
         final Object[] values = (Object[]) readNamedQueryField(query, "repeatedNameValues");
 
         doThrow(new SQLException("bind failed")).when(stmt).setString(2, "q");
 
-        assertThrows(SQLException.class, () -> query.setParameters((Object) new ScratchItem("p", "q")));
+        assertThrows(SQLException.class, () -> query.setParameters(new ScratchItem("p", "q")));
 
         assertSame(values, readNamedQueryField(query, "repeatedNameValues"));
         assertNull(values[0], "the scratch array must not retain a bound value");

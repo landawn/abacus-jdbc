@@ -1388,11 +1388,7 @@ final class TransactionContext {
     void addRollbackAction(final Runnable action) throws IllegalStateException {
         assertOwnerThread();
 
-        if (action == null) {
-            return;
-        }
-
-        if (_springParticipating && JdbcUtil.registerSpringRollbackAction(_ds, action)) {
+        if ((action == null) || (_springParticipating && JdbcUtil.registerSpringRollbackAction(_ds, action))) {
             return;
         }
 

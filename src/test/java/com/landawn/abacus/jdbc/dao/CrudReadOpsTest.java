@@ -1867,7 +1867,7 @@ public class CrudReadOpsTest extends TestBase {
                     throw failure;
                 }
                 throw new AssertionError("Unexpected refresh query parameters: " + params);
-            }).when(dao).list(Mockito.anyCollection(), Mockito.any(Condition.class));
+            }).when(dao).list(ArgumentMatchers.anyCollection(), ArgumentMatchers.any(Condition.class));
 
             final List<DeiRow> rows = List.of(stale("abc"), stale("m1"), stale("m2"), stale("def"));
             assertSame(failure, assertThrows(SQLException.class, () -> dao.batchRefresh(rows, List.of("name"), 2)));
@@ -4103,6 +4103,7 @@ public class CrudReadOpsTest extends TestBase {
             return List.of();
         }
 
+        @Override
         @Handler(impl = ObserveList.class)
         default List<CodeRow> list(final String name, final Condition cond) {
             return List.of();

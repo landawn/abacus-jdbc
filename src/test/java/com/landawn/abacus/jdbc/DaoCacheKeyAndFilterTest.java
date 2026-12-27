@@ -76,6 +76,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.AdditionalAnswers;
 import org.mockito.ArgumentCaptor;
+import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.TestBase;
@@ -825,7 +826,7 @@ class DaoCacheKeyAndFilterTest extends TestBase {
                 } finally {
                     kryo.reset();
                 }
-            }).when(parser).serialize(Mockito.any());
+            }).when(parser).serialize(ArgumentMatchers.any());
             return parser;
         }
 
@@ -1972,12 +1973,12 @@ class DaoCacheKeyAndFilterTest extends TestBase {
 
         @Test
         void json_untypedChildrenKeepTheirOrderAndWrappedEnums() {
-            final var times = new ConcurrentSkipListSet<Timestamp>(Comparator.reverseOrder());
+            final ConcurrentSkipListSet<Timestamp> times = new ConcurrentSkipListSet<>(Comparator.reverseOrder());
             times.addAll(descendingTimes());
             final var map = new ConcurrentSkipListMap<Integer, Timestamp>(Comparator.reverseOrder());
             map.putAll(descendingMap());
             final Object[] values = { times, map, Optional.of(SnapshotDay.MONDAY), u.Nullable.of(null) };
-            when(source.load()).thenReturn((Object) values);
+            when(source.load()).thenReturn(values);
 
             assertSame(values, dao.getJson("nested"));
             times.clear();
@@ -2674,7 +2675,7 @@ class DaoCacheKeyAndFilterTest extends TestBase {
             final java.sql.ResultSet rs = mock(java.sql.ResultSet.class);
             final java.sql.ResultSetMetaData meta = mock(java.sql.ResultSetMetaData.class);
             when(ds.getConnection()).thenReturn(conn);
-            when(conn.prepareStatement(Mockito.anyString())).thenReturn(ps);
+            when(conn.prepareStatement(ArgumentMatchers.anyString())).thenReturn(ps);
             when(ps.getConnection()).thenReturn(conn);
             when(ps.executeQuery()).thenReturn(rs);
             when(rs.getMetaData()).thenReturn(meta);

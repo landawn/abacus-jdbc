@@ -273,8 +273,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
     }
 
     private static boolean hasNullElement(final List<String> list) {
-        for (int i = 0, size = list.size(); i < size; i++) {
-            if (list.get(i) == null) {
+        for (String element : list) {
+            if (element == null) {
                 return true;
             }
         }

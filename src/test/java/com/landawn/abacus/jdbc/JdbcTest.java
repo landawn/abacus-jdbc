@@ -374,9 +374,9 @@ class JdbcTest extends JdbcTestSupport {
     void columnOneSetConstantsStillBindTheFirstParameter() throws SQLException {
         final AbstractQuery query = mock(AbstractQuery.class);
 
-        ((BiParametersSetter) ColumnOne.SET_STRING).accept(query, "Bob");
-        ((BiParametersSetter) ColumnOne.SET_LONG).accept(query, 7L);
-        ((BiParametersSetter) ColumnOne.SET_OBJECT).accept(query, "x");
+        ColumnOne.SET_STRING.accept(query, "Bob");
+        ColumnOne.SET_LONG.accept(query, 7L);
+        ColumnOne.SET_OBJECT.accept(query, "x");
 
         verify(query).setString(1, "Bob");
         verify(query).setLong(1, Long.valueOf(7L));

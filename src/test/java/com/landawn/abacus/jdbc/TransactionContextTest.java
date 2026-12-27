@@ -2876,7 +2876,7 @@ class TransactionContextTest extends TestBase {
             JdbcUtil.executeUpdate(keeper, "CREATE TABLE tx_ctx_fix_row (id BIGINT PRIMARY KEY)");
             final RowDao dao = JdbcUtil.createDao(RowDao.class, ds);
             final DataSourceTransactionManager tm = new DataSourceTransactionManager(ds);
-            tm.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+            tm.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
             SpringTransactionTracker.register(tm);
 
             // Case 1: nested commit executed inside runOutsideTransaction releases mark on suspended participant.

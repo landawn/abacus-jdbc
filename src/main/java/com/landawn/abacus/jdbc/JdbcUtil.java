@@ -121,6 +121,7 @@ import com.landawn.abacus.type.Type;
 import com.landawn.abacus.type.TypeFactory;
 import com.landawn.abacus.util.AsyncExecutor;
 import com.landawn.abacus.util.Beans;
+import com.landawn.abacus.util.BiConsumers;
 import com.landawn.abacus.util.Charsets;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.ContinuableFuture;
@@ -128,7 +129,6 @@ import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.EntityId;
 import com.landawn.abacus.util.ExceptionUtil;
 import com.landawn.abacus.util.Holder;
-import com.landawn.abacus.util.BiConsumers;
 import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.ImmutableList;
 import com.landawn.abacus.util.ImmutableMap;
@@ -14466,7 +14466,9 @@ public final class JdbcUtil {
         } else if (value instanceof final Collection<?> items) {
             final Consumer<Object> visit = shape == ResultShape.CELLS ? visitCell : visitRow;
             if (items instanceof final List<?> list) {
-                for (int i = 0, size = list.size(); i < size; i++) {
+                // The iterator may have failed. Read each index independently so one bad item cannot hide later handles.
+                final int size = list.size();
+                for (int i = 0; i < size; i++) {
                     try {
                         visit.accept(list.get(i));
                     } catch (final Throwable failure) { // NOSONAR - try the remaining indexes

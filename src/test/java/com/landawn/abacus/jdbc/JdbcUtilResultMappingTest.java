@@ -97,8 +97,6 @@ import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.jdbc.Jdbc.BiRowMapper;
 import com.landawn.abacus.jdbc.Jdbc.ResultExtractor;
 import com.landawn.abacus.jdbc.Jdbc.RowFilter;
-import com.landawn.abacus.util.Dataset;
-import com.landawn.abacus.util.stream.Stream;
 import com.landawn.abacus.jdbc.dao.CrudDao;
 import com.landawn.abacus.jdbc.dao.Dao;
 import com.landawn.abacus.parser.ParserUtil;
@@ -2493,7 +2491,7 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
 
         final BiRowMapper<Long> extractorA = (rs, labels) -> 1L;
         final BiRowMapper<Long> extractorB = replaceExtractor ? (rs, labels) -> 2L : extractorA;
-        final var builderResult = new java.util.concurrent.atomic.AtomicReference<Object>();
+        final var builderResult = new java.util.concurrent.atomic.AtomicReference<>();
         final java.util.concurrent.CountDownLatch builderPaused = new java.util.concurrent.CountDownLatch(1);
         final java.util.concurrent.CountDownLatch releaseBuilder = new java.util.concurrent.CountDownLatch(1);
         final java.util.concurrent.CountDownLatch setterDone = new java.util.concurrent.CountDownLatch(1);

@@ -22,7 +22,7 @@ import com.landawn.abacus.query.condition.Condition;
 /**
  * Unchecked-exception delete capability: the {@link DeleteOps} operations re-declared to throw
  * {@link UncheckedSQLException}.
- * 
+ *
  * @param <T> the entity type managed by this DAO
  * @param <TD> the self-referencing DAO type
  * @see DeleteOps

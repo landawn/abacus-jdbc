@@ -230,7 +230,7 @@ public class UncheckedDaoTest extends TestBase {
             ACQUISITION_MODE.set(1);
             final UncheckedSQLException translated = assertThrows(UncheckedSQLException.class, () -> preparation.create.apply(dao));
             assertInstanceOf(SQLException.class, translated.getCause());
-            assertEquals("08001", ((SQLException) translated.getCause()).getSQLState());
+            assertEquals("08001", translated.getCause().getSQLState());
 
             ACQUISITION_MODE.set(2);
             assertInstanceOf(IllegalStateException.class, assertThrows(CannotGetJdbcConnectionException.class, () -> preparation.create.apply(dao)).getCause());

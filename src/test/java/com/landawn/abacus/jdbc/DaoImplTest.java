@@ -4188,7 +4188,7 @@ public class DaoImplTest extends TestBase {
             final var insert = mock(PreparedStatement.class);
             when(independent.getMetaData()).thenReturn(database);
             when(independent.getAutoCommit()).thenReturn(true);
-            when(independent.prepareStatement(Mockito.anyString())).thenReturn(insert);
+            when(independent.prepareStatement(ArgumentMatchers.anyString())).thenReturn(insert);
             when(insert.getConnection()).thenReturn(independent);
             when(insert.executeUpdate()).thenReturn(1);
             when(source.getConnection()).thenReturn(connection, independent);
@@ -6358,11 +6358,12 @@ public class DaoImplTest extends TestBase {
             final AtomicInteger cleanups = new AtomicInteger();
 
             try (MockedStatic<JdbcUtil> jdbcUtil = Mockito.mockStatic(JdbcUtil.class, Mockito.CALLS_REAL_METHODS)) {
-                jdbcUtil.when(() -> JdbcUtil.rollbackAfterTransactionCommand(Mockito.any(SqlTransaction.class), Mockito.isNull())).thenAnswer(inv -> {
-                    inv.callRealMethod();
-                    cleanups.incrementAndGet();
-                    throw new IllegalStateException("cleanup failure");
-                });
+                jdbcUtil.when(() -> JdbcUtil.rollbackAfterTransactionCommand(ArgumentMatchers.any(SqlTransaction.class), ArgumentMatchers.isNull()))
+                        .thenAnswer(inv -> {
+                            inv.callRealMethod();
+                            cleanups.incrementAndGet();
+                            throw new IllegalStateException("cleanup failure");
+                        });
 
                 for (final boolean isArmed : new boolean[] { false, true }) {
                     armed.set(isArmed);
@@ -10526,6 +10527,7 @@ public class DaoImplTest extends TestBase {
         @Query("SELECT 1")
         int sqlMapper(int x) throws SQLException;
 
+        @Override
         @Query("SELECT 'tbl'")
         String targetTableName();
     }

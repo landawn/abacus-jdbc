@@ -78,8 +78,8 @@ import com.landawn.abacus.query.condition.Criteria;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.NamingPolicy;
 import com.landawn.abacus.util.Throwables;
-import com.landawn.abacus.util.stream.Stream;
 import com.landawn.abacus.util.u.Optional;
+import com.landawn.abacus.util.stream.Stream;
 
 /**
  * End-to-end integration coverage for the dynamically generated join-entity helper bodies

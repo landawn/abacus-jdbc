@@ -677,7 +677,7 @@ class DaoImplReadOperationsTest extends DaoImplReadOperationsTestSupport {
         when(rs.getMetaData()).thenReturn(rsmd);
         when(rsmd.getColumnCount()).thenReturn(1);
         when(rs.next()).thenReturn(true, false);
-        when(rs.getLong(1)).thenReturn((long) Integer.MAX_VALUE + 1L);
+        when(rs.getLong(1)).thenReturn(Integer.MAX_VALUE + 1L);
 
         final FetchCheckedUserDao dao = JdbcUtil.createDao(FetchCheckedUserDao.class, ds);
         assertThrows(ArithmeticException.class, () -> dao.count(Filters.alwaysTrue()));

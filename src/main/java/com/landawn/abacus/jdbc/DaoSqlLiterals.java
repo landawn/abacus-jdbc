@@ -332,10 +332,7 @@ final class DaoSqlLiterals {
                 && (quote == 2 || !Character.isJavaIdentifierPart(sql.codePointBefore(quote - 2)));
         // As for H2, re-render the U& of a column to match the builder's naming policy.
         final int prefixStart = unicode ? (column ? quote - 2 : quote) : plainStringStart(sql, quote);
-        if (prefixStart < 0) {
-            return null; // an escape string or another prefix, such as B or X
-        }
-        if (!unicode && prefixStart < quote && style == SqlCommentStyle.COCKROACHDB) {
+        if ((prefixStart < 0) || (!unicode && prefixStart < quote && style == SqlCommentStyle.COCKROACHDB)) {
             // CockroachDB documents no N'...' strings. Leave one to the database rather than
             // guess its type. The named parser can then still hide a later binding in it.
             return null;

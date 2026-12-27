@@ -62,6 +62,7 @@ import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.orm.jpa.EntityManagerFactoryInfo;
 import org.springframework.orm.jpa.EntityManagerHolder;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.AbstractPlatformTransactionManager;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -644,7 +645,7 @@ class JdbcUtilSpringResourceTest {
         try (Connection keeper = target.getConnection()) {
             // Case 1: synchronization disabled -> target bound, direct resource is null.
             final DataSourceTransactionManager manager = SpringTestTransactions.manager(target);
-            manager.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+            manager.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
             final TransactionTemplate inner = new TransactionTemplate(manager);
             inner.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
 
@@ -1241,7 +1242,7 @@ class JdbcUtilSpringResourceTest {
         @CsvSource({ "true,1", "false,1", "true,2", "false,2" })
         void closingThroughAProxyWithoutSynchronizationPreservesTheSuspendedConnection(final boolean requiresNew, final int proxies) throws SQLException {
             final DataSourceTransactionManager manager = new DataSourceTransactionManager(dataSource);
-            manager.setTransactionSynchronization(DataSourceTransactionManager.SYNCHRONIZATION_NEVER);
+            manager.setTransactionSynchronization(AbstractPlatformTransactionManager.SYNCHRONIZATION_NEVER);
             final TransactionTemplate inner = new TransactionTemplate(manager);
             inner.setPropagationBehavior(requiresNew ? TransactionDefinition.PROPAGATION_REQUIRES_NEW : TransactionDefinition.PROPAGATION_NOT_SUPPORTED);
             final TransactionAwareDataSourceProxy proxy = new TransactionAwareDataSourceProxy(dataSource);
