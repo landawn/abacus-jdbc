@@ -142,6 +142,9 @@ public final class JoinDelivery implements AutoCloseable {
         if (!(parents instanceof final List<?> list)) {
             return false;
         }
+        if (!list.isEmpty() && list.getFirst() == parent) {
+            return true; // Most loaders pass the same owners on.
+        }
         if (parentSet == null) {
             parentSet = new IdentityHashMap<>(list.size());
             for (final Object row : list) {
@@ -159,30 +162,113 @@ public final class JoinDelivery implements AutoCloseable {
             return;
         }
         final JoinDelivery enclosing = LOADING.get();
-        if (enclosing != null && enclosing.ownsParent(JoinInfo.ownerEntity(owners.getFirst()))) {
+        final boolean shared = enclosing != null && enclosing.ownsParent(JoinInfo.ownerEntity(owners.getFirst()));
+        if (shared && enclosing.delivery != Delivery.IN_PLACE) {
             enclosing.mapChildren(join.referencedBeanInfo, loader);
             return;
         }
         @SuppressWarnings("resource")
-        final JoinDelivery direct = new JoinDelivery(Delivery.IN_PLACE);
-        final AutoCloseable cleanup = () -> direct.finishExisting(join, owners);
+        final JoinDelivery load = shared ? enclosing : new JoinDelivery(Delivery.IN_PLACE);
+        final AutoCloseable cleanup = () -> {
+            load.keepOwnerHandles(join, owners);
+            if (!shared) {
+                load.finish(false);
+            }
+        };
         JdbcFailures.useAndClose(cleanup, ignored -> {
-            direct.mapChildren(join.referencedBeanInfo, loader);
+            load.mapChildren(join.referencedBeanInfo, loader);
             return null;
         });
     }
 
-    private void finishExisting(final JoinInfo join, final List<?> owners) {
-        // Only inspect direct parent properties if a mapped child handle might be discarded.
+    // Keep a mapped child handle that an owner already holds in a direct property of its own.
+    private void keepOwnerHandles(final JoinInfo join, final List<?> owners) {
+        // Only inspect those properties if a mapped child handle might be discarded.
         if (handles == null || !handles.containsValue(State.PENDING)) {
             return;
         }
         try {
             join.visitOwnerHandles(owners, handle -> handles.replace(handle, State.BORROWED));
         } catch (final RuntimeException unreadable) { // NOSONAR - ownership cannot be established safely
-            return;
+            handles.replaceAll((handle, state) -> State.BORROWED);
         }
-        finish(false);
+    }
+
+    /**
+     * Runs an explicit load of one or more associations into existing parents. All of them share one decision about
+     * the child handles they read: a handle left over by one association can be attached by another, and must then
+     * stay open. The leftovers are released after {@code loader} returns or fails.
+     *
+     * @param parents the parent, or the non-empty list of parents
+     * @param loader loads the associations, each within {@link SharedLoad#run(Throwables.Runnable)}. It must not
+     *        return before every action it started has finished.
+     * @throws SQLException if loading an association or releasing a handle fails
+     */
+    public static void loadExisting(final Object parents, final Throwables.Consumer<? super SharedLoad, SQLException> loader) throws SQLException {
+        JdbcFailures.useAndClose(new SharedLoad(parents), load -> {
+            loader.accept(load);
+            return null;
+        });
+    }
+
+    /**
+     * The child handles of one explicit load. Its associations can load on several threads. Each thread tracks its own
+     * reads and adds the outcome here when it is done.
+     */
+    @Internal
+    public static final class SharedLoad implements AutoCloseable {
+        private final Object parents;
+        private final JoinDelivery total = new JoinDelivery(Delivery.IN_PLACE);
+        private boolean closed;
+
+        private SharedLoad(final Object parents) {
+            this.parents = parents;
+        }
+
+        /**
+         * Loads associations of the shared parents on the current thread.
+         *
+         * @param action the load
+         * @throws SQLException if the load fails
+         */
+        public void run(final Throwables.Runnable<SQLException> action) throws SQLException {
+            final JoinDelivery enclosing = LOADING.get();
+            if (enclosing != null && enclosing.ownsParent(parents instanceof final List<?> list ? list.getFirst() : parents)) {
+                action.run(); // A joined read, or an outer explicit load, already decides for these parents.
+                return;
+            }
+            @SuppressWarnings("resource")
+            final JoinDelivery part = new JoinDelivery(Delivery.IN_PLACE);
+            final AutoCloseable merge = () -> add(part);
+            JdbcFailures.useAndClose(merge, ignored -> {
+                part.load(parents, null, none -> action.run());
+                return null;
+            });
+        }
+
+        private synchronized void add(final JoinDelivery part) {
+            if (part.handles == null) {
+                return;
+            }
+            if (closed) {
+                part.finish(false);
+                return;
+            }
+            part.handles.forEach((handle, state) -> {
+                if (state == State.PENDING) {
+                    total.identities().putIfAbsent(handle, state);
+                } else {
+                    total.identities().put(handle, state);
+                }
+            });
+        }
+
+        /** Releases the child handles that no association has attached. */
+        @Override
+        public synchronized void close() {
+            closed = true;
+            total.finish(false);
+        }
     }
 
     private void mapChildren(final BeanInfo bean, final Throwables.Consumer<BatchProjection, SQLException> loader) throws SQLException {

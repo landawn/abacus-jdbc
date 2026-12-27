@@ -9164,7 +9164,14 @@ public final class JdbcUtil {
      */
     static <R> R extractAndCloseResultSet(final ResultSet rs, final ResultExtractor<? extends R> resultExtractor)
             throws SQLException, UnsupportedOperationException {
-        return extractAndCloseResultSet(rs, resultExtractor, JdbcUtil::closeExtractedResultSet, NOT_CANCELLED, false);
+        return extractAndCloseResultSet(rs, resultExtractor, (ResultCapture) null);
+    }
+
+    static <R> R extractAndCloseResultSet(final ResultSet rs, final ResultExtractor<? extends R> resultExtractor, final ResultCapture beans)
+            throws SQLException {
+        try (var scope = HandleProtection.collectBeans(beans, resultExtractor)) {
+            return extractAndCloseResultSet(rs, resultExtractor, JdbcUtil::closeExtractedResultSet, NOT_CANCELLED, false);
+        }
     }
 
     static <R> R readAndCloseList(final ResultSet rs, final Jdbc.ListReader<? extends R> reader, final BooleanSupplier cancelled, final boolean skip)
@@ -9173,8 +9180,10 @@ public final class JdbcUtil {
     }
 
     /** Single-result queries report even ordinary buffered cursor close failures. */
-    static <R> R readAndCloseFirstResult(final ResultSet rs, final ResultExtractor<? extends R> extractor) throws SQLException {
-        return extractAndCloseResultSet(rs, extractor, JdbcUtil::closeResultSetAfterRead, NOT_CANCELLED, false);
+    static <R> R readAndCloseFirstResult(final ResultSet rs, final ResultExtractor<? extends R> extractor, final ResultCapture beans) throws SQLException {
+        try (var scope = HandleProtection.collectBeans(beans, extractor)) {
+            return extractAndCloseResultSet(rs, extractor, JdbcUtil::closeResultSetAfterRead, NOT_CANCELLED, false);
+        }
     }
 
     static boolean ownsQueryResult(final BiResultExtractor<?> extractor) {
@@ -11276,6 +11285,7 @@ public final class JdbcUtil {
         private WeakIdentityConcurrentMap<Boolean> handles;
         private HandleProtection previous;
         private ResultCapture capture;
+        private IdentityHashMap<Object, Boolean> pendingBeans;
 
         static WeakIdentityConcurrentMap<Boolean> remember(WeakIdentityConcurrentMap<Boolean> handles, final Object value) {
             if (isResultHandle(value)) {
@@ -11310,9 +11320,29 @@ public final class JdbcUtil {
             CURRENT.set(this);
         }
 
+        // Hands the query's receiver to its own bean collector only. A custom extractor may run
+        // another built-in collector, whose completed rows belong to that extractor.
+        static HandleProtection collectBeans(final ResultCapture beans, final Object extractor) {
+            if (beans == null) {
+                return null;
+            }
+            final HandleProtection scope = new HandleProtection();
+            if (Jdbc.collectsBeans(extractor)) {
+                scope.capture = beans;
+            } else if (beans.beanHandles != null && extractor instanceof final BiResultExtractor<?> reader && ownsQueryResult(reader)) {
+                // A later scalar/row collector cleans up its own partial result on failure.
+                // Leave aliases of earlier beans for the tuple's combined cleanup instead.
+                scope.pendingBeans = beans.beanHandles;
+            } else {
+                return null;
+            }
+            scope.activate(null);
+            return scope;
+        }
+
         static boolean contains(final Object handle) {
             for (HandleProtection scope = CURRENT.get(); scope != null; scope = scope.previous) {
-                if (scope.handles != null && scope.handles.get(handle) != null) {
+                if ((scope.handles != null && scope.handles.get(handle) != null) || (scope.pendingBeans != null && scope.pendingBeans.containsKey(handle))) {
                     return true;
                 }
             }
@@ -11321,7 +11351,7 @@ public final class JdbcUtil {
 
         @Override
         public void close() {
-            if (handles != null || capture != null) {
+            if (handles != null || capture != null || pendingBeans != null) {
                 if (previous == null) {
                     CURRENT.remove();
                 } else {
@@ -11331,36 +11361,162 @@ public final class JdbcUtil {
         }
     }
 
-    // Collect handles while buffering a multi-result stream. Keep them out of the protection
+    // Collect handles while buffering a multi-result stream or reading beans. Keep them out of the protection
     // scope until the cursor closes successfully, so a failed read or close still releases them.
     static final class ResultCapture {
+        private static final Class<?>[] NO_COLUMNS = new Class<?>[0];
         private Class<?>[] scalarTypes;
         private IdentityHashMap<Object, Boolean> candidates;
         private IdentityHashMap<Object, Boolean> beanHandles;
+        private WeakIdentityConcurrentMap<Boolean> recipient;
+        private IdentityHashMap<WeakIdentityConcurrentMap<Boolean>, List<Object>> recipients;
+        private boolean tuple;
+        private boolean standalone;
         private Object row;
         private Object result;
         private Object cleanedResult;
         private IdentityHashMap<Object, Boolean> displaced;
         private final boolean skip;
+        // An eager read returns or fails before its caller goes on. A stream can lose the result long after it was read.
+        final boolean eager;
+        private boolean collectingBeans;
 
         private ResultCapture(final boolean skip) {
             this.skip = skip;
+            eager = false;
         }
 
-        static BatchProjection beginBeans(final ResultSet rs) {
+        private ResultCapture(final Class<?>[] scalarTypes) {
+            skip = false;
+            eager = true;
+            this.scalarTypes = scalarTypes; // already claimed, so a collector run by a filter does not report its cells here
+        }
+
+        static ResultCapture eager() {
+            return new ResultCapture(NO_COLUMNS);
+        }
+
+        /** Returns a receiver for a query that collects beans with any of these extractors, or {@code null} if none does. */
+        static ResultCapture forBeans(final Object... extractors) {
+            for (final Object extractor : extractors) {
+                if (Jdbc.collectsBeans(extractor)) {
+                    final ResultCapture capture = eager();
+                    capture.tuple = extractors.length > 1;
+                    return capture;
+                }
+            }
+            return null;
+        }
+
+        /**
+         * Returns the receiver of the read in progress, or a new one if this collector runs on its own: applied directly
+         * to a cursor, or by a filter of the read in progress.
+         */
+        static ResultCapture claimBeans() {
             final HandleProtection scope = HandleProtection.CURRENT.get();
-            return scope == null || scope.capture == null || scope.capture.skip ? null : BatchProjection.captureHandles(rs, scope.capture);
+            ResultCapture capture = scope == null ? null : scope.capture;
+            if (capture == null || capture.skip || capture.collectingBeans || !capture.eager && capture.scalarTypes != null) {
+                capture = eager();
+                capture.standalone = true;
+            }
+            capture.collectingBeans = true;
+            return capture;
         }
 
-        void beanHandle(final Object handle, final boolean owned) {
+        void beansCollected() {
+            collectingBeans = false;
+            if (standalone) {
+                deliverBeans();
+            }
+        }
+
+        // A tuple may contain the same locator in a bean and an ordinary result. Its outer
+        // cleanup needs both sets of identities, including the ones lent by custom getters.
+        void beansFailed(final Throwable failure) {
+            if (eager && !tuple) {
+                releaseBeans(failure);
+            }
+        }
+
+        /** Maps one bean of a single-row read. */
+        <T> T readBean(final ResultSet rs, final Throwables.Supplier<? extends T, SQLException> mapper) throws SQLException {
+            try (var projection = BatchProjection.captureHandles(rs, this)) {
+                projection.expectBean();
+                return mapper.get();
+            }
+        }
+
+        /** Releases what an eager read has captured so far. Repeated calls have no effect. */
+        void releaseBeans(final Throwable failure) {
+            try {
+                discardBeans(failure);
+            } finally {
+                beanHandles = null;
+            }
+        }
+
+        private void protectBeans(final ResultCleanup cleanup) {
+            if (beanHandles != null) {
+                beanHandles.forEach((handle, owned) -> {
+                    if (!owned) {
+                        cleanup.borrowHandle(handle);
+                    }
+                });
+            }
+        }
+
+        private void releaseBeans(final ResultCleanup cleanup) {
+            final IdentityHashMap<Object, Boolean> captured = beanHandles;
+            beanHandles = null;
+            if (captured != null) {
+                captured.forEach((handle, owned) -> {
+                    if (!owned) {
+                        return;
+                    }
+                    if (isResultHandle(handle)) {
+                        cleanup.releaseHandle(handle);
+                    } else {
+                        cleanup.free(handle); // a stream the mapper opened on a LOB
+                    }
+                });
+            }
+        }
+
+        void beanHandle(final Object handle, final boolean owned, final WeakIdentityConcurrentMap<Boolean> mapper) {
             if (beanHandles == null) {
                 beanHandles = new IdentityHashMap<>(2);
+            }
+            // Most reads use one mapper. Only split the pending deliveries if a later
+            // result uses a different mapper, so neither mapper remembers the other's rows.
+            if (mapper != null) {
+                if (recipient == null) {
+                    recipient = mapper;
+                } else if (recipient != mapper && recipients == null) {
+                    recipients = new IdentityHashMap<>(2);
+                    recipients.put(recipient, new ArrayList<>(beanHandles.keySet()));
+                }
+                if (recipients != null) {
+                    recipients.computeIfAbsent(mapper, ignored -> new ArrayList<>()).add(handle);
+                }
             }
             // An owned getter and a custom getter may expose the same locator. A loan wins in either order.
             if (owned) {
                 beanHandles.putIfAbsent(handle, Boolean.TRUE);
             } else {
                 beanHandles.put(handle, Boolean.FALSE);
+            }
+        }
+
+        // A completed row still belongs to the read until the uniqueness check, remaining
+        // result sets and all required closes succeed. Only then publish weak identities.
+        void deliverBeans() {
+            if (beanHandles == null || recipient == null) {
+                return;
+            }
+            if (recipients == null) {
+                beanHandles.keySet().forEach(handle -> recipient.put(handle, Boolean.TRUE));
+            } else {
+                recipients.forEach((mapper, values) -> values.forEach(handle -> mapper.put(handle, Boolean.TRUE)));
             }
         }
 
@@ -11495,6 +11651,8 @@ public final class JdbcUtil {
                 if (capture.beanHandles != null) {
                     if (skip) {
                         capture.discardBeans(null);
+                    } else {
+                        capture.deliverBeans();
                     }
                     for (final Object handle : capture.beanHandles.keySet()) {
                         seen = HandleProtection.remember(seen, handle);
@@ -14137,11 +14295,11 @@ public final class JdbcUtil {
     // with the result rows, because an OUT value and a row can share one JDBC handle.
     static OutParamResult readOutParameters(final CallableStatement stmt, final List<OutParam> outParams, final Map<Object, Object> outParamValues)
             throws SQLException {
-        return readOutParameters(stmt, outParams, outParamValues, null, ResultShape.OTHER);
+        return readOutParameters(stmt, outParams, outParamValues, null, ResultShape.OTHER, null);
     }
 
     static OutParamResult readOutParameters(final CallableStatement stmt, final List<OutParam> outParams, final Map<Object, Object> outParamValues,
-            final Object priorResults, final ResultShape shape) throws SQLException {
+            final Object priorResults, final ResultShape shape, final ResultCapture beans) throws SQLException {
         if (N.isEmpty(outParams)) {
             return new OutParamResult(N.emptyList(), N.emptyMap());
         }
@@ -14189,6 +14347,9 @@ public final class JdbcUtil {
                 cleanup.protectResult(priorResults, shape);
                 cleanup.visitResult(priorResults, shape, cleanup::retainIfDiscarded);
             }
+            if (beans != null && beans.beanHandles != null) {
+                beans.beanHandles.keySet().forEach(cleanup::retainIfDiscarded);
+            }
             cleanup.freeMarked(false);
             cleanup.rethrowIfChanged(null);
         }
@@ -14206,12 +14367,20 @@ public final class JdbcUtil {
 
     /** Inspect only the containers built by the query. A custom extractor can return caller-owned data. */
     static void releaseUndeliveredOutputs(final Collection<?> values, final Throwable failure, final Object result, final ResultShape shape) {
+        releaseUndeliveredOutputs(values, failure, result, shape, null);
+    }
+
+    static void releaseUndeliveredOutputs(final Collection<?> values, final Throwable failure, final Object result, final ResultShape shape,
+            final ResultCapture beans) {
         // A failed free must not strand other handles, even if a later failure is a VM error.
         final ResultCleanup cleanup = new ResultCleanup(failure);
         // The row holds borrowed identities in addition to its owned values. Register them before releasing any
         // OUT value: a custom row getter can return the same JDBC handle as an OUT parameter.
         if (result != null && shape != ResultShape.OTHER) {
             cleanup.protectResult(result, shape);
+        }
+        if (beans != null) {
+            beans.protectBeans(cleanup);
         }
         for (final Object value : values) {
             // Direct OUT values may be vendor objects. Only traverse materialized cursor outputs.
@@ -14226,6 +14395,9 @@ public final class JdbcUtil {
 
         if (result != null && shape != ResultShape.OTHER) {
             cleanup.releaseProtectedResult(result, shape);
+        }
+        if (beans != null) {
+            beans.releaseBeans(cleanup);
         }
         cleanup.rethrowIfChanged(failure);
     }

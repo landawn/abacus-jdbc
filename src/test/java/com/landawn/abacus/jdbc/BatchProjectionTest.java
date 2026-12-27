@@ -1218,7 +1218,7 @@ public class BatchProjectionTest extends TestBase {
             assertNotNull(inner);
             final BatchProjection.Row incomplete = BatchProjection.beginRow(longDocBean, new PropInfo[] { longDocContent }, null);
             incomplete.read(0, discarded);
-            incomplete.abort();
+            incomplete.abort(null);
             inner.finish(new SQLException("failed to read the next column"));
             inner.finish(null);
             assertNull(BatchProjection.beginCollection(parent));
@@ -1248,8 +1248,8 @@ public class BatchProjectionTest extends TestBase {
             row.handle(longDocContent, borrowed, false);
             row.handle(longDocContent, transferred, true);
             row.untrack(transferred);
-            row.abort();
-            row.abort();
+            row.abort(null);
+            row.abort(null);
             verify(owned, never()).free();
         }
 
@@ -1819,7 +1819,7 @@ public class BatchProjectionTest extends TestBase {
             // Optional<Blob> holder property: Jdbc.isHolderClass(Optional.class) is true -> unwraps and tracks handle.
             final Optional<Blob> wrapped = Optional.of(blob2);
             assertSame(wrapped, row.read(1, wrapped));
-            row.abort();
+            row.abort(null);
         }
         verify(blob2, times(1)).free();
     }

@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -33,6 +34,12 @@ import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -77,6 +84,7 @@ class JoinedReadDeliveryTest extends DaoImplAnnotatedQueryTestSupport {
     @lombok.Data
     public static class Note {
         private long folderId;
+        private Blob content;
     }
 
     public interface Folders extends ReadOnlyCrudDao<Folder, Long, Folders>, ReadOnlyCrudJoinEntityHelper<Folder, Long, Folders> {
@@ -159,6 +167,108 @@ class JoinedReadDeliveryTest extends DaoImplAnnotatedQueryTestSupport {
         assertTrue(second.getEntries().isEmpty());
         verify(assigned, never()).free();
         verify(borrowed, never()).free();
+        verify(unmatched).free();
+    }
+
+    /** Loads both associations, entries first. */
+    private static void loadBoth(final Folders dao, final String method, final Folder parent) throws SQLException {
+        final List<String> names = List.of("entries", "notes");
+        final List<Folder> parents = List.of(parent, folder(2));
+        final Executor direct = Runnable::run;
+        switch (method) {
+            case "single" -> dao.loadJoinEntities(parent, names);
+            case "batch" -> dao.loadJoinEntities(parents, names);
+            case "all" -> dao.loadAllJoinEntities(parent);
+            case "allBatch" -> dao.loadAllJoinEntities(parents);
+            case "ifAbsent" -> dao.loadJoinEntitiesIfAbsent(parent, names);
+            case "ifAbsentBatch" -> dao.loadJoinEntitiesIfAbsent(parents, names);
+            case "executor" -> dao.loadJoinEntities(parent, names, direct);
+            case "executorBatch" -> dao.loadJoinEntities(parents, names, direct);
+            case "executorIfAbsent" -> dao.loadJoinEntitiesIfAbsent(parent, names, direct);
+            case "executorIfAbsentBatch" -> dao.loadJoinEntitiesIfAbsent(parents, names, direct);
+            default -> throw new IllegalArgumentException(method);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "single", "batch", "all", "allBatch", "ifAbsent", "ifAbsentBatch", "executor", "executorBatch", "executorIfAbsent",
+            "executorIfAbsentBatch" })
+    void aHandleAttachedByOneAssociationSurvivesTheOthers(final String method) throws SQLException {
+        final Folders dao = create(Folders.class);
+        // Attached first and echoed for an unmatched row afterwards, then the other way round.
+        for (final boolean attachedFirst : new boolean[] { true, false }) {
+            final Folder parent = folder(1);
+            final Blob shared = mock(Blob.class);
+            final Blob unmatched = mock(Blob.class);
+            final ResultSet matching = children(shared, unmatched);
+            final ResultSet stray = children(shared, unmatched);
+            when(matching.getLong(1)).thenReturn(1L, 9L);
+            when(stray.getLong(1)).thenReturn(8L, 9L);
+            when(statement.executeQuery()).thenReturn(attachedFirst ? matching : stray, attachedFirst ? stray : matching);
+
+            loadBoth(dao, method, parent);
+
+            assertSame(shared, attachedFirst ? parent.getEntries().getFirst().getContent() : parent.getNotes().getFirst().getContent());
+            verify(shared, never()).free();
+            // The query for a single parent selects its children, so every row is attached.
+            verify(unmatched, times(method.toLowerCase(Locale.ROOT).endsWith("batch") ? 1 : 0)).free();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "single", "batch", "all", "ifAbsent", "executor", "executorBatch" })
+    void aFailedLaterAssociationKeepsAttachedHandlesAndReleasesTheRest(final String method) throws SQLException {
+        final Folders dao = create(Folders.class);
+        final Folder parent = folder(1);
+        final Blob shared = mock(Blob.class);
+        final Blob unmatched = mock(Blob.class);
+        final Blob pending = mock(Blob.class);
+        final ResultSet entries = children(shared, unmatched);
+        final ResultSet notes = children(shared, pending);
+        final SQLException failure = new SQLException("notes");
+        when(entries.getLong(1)).thenReturn(1L, 9L);
+        when(notes.next()).thenReturn(true, true).thenThrow(failure);
+        when(statement.executeQuery()).thenReturn(entries, notes);
+
+        assertSame(failure, assertThrows(SQLException.class, () -> loadBoth(dao, method, parent)));
+
+        assertSame(shared, parent.getEntries().getFirst().getContent());
+        verify(shared, never()).free();
+        verify(unmatched, times(method.toLowerCase(Locale.ROOT).endsWith("batch") ? 1 : 0)).free();
+        verify(pending).free();
+    }
+
+    @Test
+    void parallelAssociationsWaitForEachOther() throws Exception {
+        final Folder parent = folder(1);
+        final Blob shared = mock(Blob.class);
+        final Blob unmatched = mock(Blob.class);
+        final Folders dao = create(Folders.class);
+        final ResultSet matching = children(shared, null);
+        final ResultSet stray = children(shared, unmatched);
+        when(stray.getLong(1)).thenReturn(8L, 9L);
+        final CountDownLatch strayRead = new CountDownLatch(1);
+        final AtomicInteger order = new AtomicInteger();
+        when(statement.executeQuery()).thenAnswer(ignored -> order.getAndIncrement() == 0 ? stray : matching);
+        // The association that attaches the shared handle goes on only after the other one has read its rows.
+        when(stray.next()).thenReturn(true, true).thenAnswer(ignored -> {
+            strayRead.countDown();
+            return false;
+        });
+        when(matching.next()).thenAnswer(ignored -> {
+            assertTrue(strayRead.await(10, TimeUnit.SECONDS));
+            verify(shared, never()).free();
+            verify(unmatched, never()).free();
+            return true;
+        }).thenReturn(false);
+
+        try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+            dao.loadJoinEntities(List.of(parent, folder(2)), List.of("entries", "notes"), executor);
+        }
+
+        final Blob attached = parent.getEntries().isEmpty() ? parent.getNotes().getFirst().getContent() : parent.getEntries().getFirst().getContent();
+        assertSame(shared, attached);
+        verify(shared, never()).free();
         verify(unmatched).free();
     }
 

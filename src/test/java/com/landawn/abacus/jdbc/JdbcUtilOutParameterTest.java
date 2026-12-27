@@ -255,7 +255,7 @@ class JdbcUtilOutParameterTest extends JdbcUtilTestSupport {
 
         final List<OutParam> params = List.of(OutParam.of(1, Types.SQLXML));
         final OutParamResult result = JdbcUtil.readOutParameters(mockCallableStatement, params, JdbcUtil.newOutParameterMap(params), prior,
-                Jdbc.ResultShape.ROWS);
+                Jdbc.ResultShape.ROWS, null);
         assertNull(result.getOutParamValue(1));
         verify(borrowed, never()).free();
     }

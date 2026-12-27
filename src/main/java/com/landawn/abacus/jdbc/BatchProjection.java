@@ -50,7 +50,7 @@ import com.landawn.abacus.util.Tuple.Tuple2;
 
 /**
  * Tracks mapped IDs, JDBC handles and LOB streams for one read during {@code batchGet},
- * {@code refresh}, {@code batchRefresh}, a joined read or a buffered bean-list result.
+ * {@code refresh}, {@code batchRefresh}, a joined read or a built-in bean read.
  * An override or handler can omit a key, restore its input arguments or redact IDs before returning.
  * Only the mapper knows which values came from direct ID columns.
  */
@@ -71,6 +71,7 @@ public final class BatchProjection implements AutoCloseable {
     private final ResultSet captureCursor;
     private final JdbcUtil.ResultCapture resultCapture;
     private boolean awaitingBean;
+    private boolean deferToEnclosing;
     private ReadScope activeRead;
     private List<Handle> directRows;
     // A nested read may stream many unrelated rows of the same type. Keep only weak identities so
@@ -114,7 +115,7 @@ public final class BatchProjection implements AutoCloseable {
     }
 
     // A filter or setter may map a separate bean on this same cursor. Only the mapper
-    // invoked for the accepted list element transfers its handles to the iterator.
+    // invoked for the accepted element hands its handles to this read.
     void expectBean() {
         awaitingBean = true;
     }
@@ -624,10 +625,18 @@ public final class BatchProjection implements AutoCloseable {
     }
 
     static Row beginRow(final BeanInfo bean, final PropInfo[] properties, final String[] nestedPaths) {
-        return beginRow(bean, properties, nestedPaths, null);
+        return beginRow(bean, properties, nestedPaths, null, null);
     }
 
-    static Row beginRow(final BeanInfo bean, final PropInfo[] properties, final String[] nestedPaths, final ResultSet cursor) {
+    /**
+     * Starts tracking one bean row.
+     *
+     * @param delivered the weak identities of handles this mapper has already delivered, or
+     *        {@code null} if its layout reads no handle
+     * @return the row's tracker, or {@code null} if nothing needs tracking
+     */
+    static Row beginRow(final BeanInfo bean, final PropInfo[] properties, final String[] nestedPaths, final ResultSet cursor,
+            final WeakIdentityConcurrentMap<Boolean> delivered) {
         for (BatchProjection scope = CURRENT.get(); scope != null; scope = scope.previous) {
             if (scope.resultCapture != null) {
                 if (!scope.awaitingBean || scope.captureCursor != cursor) {
@@ -637,6 +646,12 @@ public final class BatchProjection implements AutoCloseable {
                 if (scope.bean == null) {
                     scope.bean = bean;
                     scope.ids = scope.enclosingIds(bean, NO_IDS);
+                    // A batch or join load already owns rows of this entity, and may still match, retry
+                    // or attach them. An eager read must not release their handles before it has decided.
+                    scope.deferToEnclosing = scope.resultCapture.eager && scope.isEnclosed(bean);
+                }
+                if (scope.deferToEnclosing) {
+                    continue;
                 }
             }
             if (scope.bean == bean) {
@@ -646,10 +661,34 @@ public final class BatchProjection implements AutoCloseable {
                     scope.positions = scope.resolve(properties, nestedPaths);
                     scope.lastProperties = properties;
                 }
-                return scope.positions == null ? null : new Row(scope);
+                return scope.positions == null ? null : new Row(scope, delivered);
             }
         }
-        return null;
+        // One row of a stream, or a direct mapper call. If it fails, nobody else can reach what it has read.
+        return delivered == null ? null : new Row(properties, delivered);
+    }
+
+    private boolean isEnclosed(final BeanInfo entity) {
+        for (BatchProjection scope = previous; scope != null; scope = scope.previous) {
+            if (scope.resultCapture == null && scope.bean == entity) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Whether a row of this layout can hold a JDBC handle or a stream opened on one, also through a nested property. */
+    static boolean readsHandles(final PropInfo[] properties) {
+        for (final PropInfo property : properties) {
+            if (property != null && holdsHandle(property)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean holdsHandle(final PropInfo property) {
+        return mayReadHandle(property) || canHoldHandleOrStream(Jdbc.holderElementType(property.type).javaType());
     }
 
     private int[] resolve(final PropInfo[] properties, final String[] nestedPaths) {
@@ -678,8 +717,7 @@ public final class BatchProjection implements AutoCloseable {
         // Keep tracking owned handles on ID-less projections so failed or aborted batches do not leak them.
         for (int i = 0; i < properties.length; i++) {
             final PropInfo property = properties[i];
-            if (property != null && (resultCapture != null || nestedPaths == null || nestedPaths[i] == null)
-                    && (mayReadHandle(property) || canHoldHandleOrStream(Jdbc.holderElementType(property.type).javaType()))) {
+            if (property != null && (resultCapture != null || nestedPaths == null || nestedPaths[i] == null) && holdsHandle(property)) {
                 return HANDLE_ONLY;
             }
         }
@@ -790,7 +828,7 @@ public final class BatchProjection implements AutoCloseable {
     // Each projection owns its read stack. A nested refresh can start a collector while the
     // enclosing projection still has a query open on this thread.
     static ReadScope beginRead(final ResultSet rs) {
-        final BatchProjection owner = CURRENT.get();
+        final BatchProjection owner = currentOperation();
         if (owner == null) {
             return null;
         }
@@ -802,8 +840,18 @@ public final class BatchProjection implements AutoCloseable {
     // A collector on the query's cursor must wait for cursor and statement close. A collector
     // on a different cursor delivers its rows independently, even inside a custom extractor.
     static ReadScope beginCollection(final ResultSet rs) {
-        final BatchProjection owner = CURRENT.get();
-        return owner == null || owner.captureCursor == rs || (owner.activeRead != null && owner.activeRead.cursor == rs) ? null : beginRead(rs);
+        final BatchProjection owner = currentOperation();
+        return owner == null || (owner.activeRead != null && owner.activeRead.cursor == rs) ? null : beginRead(rs);
+    }
+
+    // The capture of a bean read records into its own receiver. The read stack belongs to the batch
+    // around it, or a query started by a filter would add its rows to the outer query's read.
+    private static BatchProjection currentOperation() {
+        BatchProjection scope = CURRENT.get();
+        while (scope != null && scope.resultCapture != null) {
+            scope = scope.previous;
+        }
+        return scope;
     }
 
     static final class ReadScope {
@@ -845,11 +893,21 @@ public final class BatchProjection implements AutoCloseable {
         private final BatchProjection scope;
         private final int[] positions;
         private final PropInfo[] properties;
+        private final WeakIdentityConcurrentMap<Boolean> delivered;
         private Object[] values;
         private Handle handles;
 
-        Row(final BatchProjection scope) {
+        // No read surrounds this row. It releases its own handles if it fails.
+        Row(final PropInfo[] properties, final WeakIdentityConcurrentMap<Boolean> delivered) {
+            scope = null;
+            positions = HANDLE_ONLY;
+            this.properties = properties;
+            this.delivered = delivered;
+        }
+
+        Row(final BatchProjection scope, final WeakIdentityConcurrentMap<Boolean> delivered) {
             this.scope = scope;
+            this.delivered = delivered;
             positions = scope.positions;
             properties = scope.lastProperties;
             values = positions == HANDLE_ONLY ? null : new Object[scope.ids.length];
@@ -860,18 +918,25 @@ public final class BatchProjection implements AutoCloseable {
         }
 
         void handle(final PropInfo property, final Object value, final boolean owned) {
-            handles = new Handle(property, value, owned, handles);
+            // The same mapper can alternate between direct calls, streams and eager reads.
+            // An identity returned by a previous successful read is now caller-owned.
+            handles = new Handle(property, value, owned && (delivered == null || delivered.get(value) == null), handles);
         }
 
-        boolean capturesResult() {
-            return scope.resultCapture != null;
+        private boolean capturesResult() {
+            return scope != null && scope.resultCapture != null;
         }
 
-        // Lookahead can lose the entire list, even after successful mapping. Record the
-        // identities on both completion and abort, without retaining each mapped bean.
+        // A batch looks its handles up through direct properties of the row. Other reads only keep identities.
+        boolean tracksNestedHandles() {
+            return scope == null || scope.resultCapture != null;
+        }
+
+        // The entire result can be lost, even after successful mapping. Record the identities
+        // on both completion and abort, without retaining each mapped bean.
         private void captureResultHandles() {
             for (Handle handle = handles; handle != null; handle = handle.next) {
-                scope.resultCapture.beanHandle(handle.value, handle.owned);
+                scope.resultCapture.beanHandle(handle.value, handle.owned, delivered);
             }
         }
 
@@ -881,9 +946,11 @@ public final class BatchProjection implements AutoCloseable {
             }
         }
 
-        void abort() {
+        void abort(final Throwable failure) {
             if (handles != null) {
-                if (capturesResult()) {
+                if (scope == null) {
+                    releaseFailedRow(failure);
+                } else if (capturesResult()) {
                     captureResultHandles();
                 } else if (scope.activeRead != null) {
                     scope.activeRead.record(handles);
@@ -894,6 +961,15 @@ public final class BatchProjection implements AutoCloseable {
                 }
                 handles = null;
             }
+        }
+
+        private void releaseFailedRow(final Throwable failure) {
+            final JdbcUtil.ResultCapture failed = JdbcUtil.ResultCapture.eager();
+            for (Handle handle = handles; handle != null; handle = handle.next) {
+                failed.beanHandle(handle.value, handle.owned, null);
+            }
+            handles = null;
+            failed.releaseBeans(failure);
         }
 
         Object read(final int column, final Object value, final Jdbc.ColumnGetter<?> getter) {
@@ -940,6 +1016,12 @@ public final class BatchProjection implements AutoCloseable {
         }
 
         void finish(final Object row) {
+            if (scope == null) {
+                for (Handle handle = handles; handle != null; handle = handle.next) {
+                    delivered.put(handle.value, Boolean.TRUE);
+                }
+                return;
+            }
             // A list override can delegate to another batchGet. Its caller can return the same
             // instances, but must never pick up a key from a different, equal-looking instance
             // or from an inner scope whose ID layout differs from the outer scope's.

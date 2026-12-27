@@ -381,7 +381,7 @@ public final class Jdbc {
 
     // Only the built-in bean mapper can identify owned properties during the read.
     // A custom mapper or disposable view may return arbitrary caller-owned objects.
-    private interface BeanMapper extends SkippableMapper {
+    interface BeanMapper extends SkippableMapper {
     }
 
     private interface BeanBiRowMapper<T> extends SkippableBiRowMapper<T>, BeanMapper {
@@ -704,6 +704,17 @@ public final class Jdbc {
         return List.of();
     }
 
+    // Collects built-in beans outside the ListReader path. The query keeps their handles until it has closed.
+    @FunctionalInterface
+    private interface BeanResultExtractor<R> extends ResultExtractor<R> {
+    }
+
+    /** Whether the built-in collector behind this extractor can report the handles its bean mapper reads. */
+    static boolean collectsBeans(final Object extractor) {
+        return extractor instanceof BeanResultExtractor<?> || extractor instanceof SkippableResultExtractor<?>
+                || extractor instanceof SkippableBiResultExtractor<?>;
+    }
+
     @FunctionalInterface
     interface OwnedDatasetExtractor extends ResultExtractor<Dataset> {
     }
@@ -808,6 +819,9 @@ public final class Jdbc {
         if (mapper instanceof SingleColumn) {
             return (SingleColumnOwnedResultExtractor<List<T>>) extractor::apply;
         }
+        if (mapper instanceof BeanMapper) {
+            return (BeanResultExtractor<List<T>>) extractor::apply;
+        }
         return mapper instanceof OwnedRowMapper<?> ? (OwnedResultExtractor<List<T>>) extractor::apply : extractor;
     }
 
@@ -817,6 +831,9 @@ public final class Jdbc {
         }
         if (mapper instanceof OwnedRowMapper<?>) {
             return (OwnedResultExtractor<List<T>>) rs -> collectRows(rs, filter, mapper, limit);
+        }
+        if (mapper instanceof BeanMapper) {
+            return (BeanResultExtractor<List<T>>) rs -> collectRows(rs, filter, mapper, limit);
         }
         return rs -> collectRows(rs, filter, mapper, limit);
     }
@@ -829,6 +846,9 @@ public final class Jdbc {
         }
         if (mapper instanceof OwnedRowMapper<?>) {
             return (OwnedResultExtractor<Collection<Object>>) rs -> collectInto(rs, mapper, rows);
+        }
+        if (mapper instanceof BeanMapper) {
+            return (BeanResultExtractor<Collection<Object>>) rs -> collectInto(rs, mapper, rows);
         }
         return rs -> collectInto(rs, mapper, rows);
     }
@@ -883,10 +903,20 @@ public final class Jdbc {
 
     private static <T, C extends Collection<T>> C collectFromCurrentRow(final ResultSet rs, final List<String> labels, final BiRowFilter filter,
             final BiRowMapper<? extends T> mapper, final int limit, final C rows, final BooleanSupplier cancelled) throws SQLException {
-        // A prefetched list can disappear before next(). Capture the mapper's actual handle identities,
-        // including partial rows, without walking beans or invoking user getters during close.
-        try (var projection = cancelled != JdbcUtil.NOT_CANCELLED && mapper instanceof BeanMapper ? JdbcUtil.ResultCapture.beginBeans(rs) : null) {
+        if (!(mapper instanceof BeanMapper)) {
+            return collectMappedRows(rs, labels, filter, mapper, limit, rows, cancelled, null);
+        }
+
+        // A later row, a failed close or an abandoned prefetch can lose rows that are already mapped. Capture the
+        // mapper's actual handle identities, including partial rows, without walking beans or invoking user getters.
+        final JdbcUtil.ResultCapture capture = JdbcUtil.ResultCapture.claimBeans();
+        try (var projection = BatchProjection.captureHandles(rs, capture)) {
             return collectMappedRows(rs, labels, filter, mapper, limit, rows, cancelled, projection);
+        } catch (final Throwable failure) { // NOSONAR - also undeclared driver and callback failures
+            capture.beansFailed(failure);
+            throw failure;
+        } finally {
+            capture.beansCollected();
         }
     }
 
@@ -2606,6 +2636,9 @@ public final class Jdbc {
          * Each row is mapped to a key-value pair. If duplicate keys are encountered, an
          * {@code IllegalStateException} will be thrown.
          *
+         * <p>If a later row or a close fails, the JDBC handles in the rows already mapped are not released. For values that
+         * hold JDBC handles, read a list with {@link #toList(Class)} and build the result from it.</p>
+         *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * ResultExtractor<Map<Integer, String>> idToNameMapExtractor = ResultExtractor.toMap(
@@ -2631,6 +2664,9 @@ public final class Jdbc {
          * Creates a {@code ResultExtractor} that processes a {@code ResultSet} into a custom {@code Map}.
          * Each row is mapped to a key-value pair. If duplicate keys are encountered, an
          * {@code IllegalStateException} will be thrown.
+         *
+         * <p>If a later row or a close fails, the JDBC handles in the rows already mapped are not released. For values that
+         * hold JDBC handles, read a list with {@link #toList(Class)} and build the result from it.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2658,6 +2694,9 @@ public final class Jdbc {
         /**
          * Creates a {@code ResultExtractor} that processes a {@code ResultSet} into a {@code Map},
          * with a specified function to merge values of duplicate keys.
+         *
+         * <p>If a later row or a close fails, the JDBC handles in the rows already mapped are not released. For values that
+         * hold JDBC handles, read a list with {@link #toList(Class)} and build the result from it.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2688,6 +2727,9 @@ public final class Jdbc {
         /**
          * Creates a {@code ResultExtractor} that processes a {@code ResultSet} into a custom {@code Map},
          * with a specified function to merge values of duplicate keys.
+         *
+         * <p>If a later row or a close fails, the JDBC handles in the rows already mapped are not released. For values that
+         * hold JDBC handles, read a list with {@link #toList(Class)} and build the result from it.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2781,6 +2823,9 @@ public final class Jdbc {
          * Creates a {@code ResultExtractor} that groups rows into a {@code ListMultimap}, where
          * each key can be associated with multiple values.
          *
+         * <p>If a later row or a close fails, the JDBC handles in the rows already mapped are not released. For values that
+         * hold JDBC handles, read a list with {@link #toList(Class)} and build the result from it.</p>
+         *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * // Groups users by their department.
@@ -2805,6 +2850,9 @@ public final class Jdbc {
         /**
          * Creates a {@code ResultExtractor} that groups rows into a custom {@code Multimap}.
          * This allows using different collection types for values, such as a {@code Set}.
+         *
+         * <p>If a later row or a close fails, the JDBC handles in the rows already mapped are not released. For values that
+         * hold JDBC handles, read a list with {@link #toList(Class)} and build the result from it.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2848,6 +2896,9 @@ public final class Jdbc {
          * Creates a {@code ResultExtractor} that groups rows into a {@code Map} where each key is
          * associated with a {@code List} of values. This is a common grouping operation.
          *
+         * <p>If a later row or a close fails, the JDBC handles in the rows already mapped are not released. For values that
+         * hold JDBC handles, read a list with {@link #toList(Class)} and build the result from it.</p>
+         *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * ResultExtractor<Map<String, List<User>>> extractor = ResultExtractor.groupTo(
@@ -2874,6 +2925,9 @@ public final class Jdbc {
          *
          * <p>The map obtained from {@code supplier} is filled while the result set is read. If the result set or an extractor
          * fails, the map keeps the groups of the rows read before; the failing row adds nothing, not even an empty group.</p>
+         *
+         * <p>If a later row or a close fails, the JDBC handles in the rows already mapped are not released. For values that
+         * hold JDBC handles, read a list with {@link #toList(Class)} and build the result from it.</p>
          *
          * @param <K> map key type
          * @param <V> map value type
@@ -2909,6 +2963,9 @@ public final class Jdbc {
          * Creates a {@code ResultExtractor} that groups rows into a {@code Map} and applies a
          * downstream {@code Collector} to the values associated with each key.
          *
+         * <p>If a later row or a close fails, the JDBC handles in the rows already mapped are not released. For values that
+         * hold JDBC handles, read a list with {@link #toList(Class)} and build the result from it.</p>
+         *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * // Calculates the average amount per category.
@@ -2941,6 +2998,9 @@ public final class Jdbc {
          * replaced by the finished results after the last row. A row for which an extractor or the collector fails adds no new
          * group. After a failure, the map can hold intermediate containers instead of values of type {@code D}: do not read such
          * a map through its declared type.</p>
+         *
+         * <p>If a later row or a close fails, the JDBC handles in the rows already mapped are not released. For values that
+         * hold JDBC handles, read a list with {@link #toList(Class)} and build the result from it.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -3614,6 +3674,9 @@ public final class Jdbc {
          * Creates a {@code BiResultExtractor} that processes a {@code ResultSet} into a {@code Map}.
          * Each row is mapped to a key-value pair. Throws an {@code IllegalStateException} on duplicate keys.
          *
+         * <p>If a later row or a close fails, the JDBC handles in the rows already mapped are not released. For values that
+         * hold JDBC handles, read a list with {@link #toList(Class)} and build the result from it.</p>
+         *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * BiResultExtractor<Map<Integer, String>> extractor = BiResultExtractor.toMap(
@@ -3638,6 +3701,9 @@ public final class Jdbc {
          * Creates a {@code BiResultExtractor} that processes a {@code ResultSet} into a custom {@code Map}.
          * Each row is mapped to a key-value pair. Throws an {@code IllegalStateException} on duplicate keys.
          * This method allows specifying a custom map implementation (e.g., LinkedHashMap, TreeMap).
+         *
+         * <p>If a later row or a close fails, the JDBC handles in the rows already mapped are not released. For values that
+         * hold JDBC handles, read a list with {@link #toList(Class)} and build the result from it.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -3666,6 +3732,9 @@ public final class Jdbc {
         /**
          * Creates a {@code BiResultExtractor} that processes a {@code ResultSet} into a {@code Map},
          * with a specified function to merge values of duplicate keys.
+         *
+         * <p>If a later row or a close fails, the JDBC handles in the rows already mapped are not released. For values that
+         * hold JDBC handles, read a list with {@link #toList(Class)} and build the result from it.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -3696,6 +3765,9 @@ public final class Jdbc {
          * Creates a {@code BiResultExtractor} that processes a {@code ResultSet} into a custom {@code Map},
          * with a specified function to merge values of duplicate keys. This is the most flexible toMap variant
          * for BiResultExtractor, allowing both custom map type and duplicate key handling.
+         *
+         * <p>If a later row or a close fails, the JDBC handles in the rows already mapped are not released. For values that
+         * hold JDBC handles, read a list with {@link #toList(Class)} and build the result from it.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -3790,6 +3862,9 @@ public final class Jdbc {
          * Creates a {@code BiResultExtractor} that groups rows into a {@code ListMultimap}, where
          * each key can be associated with multiple values.
          *
+         * <p>If a later row or a close fails, the JDBC handles in the rows already mapped are not released. For values that
+         * hold JDBC handles, read a list with {@link #toList(Class)} and build the result from it.</p>
+         *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * BiResultExtractor<ListMultimap<String, Integer>> extractor = BiResultExtractor.toMultimap(
@@ -3812,6 +3887,9 @@ public final class Jdbc {
 
         /**
          * Creates a {@code BiResultExtractor} that groups rows into a custom {@code Multimap}.
+         *
+         * <p>If a later row or a close fails, the JDBC handles in the rows already mapped are not released. For values that
+         * hold JDBC handles, read a list with {@link #toList(Class)} and build the result from it.</p>
          *
          * @param <K> map key type
          * @param <V> map value type
@@ -3846,6 +3924,9 @@ public final class Jdbc {
          * associated with a {@code List} of values. Values are added to each key's list in the order
          * the rows are read from the {@code ResultSet}.
          *
+         * <p>If a later row or a close fails, the JDBC handles in the rows already mapped are not released. For values that
+         * hold JDBC handles, read a list with {@link #toList(Class)} and build the result from it.</p>
+         *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * // Group employee names by their department
@@ -3873,6 +3954,9 @@ public final class Jdbc {
          *
          * <p>The map obtained from {@code supplier} is filled while the result set is read. If the result set or an extractor
          * fails, the map keeps the groups of the rows read before; the failing row adds nothing, not even an empty group.</p>
+         *
+         * <p>If a later row or a close fails, the JDBC handles in the rows already mapped are not released. For values that
+         * hold JDBC handles, read a list with {@link #toList(Class)} and build the result from it.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -3917,6 +4001,9 @@ public final class Jdbc {
          * Creates a {@code BiResultExtractor} that groups rows into a {@code Map} and applies a
          * downstream {@code Collector} to the values associated with each key.
          *
+         * <p>If a later row or a close fails, the JDBC handles in the rows already mapped are not released. For values that
+         * hold JDBC handles, read a list with {@link #toList(Class)} and build the result from it.</p>
+         *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * BiResultExtractor<Map<String, Double>> extractor = BiResultExtractor.groupTo(
@@ -3948,6 +4035,9 @@ public final class Jdbc {
          * replaced by the finished results after the last row. A row for which an extractor or the collector fails adds no new
          * group. After a failure, the map can hold intermediate containers instead of values of type {@code D}: do not read such
          * a map through its declared type.</p>
+         *
+         * <p>If a later row or a close fails, the JDBC handles in the rows already mapped are not released. For values that
+         * hold JDBC handles, read a list with {@link #toList(Class)} and build the result from it.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -4143,6 +4233,9 @@ public final class Jdbc {
         /**
          * Returns a composed {@code RowMapper} that first applies this mapper to the row and then
          * applies the {@code after} function to the result. This allows for chaining transformations.
+         *
+         * <p>The composed mapper does not keep the JDBC handle ownership of this mapper: handles in the intermediate value
+         * pass to {@code after}, and are not released if {@code after} throws or the query fails before it delivers the row.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -5334,6 +5427,9 @@ public final class Jdbc {
          * Returns a composed {@code BiRowMapper} that first applies this mapper to the row and then
          * applies the {@code after} function to the result.
          *
+         * <p>The composed mapper does not keep the JDBC handle ownership of this mapper: handles in the intermediate value
+         * pass to {@code after}, and are not released if {@code after} throws or the query fails before it delivers the row.</p>
+         *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * BiRowMapper<User> userMapper = (rs, cols) -> new User(rs.getString("name"));
@@ -5456,7 +5552,10 @@ public final class Jdbc {
          *       displaced handles like {@link #TO_MAP}. If a list declines a handle, the mapper releases it
          *       unless the same handle is retained in the result.</li>
          *   <li>Handles stored in a bean belong to the caller, also inside a holder such as {@code Optional} or a single-element
-         *       collection or array. Close a LOB reader or stream stored in a bean: that also releases its owned locator.</li>
+         *       collection or array. Close a LOB reader or stream stored in a bean: that also releases its owned locator.
+         *       The mapper releases the handles of a bean it cannot complete. An eager query also releases those of beans it
+         *       cannot return. Reusing the same mapper for direct calls and queries preserves handles from earlier
+         *       successful reads when the driver returns those same objects again.</li>
          *   <li>A handle converted to a materialized property value, such as a number, text, {@code byte[]} or the elements of a
          *       JDBC array, is released by the mapper, also when the conversion fails.</li>
          *   <li>Custom getters keep ownership of the handles they return unless marked with
@@ -6032,6 +6131,7 @@ public final class Jdbc {
                 private final ResultSetLayout layout = new ResultSetLayout();
                 private PropInfo[] properties;
                 private String[] nestedPaths;
+                private WeakIdentityConcurrentMap<Boolean> delivered; // null until a layout can read a handle
 
                 @Override
                 public T apply(final ResultSet rs, final List<String> columnLabelList) throws SQLException {
@@ -6046,7 +6146,7 @@ public final class Jdbc {
                     // Keep both parts of this row's layout even if that nested call rebinds the cache.
                     final PropInfo[] props = properties;
                     final String[] paths = nestedPaths;
-                    final BatchProjection.Row id = BatchProjection.beginRow(entityInfo, props, paths, rs);
+                    final BatchProjection.Row id = BatchProjection.beginRow(entityInfo, props, paths, rs, delivered);
                     final Object result = entityInfo.createBeanResult();
                     try {
                         for (int i = 0; i < props.length; i++) {
@@ -6057,7 +6157,7 @@ public final class Jdbc {
                                     setBeanProperty(result, property, i, value, null, id);
                                 } else {
                                     // Nested properties can own result handles but never contribute to a parent's ID.
-                                    setBeanProperty(result, entityInfo, paths[i], property, i, value, null, id != null && id.capturesResult() ? id : null);
+                                    setBeanProperty(result, entityInfo, paths[i], property, i, value, null, id != null && id.tracksNestedHandles() ? id : null);
                                 }
                             }
                         }
@@ -6068,7 +6168,7 @@ public final class Jdbc {
                         return row;
                     } catch (final Throwable failure) { // NOSONAR - record partial-row handles before unwinding
                         if (id != null) {
-                            id.abort();
+                            id.abort(failure);
                         }
                         throw failure;
                     }
@@ -6132,6 +6232,9 @@ public final class Jdbc {
                         props[i] = nested;
                     }
 
+                    if (delivered == null && BatchProjection.readsHandles(props)) {
+                        delivered = new WeakIdentityConcurrentMap<>();
+                    }
                     properties = props;
                     nestedPaths = paths;
                     layout.bind(rs, columnLabelList, original);
@@ -7324,6 +7427,7 @@ public final class Jdbc {
 
                         private ColumnGetter<?>[] rsColumnGetters = null;
                         private PropInfo[] propInfos;
+                        private WeakIdentityConcurrentMap<Boolean> delivered; // null until a layout can read a handle
 
                         /**
                          * {@inheritDoc}
@@ -7362,6 +7466,9 @@ public final class Jdbc {
                                     localPropInfos[index++] = property;
                                 }
 
+                                if (delivered == null && BatchProjection.readsHandles(localPropInfos)) {
+                                    delivered = new WeakIdentityConcurrentMap<>();
+                                }
                                 propInfos = localPropInfos;
                                 rsColumnGetters = columnGetters;
                                 layout.bind(rs, columnLabelList, snapshot);
@@ -7369,7 +7476,7 @@ public final class Jdbc {
 
                             final PropInfo[] properties = propInfos;
                             final ColumnGetter<?>[] getters = rsColumnGetters;
-                            final BatchProjection.Row id = BatchProjection.beginRow(entityInfo, properties, null, rs);
+                            final BatchProjection.Row id = BatchProjection.beginRow(entityInfo, properties, null, rs, delivered);
                             final Object result = entityInfo.createBeanResult();
                             try {
                                 for (int i = 0; i < properties.length; i++) {
@@ -7386,7 +7493,7 @@ public final class Jdbc {
                                 return row;
                             } catch (final Throwable failure) { // NOSONAR - record partial-row handles before unwinding
                                 if (id != null) {
-                                    id.abort();
+                                    id.abort(failure);
                                 }
                                 throw failure;
                             }

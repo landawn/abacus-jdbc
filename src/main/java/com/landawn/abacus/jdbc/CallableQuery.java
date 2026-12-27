@@ -3853,6 +3853,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         ObjIteratorEx<ResultSet> iter = null;
         Map<Object, Object> outputs = null;
         R result = null;
+        final JdbcUtil.ResultCapture beans = JdbcUtil.ResultCapture.forBeans(extractor);
         Throwable primaryFailure = null;
 
         final var protection = protectInputs();
@@ -3864,7 +3865,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
                 // Connector/J's result before discovering its successor, losing later results or procedure errors.
                 // As in listAndGetOutParameters and query(ResultExtractor), a single-result read reports a failed close
                 // of its buffered cursor instead of logging it and returning the extracted value.
-                result = JdbcUtil.readAndCloseFirstResult(JdbcUtil.nextResultSet(iter), extractor);
+                result = JdbcUtil.readAndCloseFirstResult(JdbcUtil.nextResultSet(iter), extractor, beans);
                 // WHY clear iter before draining: hand off ownership so a drain failure does not cause finally's
                 // closeAllResultsAndQueryIfAllowed() to drain the same statement a second time on reusable queries.
                 final ObjIteratorEx<ResultSet> toDrain = iter;
@@ -3873,13 +3874,13 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             }
 
             outputs = JdbcUtil.newOutParameterMap(outParams);
-            return Tuple.of(result, JdbcUtil.readOutParameters(stmt, outParams, outputs, result, ResultShape.forExtractor(extractor, false)));
+            return Tuple.of(result, JdbcUtil.readOutParameters(stmt, outParams, outputs, result, ResultShape.forExtractor(extractor, false), beans));
         } catch (final Throwable e) { // NOSONAR - keep any failure primary over cleanup, also an undeclared checked one (Kotlin, sneaky throw)
             primaryFailure = e;
             throw e;
         } finally {
             try (protection) {
-                closeAfterExtraction(iter, outputs, primaryFailure, result, ResultShape.forExtractor(extractor, false));
+                closeAfterExtraction(iter, outputs, primaryFailure, result, ResultShape.forExtractor(extractor, false), beans);
             }
         }
     }
@@ -4032,6 +4033,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         ObjIteratorEx<ResultSet> iter = null;
         Map<Object, Object> outputs = null;
         List<R> resultList = null;
+        final JdbcUtil.ResultCapture beans = JdbcUtil.ResultCapture.forBeans(extractor);
         Throwable primaryFailure = null;
 
         final var protection = protectInputs();
@@ -4040,17 +4042,17 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             resultList = new ArrayList<>();
 
             while (JdbcUtil.hasNextResultSet(iter)) {
-                resultList.add(JdbcUtil.extractAndCloseResultSet(JdbcUtil.nextResultSet(iter), extractor));
+                resultList.add(JdbcUtil.extractAndCloseResultSet(JdbcUtil.nextResultSet(iter), extractor, beans));
             }
 
             outputs = JdbcUtil.newOutParameterMap(outParams);
-            return Tuple.of(resultList, JdbcUtil.readOutParameters(stmt, outParams, outputs, resultList, ResultShape.forExtractor(extractor, true)));
+            return Tuple.of(resultList, JdbcUtil.readOutParameters(stmt, outParams, outputs, resultList, ResultShape.forExtractor(extractor, true), beans));
         } catch (final Throwable e) { // NOSONAR - keep any failure primary over cleanup, also an undeclared checked one (Kotlin, sneaky throw)
             primaryFailure = e;
             throw e;
         } finally {
             try (protection) {
-                closeAfterExtraction(iter, outputs, primaryFailure, resultList, ResultShape.forExtractor(extractor, true));
+                closeAfterExtraction(iter, outputs, primaryFailure, resultList, ResultShape.forExtractor(extractor, true), beans);
             }
         }
     }
@@ -4120,6 +4122,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         ObjIteratorEx<ResultSet> iter = null;
         Map<Object, Object> outputs = null;
         final List<Object> owned = JdbcUtil.ownsQueryResult(resultExtractor1) || JdbcUtil.ownsQueryResult(resultExtractor2) ? new ArrayList<>(2) : null;
+        final JdbcUtil.ResultCapture beans = JdbcUtil.ResultCapture.forBeans(resultExtractor1, resultExtractor2);
         Throwable primaryFailure = null;
 
         final var protection = protectInputs();
@@ -4130,10 +4133,10 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             R2 result2 = null;
 
             if (JdbcUtil.hasNextResultSet(iter)) {
-                result1 = extractTupleResult(JdbcUtil.nextResultSet(iter), resultExtractor1, owned);
+                result1 = extractTupleResult(JdbcUtil.nextResultSet(iter), resultExtractor1, owned, beans);
 
                 if (JdbcUtil.hasNextResultSet(iter)) {
-                    result2 = extractTupleResult(JdbcUtil.nextResultSet(iter), resultExtractor2, owned);
+                    result2 = extractTupleResult(JdbcUtil.nextResultSet(iter), resultExtractor2, owned, beans);
                     // WHY clear iter before draining: hand off ownership so a drain failure does not cause finally to drain a second time.
                     final ObjIteratorEx<ResultSet> toDrain = iter;
                     iter = null;
@@ -4142,13 +4145,13 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             }
 
             outputs = JdbcUtil.newOutParameterMap(outParams);
-            return Tuple.of(result1, result2, JdbcUtil.readOutParameters(stmt, outParams, outputs, owned, ResultShape.RESULT_SETS));
+            return Tuple.of(result1, result2, JdbcUtil.readOutParameters(stmt, outParams, outputs, owned, ResultShape.RESULT_SETS, beans));
         } catch (final Throwable e) { // NOSONAR - keep any failure primary over cleanup, also an undeclared checked one (Kotlin, sneaky throw)
             primaryFailure = e;
             throw e;
         } finally {
             try (protection) {
-                closeAfterExtraction(iter, outputs, primaryFailure, owned, ResultShape.RESULT_SETS);
+                closeAfterExtraction(iter, outputs, primaryFailure, owned, ResultShape.RESULT_SETS, beans);
             }
         }
     }
@@ -4224,6 +4227,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         Map<Object, Object> outputs = null;
         final List<Object> owned = JdbcUtil.ownsQueryResult(resultExtractor1) || JdbcUtil.ownsQueryResult(resultExtractor2)
                 || JdbcUtil.ownsQueryResult(resultExtractor3) ? new ArrayList<>(3) : null;
+        final JdbcUtil.ResultCapture beans = JdbcUtil.ResultCapture.forBeans(resultExtractor1, resultExtractor2, resultExtractor3);
         Throwable primaryFailure = null;
 
         final var protection = protectInputs();
@@ -4235,13 +4239,13 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             R3 result3 = null;
 
             if (JdbcUtil.hasNextResultSet(iter)) {
-                result1 = extractTupleResult(JdbcUtil.nextResultSet(iter), resultExtractor1, owned);
+                result1 = extractTupleResult(JdbcUtil.nextResultSet(iter), resultExtractor1, owned, beans);
 
                 if (JdbcUtil.hasNextResultSet(iter)) {
-                    result2 = extractTupleResult(JdbcUtil.nextResultSet(iter), resultExtractor2, owned);
+                    result2 = extractTupleResult(JdbcUtil.nextResultSet(iter), resultExtractor2, owned, beans);
 
                     if (JdbcUtil.hasNextResultSet(iter)) {
-                        result3 = extractTupleResult(JdbcUtil.nextResultSet(iter), resultExtractor3, owned);
+                        result3 = extractTupleResult(JdbcUtil.nextResultSet(iter), resultExtractor3, owned, beans);
                         // WHY clear iter before draining: hand off ownership so a drain failure does not cause finally to drain a second time.
                         final ObjIteratorEx<ResultSet> toDrain = iter;
                         iter = null;
@@ -4251,13 +4255,13 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             }
 
             outputs = JdbcUtil.newOutParameterMap(outParams);
-            return Tuple.of(result1, result2, result3, JdbcUtil.readOutParameters(stmt, outParams, outputs, owned, ResultShape.RESULT_SETS));
+            return Tuple.of(result1, result2, result3, JdbcUtil.readOutParameters(stmt, outParams, outputs, owned, ResultShape.RESULT_SETS, beans));
         } catch (final Throwable e) { // NOSONAR - keep any failure primary over cleanup, also an undeclared checked one (Kotlin, sneaky throw)
             primaryFailure = e;
             throw e;
         } finally {
             try (protection) {
-                closeAfterExtraction(iter, outputs, primaryFailure, owned, ResultShape.RESULT_SETS);
+                closeAfterExtraction(iter, outputs, primaryFailure, owned, ResultShape.RESULT_SETS, beans);
             }
         }
     }
@@ -4605,6 +4609,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
         ObjIteratorEx<ResultSet> iter = null;
         Map<Object, Object> outputs = null;
         List<T> result = null;
+        final JdbcUtil.ResultCapture beans = JdbcUtil.ResultCapture.forBeans(rowCollector);
         Throwable primaryFailure = null;
 
         final var protection = protectInputs();
@@ -4615,7 +4620,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
                 // As in queryAndGetOutParameters, the iterator owns the result: for a MySQL Connector/J streamed result,
                 // closing its wrapper only reads the unread rows, and the iterator discards the remaining results even
                 // after a mapping failure. Closing the driver result here would fail while a later result streams.
-                result = JdbcUtil.readAndCloseFirstResult(JdbcUtil.nextResultSet(iter), rowCollector);
+                result = JdbcUtil.readAndCloseFirstResult(JdbcUtil.nextResultSet(iter), rowCollector, beans);
 
                 // WHY clear iter before draining: hand off ownership so a drain failure does not cause finally to drain a second time.
                 final ObjIteratorEx<ResultSet> toDrain = iter;
@@ -4626,13 +4631,13 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             }
 
             outputs = JdbcUtil.newOutParameterMap(outParams);
-            return Tuple.of(result, JdbcUtil.readOutParameters(stmt, outParams, outputs, result, ResultShape.forExtractor(rowCollector, false)));
+            return Tuple.of(result, JdbcUtil.readOutParameters(stmt, outParams, outputs, result, ResultShape.forExtractor(rowCollector, false), beans));
         } catch (final Throwable e) { // NOSONAR - keep any failure primary over cleanup, also an undeclared checked one (Kotlin, sneaky throw)
             primaryFailure = e;
             throw e;
         } finally {
             try (protection) {
-                closeAfterExtraction(iter, outputs, primaryFailure, result, ResultShape.forExtractor(rowCollector, false));
+                closeAfterExtraction(iter, outputs, primaryFailure, result, ResultShape.forExtractor(rowCollector, false), beans);
             }
         }
     }

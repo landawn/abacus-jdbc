@@ -67,7 +67,8 @@ import com.landawn.abacus.util.u.Optional;
  * <p>When loading associations into existing parents, a successful assignment transfers the child
  * handles to the caller immediately. Earlier assignments remain valid if a later assignment or batch
  * fails. The built-in loader releases unassigned child handles, including those from unmatched rows,
- * unless they are shared with an assigned row or borrowed from the caller.</p>
+ * unless they are shared with an assigned row or borrowed from the caller. A load of several properties
+ * makes that decision once, after the last property, and also when they load in parallel.</p>
  *
  * <p>When joins are requested, the built-in find and list methods bypass result caches for the
  * parent lookup and the assembled result. An explicit load into an existing entity still modifies
@@ -763,11 +764,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
 
         if (joinEntityPropNames.size() > 1) {
             DaoUtil.checkJoinKeys(this, joinEntityPropNames, entity);
-            JoinTasks.runPinned(this, () -> {
-                for (final String joinEntityPropName : joinEntityPropNames) {
-                    loadJoinEntities(entity, joinEntityPropName, selection);
-                }
-            });
+            JoinTasks.loadInto(this, entity, joinEntityPropNames, name -> loadJoinEntities(entity, name, selection));
             return;
         }
 
@@ -854,11 +851,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
 
         if (joinEntityPropNames.size() > 1) {
             DaoUtil.checkAllJoinKeys(this, joinEntityPropNames, owners);
-            JoinTasks.runPinned(this, () -> {
-                for (final String joinEntityPropName : joinEntityPropNames) {
-                    loadJoinEntities(owners, joinEntityPropName, selection);
-                }
-            });
+            JoinTasks.loadInto(this, owners, joinEntityPropNames, name -> loadJoinEntities(owners, name, selection));
             return;
         }
 
@@ -1058,11 +1051,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
 
         if (distinctPropNames.size() > 1) {
             DaoUtil.checkJoinKeys(this, distinctPropNames, entity);
-            JoinTasks.runPinned(this, () -> {
-                for (final String joinEntityPropName : distinctPropNames) {
-                    loadJoinEntities(entity, joinEntityPropName);
-                }
-            });
+            JoinTasks.loadInto(this, entity, distinctPropNames, name -> loadJoinEntities(entity, name));
             return;
         }
 
@@ -1173,7 +1162,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         // executor rejecting a task would hide it.
         DaoUtil.checkJoinKeys(this, distinctPropNames, entity);
 
-        JoinTasks.load(this, distinctPropNames, executor, name -> loadJoinEntities(entity, name));
+        JoinTasks.loadInto(this, entity, distinctPropNames, executor, name -> loadJoinEntities(entity, name));
     }
 
     /**
@@ -1216,11 +1205,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
 
         if (distinctPropNames.size() > 1) {
             DaoUtil.checkAllJoinKeys(this, distinctPropNames, owners);
-            JoinTasks.runPinned(this, () -> {
-                for (final String joinEntityPropName : distinctPropNames) {
-                    loadJoinEntities(owners, joinEntityPropName);
-                }
-            });
+            JoinTasks.loadInto(this, owners, distinctPropNames, name -> loadJoinEntities(owners, name));
             return;
         }
 
@@ -1337,7 +1322,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         DaoUtil.checkEntitiesNotNullAndGetFirst(owners);
         DaoUtil.checkAllJoinKeys(this, distinctPropNames, owners);
 
-        JoinTasks.load(this, distinctPropNames, executor, name -> loadJoinEntities(owners, name));
+        JoinTasks.loadInto(this, owners, distinctPropNames, executor, name -> loadJoinEntities(owners, name));
     }
 
     /**
@@ -1663,11 +1648,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             if (absentPropNames.size() > 1) {
                 // WHY: pin dynamically routed dataSource() only when multiple properties actually need loading
                 // so calling loadJoinEntitiesIfAbsent on already-populated entities never touches dataSource().
-                JoinTasks.runPinned(this, () -> {
-                    for (final String joinEntityPropName : absentPropNames) {
-                        loadJoinEntitiesIfAbsent(entity, joinEntityPropName, selection);
-                    }
-                });
+                JoinTasks.loadInto(this, entity, absentPropNames, name -> loadJoinEntitiesIfAbsent(entity, name, selection));
                 return;
             }
             if (absentPropNames.size() == 1) {
@@ -1768,11 +1749,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             if (absentPropNames.size() > 1) {
                 // WHY: pin dynamically routed dataSource() only when multiple properties actually need loading
                 // so calling loadJoinEntitiesIfAbsent on already-populated entities never touches dataSource().
-                JoinTasks.runPinned(this, () -> {
-                    for (final String joinEntityPropName : absentPropNames) {
-                        loadJoinEntitiesIfAbsent(owners, joinEntityPropName, selection);
-                    }
-                });
+                JoinTasks.loadInto(this, owners, absentPropNames, name -> loadJoinEntitiesIfAbsent(owners, name, selection));
                 return;
             }
             if (absentPropNames.size() == 1) {
@@ -2011,11 +1988,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         final List<String> absentJoinEntityPropNames = JoinEntityReadOps.checkJoinEntityPropNamesIfAbsent(this, entity, joinEntityPropNames);
 
         if (absentJoinEntityPropNames.size() > 1) {
-            JoinTasks.runPinned(this, () -> {
-                for (final String joinEntityPropName : absentJoinEntityPropNames) {
-                    loadJoinEntitiesIfAbsent(entity, joinEntityPropName);
-                }
-            });
+            JoinTasks.loadInto(this, entity, absentJoinEntityPropNames, name -> loadJoinEntitiesIfAbsent(entity, name));
             return;
         }
 
@@ -2133,7 +2106,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             return;
         }
 
-        JoinTasks.load(this, absentJoinEntityPropNames, executor, name -> loadJoinEntitiesIfAbsent(entity, name));
+        JoinTasks.loadInto(this, entity, absentJoinEntityPropNames, executor, name -> loadJoinEntitiesIfAbsent(entity, name));
     }
 
     /**
@@ -2176,11 +2149,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         final List<String> absentJoinEntityPropNames = JoinEntityReadOps.checkJoinEntityPropNamesIfAbsent(this, owners, distinctPropNames);
 
         if (absentJoinEntityPropNames.size() > 1) {
-            JoinTasks.runPinned(this, () -> {
-                for (final String joinEntityPropName : absentJoinEntityPropNames) {
-                    loadJoinEntitiesIfAbsent(owners, joinEntityPropName);
-                }
-            });
+            JoinTasks.loadInto(this, owners, absentJoinEntityPropNames, name -> loadJoinEntitiesIfAbsent(owners, name));
             return;
         }
 
@@ -2305,7 +2274,7 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
             return;
         }
 
-        JoinTasks.load(this, absentJoinEntityPropNames, executor, name -> loadJoinEntitiesIfAbsent(owners, name));
+        JoinTasks.loadInto(this, owners, absentJoinEntityPropNames, executor, name -> loadJoinEntitiesIfAbsent(owners, name));
     }
 
     /**

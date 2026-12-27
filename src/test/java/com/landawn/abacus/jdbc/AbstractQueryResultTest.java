@@ -2628,7 +2628,7 @@ class AbstractQueryResultTest extends AbstractQueryTestSupport {
         final Jdbc.BiResultExtractor<String> singleScalar = (Jdbc.OwnedBiResultExtractor<String> & Jdbc.SingleColumn) (r, labels) -> r.next() ? r.getString(1)
                 : null;
         final List<Object> owned = new ArrayList<>();
-        final String extracted = AbstractQuery.extractTupleResult(rs, singleScalar, owned);
+        final String extracted = AbstractQuery.extractTupleResult(rs, singleScalar, owned, null);
 
         assertEquals("scalar", extracted);
         assertEquals(1, owned.size());

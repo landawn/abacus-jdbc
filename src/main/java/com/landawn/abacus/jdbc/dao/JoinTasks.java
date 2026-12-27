@@ -127,6 +127,27 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
         }
     }
 
+    /**
+     * Loads several associations of existing parents on the calling thread, from a single database.
+     *
+     * @param parents the parent, or the non-empty list of parents
+     */
+    static void loadInto(final JoinEntityBase<?, ?> dao, final Object parents, final Collection<String> names,
+            final Throwables.Consumer<String, SQLException> action) throws SQLException {
+        JoinDelivery.loadExisting(parents, shared -> shared.run(() -> runPinned(dao, () -> {
+            for (final String name : names) {
+                action.accept(name);
+            }
+        })));
+    }
+
+    /** As {@link #load(JoinEntityBase, Collection, Executor, Throwables.Consumer)}, for associations of the given existing parents. */
+    static void loadInto(final JoinEntityBase<?, ?> dao, final Object parents, final Collection<String> names, final Executor requested,
+            final Throwables.Consumer<String, SQLException> action) throws SQLException {
+        // load() waits for every task it started, also when one fails, so no task can still attach a child afterwards.
+        JoinDelivery.loadExisting(parents, shared -> load(dao, names, requested, name -> shared.run(() -> action.accept(name))));
+    }
+
     /** Runs validated, independent deletes outside a transaction using an already-resolved {@link TransactionState}. */
     static int delete(final JoinEntityBase<?, ?> dao, final TransactionState txState, final Collection<String> names, final Executor executor,
             final Throwables.Function<String, Integer, SQLException> action) throws SQLException {
