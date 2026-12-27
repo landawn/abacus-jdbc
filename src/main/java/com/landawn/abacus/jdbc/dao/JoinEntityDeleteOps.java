@@ -379,7 +379,11 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
             IllegalStateException, RejectedExecutionException, UncheckedInterruptedException, UncheckedSQLException, SQLException, ArithmeticException {
         if (inParallel) {
             N.checkArgNotNull(entity, cs.entity);
-            return deleteJoinEntities(entity, JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames), executor());
+            final Collection<String> distinctPropNames = JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames);
+            if (distinctPropNames.isEmpty()) {
+                return 0;
+            }
+            return deleteJoinEntities(entity, distinctPropNames, executor());
         } else {
             return deleteJoinEntities(entity, joinEntityPropNames);
         }
@@ -573,7 +577,17 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException, UncheckedInterruptedException, UncheckedSQLException,
             SQLException, ArithmeticException {
         if (inParallel) {
-            return deleteJoinEntities(DaoUtil.snapshotJoinOwners(entities), JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames), executor());
+            final Collection<String> distinctPropNames = JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames);
+            if (distinctPropNames.isEmpty()) {
+                DaoUtil.checkEntitiesNotNullAndGetFirst(entities);
+                return 0;
+            }
+            final List<T> owners = DaoUtil.snapshotJoinOwners(entities);
+            if (owners.isEmpty()) {
+                JoinEntityReadOps.checkJoinEntityPropNames(this, distinctPropNames);
+                return 0;
+            }
+            return deleteJoinEntities(owners, distinctPropNames, executor());
         } else {
             return deleteJoinEntities(entities, joinEntityPropNames);
         }
@@ -904,7 +918,11 @@ sealed interface JoinEntityDeleteOps<T, TD extends Dao<T, TD>> extends JoinEntit
     default int deleteAllJoinEntities(final Collection<T> entities, final boolean inParallel) throws IllegalArgumentException, IllegalStateException,
             RejectedExecutionException, UncheckedInterruptedException, UncheckedSQLException, SQLException, ArithmeticException {
         if (inParallel) {
-            return deleteAllJoinEntities(DaoUtil.snapshotJoinOwners(entities), executor());
+            final List<T> owners = DaoUtil.snapshotJoinOwners(entities);
+            if (owners.isEmpty()) {
+                return 0;
+            }
+            return deleteAllJoinEntities(owners, executor());
         } else {
             return deleteAllJoinEntities(entities);
         }

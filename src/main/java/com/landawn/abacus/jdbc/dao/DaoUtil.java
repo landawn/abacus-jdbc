@@ -1234,6 +1234,11 @@ public final class DaoUtil {
      * deduplication in {@code batchGet}, regardless of whether a batch ran with or without {@code BatchProjection}.
      */
     static Object rowIdKey(final Object entity, final PropInfo[] properties) {
+        if (properties.length == 1) {
+            final Object value = keyComponent(properties[0].getPropValue(entity));
+            return value == null || !value.getClass().isArray() ? value : mappedIdKey(new Object[] { value });
+        }
+
         final Object[] values = new Object[properties.length];
         for (int i = 0; i < properties.length; i++) {
             values[i] = keyComponent(properties[i].getPropValue(entity));

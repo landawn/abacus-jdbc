@@ -120,7 +120,7 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * try (PreparedQuery query = dao.prepareQuery("INSERT INTO users (name) VALUES (?)", true)) {
-     *     com.landawn.abacus.util.u.Optional<Long> generatedId = query.setString(1, "John").insert();
+     *     com.landawn.abacus.util.u.Optional<Long> generatedId = query.setString(1, "John").insert(rs -> rs.getLong(1));
      * }
      * }</pre>
      *

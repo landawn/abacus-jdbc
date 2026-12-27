@@ -831,34 +831,35 @@ public final class DBLock implements AutoCloseable {
                 // Synchronizing with close() on registrationLock keeps registration in targetCodePool atomic
                 // with isClosed without waiting for close()'s JDBC DELETE I/O, while keeping cleanup/logging outside.
                 final boolean superseded;
-                final boolean registered;
+                boolean registered = false;
                 final LockInfo registration = new LockInfo(code, liveTime, insertedAt.getTime());
 
-                synchronized (registrationLock) {
-                    // A newer owner may already have unlocked by now. Its absence from targetCodePool
-                    // does not make the older code valid again. Only the latest pending code can win.
-                    superseded = !pendingCodes.remove(target, code);
-                    registered = !isClosed && !superseded && registration.isCurrent(leaseTimeMillis.getAsLong());
-                    if (registered) {
-                        targetCodePool.put(target, registration);
+                try {
+                    synchronized (registrationLock) {
+                        // A newer owner may already have unlocked by now. Its absence from targetCodePool
+                        // does not make the older code valid again. Only the latest pending code can win.
+                        superseded = !pendingCodes.remove(target, code);
+                        if (!isClosed && !superseded && registration.isCurrent(leaseTimeMillis.getAsLong())) {
+                            targetCodePool.put(target, registration);
+                            registered = true;
+                        }
                     }
-                }
 
-                if (registered) {
-                    try {
+                    if (registered) {
                         JdbcUtil.logSafely(() -> logger.info("Acquired DB lock(target={}, liveTime={}, attempts={})", target, liveTime, attempt));
                         // A blocking appender can outlast a lease. Another instance can reclaim the row
                         // without changing our local pool, but a successful renewal extends the handoff window.
                         if (!isClosed && targetCodePool.get(target) == registration && registration.isCurrent(leaseTimeMillis.getAsLong())) {
                             return code;
                         }
-                    } catch (final Throwable e) { // NOSONAR - the caller cannot release a code it never received
-                        // Stop renewing even if DELETE fails. A concurrent re-lock must keep its own registration.
-                        if (targetCodePool.remove(target, registration)) {
-                            releaseUndeliveredLock(target, code, e);
-                        }
-                        throw e;
                     }
+                } catch (final Throwable e) { // NOSONAR - the caller cannot release a code it never received
+                    // The INSERT already committed before the first lease check. Until registration succeeds
+                    // close() cannot see that row. Afterwards remove only our own registration before deleting.
+                    if (!registered || targetCodePool.remove(target, registration)) {
+                        releaseUndeliveredLock(target, code, e);
+                    }
+                    throw e;
                 }
 
                 // Close owns registered leases once it starts. A concurrent replacement owns its own row.
@@ -1104,10 +1105,12 @@ public final class DBLock implements AutoCloseable {
             delete.setTimestamp(3, Dates.createTimestamp(now.getTime() - MAX_IDLE_TIME));
             if (!acquisitionCancelled() && JdbcUtil.executeUpdateWithCount(delete, count -> {
                 if (count > 0) {
-                    // Retire the deleted lease before a logging or cleanup callback can publish
-                    // a pending code or leave a non-existent row in the refresh pool.
-                    pendingCodes.remove(target);
-                    targetCodePool.remove(target);
+                    // Invalidate both stages atomically with registration. Otherwise the old owner
+                    // could move its code between these maps while its deleted row is being invalidated.
+                    synchronized (registrationLock) {
+                        pendingCodes.remove(target);
+                        targetCodePool.remove(target);
+                    }
                 }
             }) > 0) {
                 JdbcUtil.logSafely(() -> logger.info("Removed expired DB lock(target={})", target));

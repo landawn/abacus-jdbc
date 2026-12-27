@@ -16,8 +16,10 @@
 package com.landawn.abacus.jdbc;
 
 import java.util.ArrayDeque;
-import java.util.HashSet;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Delayed;
 import java.util.concurrent.ExecutionException;
@@ -85,6 +87,19 @@ final class JdbcWorkerFactory implements ThreadFactory {
         // Track the handoff for this submission, including reentrant calls from a rejection handler.
         private static final ThreadLocal<ExecuteFrame> EXECUTE_FRAME = new ThreadLocal<>();
 
+        // Only a dequeue by ThreadPoolExecutor is followed by afterExecute or worker retirement.
+        // getQueue() also allows application code (including a running task) to take work directly.
+        private static final ThreadLocal<WorkerState> WORKER = new ThreadLocal<>();
+
+        private static final class WorkerState {
+            final ElasticThreadPoolExecutor pool;
+            boolean ownsTask;
+
+            WorkerState(final ElasticThreadPoolExecutor pool) {
+                this.pool = pool;
+            }
+        }
+
         private static final class ExecuteFrame {
             final ElasticThreadPoolExecutor pool;
             final Runnable command;
@@ -145,9 +160,17 @@ final class JdbcWorkerFactory implements ThreadFactory {
             @Override
             public Thread newThread(final Runnable worker) {
                 return delegate.newThread(() -> {
+                    final WorkerState state = new WorkerState(pool);
+                    WORKER.set(state);
                     try {
                         worker.run();
                     } finally {
+                        WORKER.remove();
+                        // A caller can reuse getThreadFactory() for its own thread. A task it took
+                        // directly from this queue has no matching afterExecute callback.
+                        if (state.ownsTask) {
+                            pool.nonQueuedTasks.decrementAndGet();
+                        }
                         // The pool no longer counts this worker.
                         ((ElasticTaskQueue) pool.getQueue()).forgetRetiredWorker();
                         pool.startWorkerForQueuedTask();
@@ -288,7 +311,14 @@ final class JdbcWorkerFactory implements ThreadFactory {
         }
 
         @Override
+        protected void beforeExecute(final Thread thread, final Runnable task) {
+            WORKER.get().ownsTask = true;
+            super.beforeExecute(thread, task);
+        }
+
+        @Override
         protected void afterExecute(final Runnable r, final Throwable t) {
+            WORKER.get().ownsTask = false;
             nonQueuedTasks.decrementAndGet();
             super.afterExecute(r, t);
         }
@@ -310,7 +340,7 @@ final class JdbcWorkerFactory implements ThreadFactory {
         // queued for it in between would wait for a busy worker to finish although the pool could still grow. Each worker
         // removes itself when it ends: an idle pool must not hold ended threads, whose context class loader a task may
         // have replaced.
-        private final HashSet<Thread> retiringWorkers = new HashSet<>();
+        private final Set<Thread> retiringWorkers = Collections.newSetFromMap(new IdentityHashMap<>(2));
         private volatile ElasticThreadPoolExecutor pool;
 
         /** A worker's own wake-up; {@code parked} is {@code true} while it is in {@code idleWorkers}. */
@@ -436,11 +466,16 @@ final class JdbcWorkerFactory implements ThreadFactory {
             IdleWorker self = null;
             Runnable task = null;
             try {
+                final ElasticThreadPoolExecutor executor = pool;
+                final var state = ElasticThreadPoolExecutor.WORKER.get();
+                final boolean worker = state != null && state.pool == executor && !state.ownsTask;
                 // The pool kept this worker after all: it is the last one and work is queued, or timeouts were switched off.
-                retiringWorkers.remove(Thread.currentThread());
+                if (worker) {
+                    retiringWorkers.remove(Thread.currentThread());
+                }
                 while ((task = super.poll()) == null) {
                     if (timed && remainingNanos <= 0) {
-                        if (pool != null) {
+                        if (worker) {
                             retiringWorkers.add(Thread.currentThread());
                         }
                         return null;
@@ -458,8 +493,8 @@ final class JdbcWorkerFactory implements ThreadFactory {
                         self.wakeUp.await();
                     }
                 }
-                final ElasticThreadPoolExecutor executor = pool;
-                if (executor != null) {
+                if (worker) {
+                    state.ownsTask = true;
                     executor.nonQueuedTasks.incrementAndGet();
                 }
                 return task;

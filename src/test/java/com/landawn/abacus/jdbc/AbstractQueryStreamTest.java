@@ -22,6 +22,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.InputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -58,6 +59,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import com.landawn.abacus.annotation.Column;
+import com.landawn.abacus.annotation.Type;
 import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.util.Dataset;
@@ -69,6 +71,18 @@ import com.landawn.abacus.util.stream.Stream;
 class AbstractQueryStreamTest extends AbstractQueryTestSupport {
 
     public record Payload(Blob payload) {
+    }
+
+    public record PairedPayload(Blob payload, Blob other) {
+    }
+
+    public static final class StreamingPayload {
+        @Type(name = "Blob", scope = Type.Scope.PERSISTENCE)
+        public InputStream data;
+    }
+
+    public static final class NestedPayload {
+        public StreamingPayload nested;
     }
 
     @ParameterizedTest
@@ -156,8 +170,9 @@ class AbstractQueryStreamTest extends AbstractQueryTestSupport {
         verify(rs).close();
     }
 
-    @Test
-    void advancingWholeResultsProtectsEchoedInputsAndLeavesTheNextResultForDelivery() throws SQLException {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void advancingWholeResultsProtectsEchoedInputsAndLeavesTheNextResultForDelivery(final boolean bindAfterStreamCreation) throws SQLException {
         final ResultSet first = Mockito.mock(ResultSet.class);
         final ResultSet next = Mockito.mock(ResultSet.class);
         final Blob input = Mockito.mock(Blob.class);
@@ -172,8 +187,13 @@ class AbstractQueryStreamTest extends AbstractQueryTestSupport {
         when(next.next()).thenReturn(true, false);
         when(next.getBlob(1)).thenReturn(delivered);
 
-        query.setBlob(1, input);
+        if (!bindAfterStreamCreation) {
+            query.setBlob(1, input);
+        }
         try (Stream<List<Blob>> results = query.streamAllResultSets(Jdbc.ResultExtractor.toList(Jdbc.Columns.ColumnOne.GET_BLOB))) {
+            if (bindAfterStreamCreation) {
+                query.setBlob(1, input);
+            }
             final ObjIteratorEx<List<Blob>> iterator = (ObjIteratorEx<List<Blob>>) Stream.iteratorWithoutCloseWarning(results);
             iterator.advance(1);
             assertSame(delivered, iterator.next().getFirst());
@@ -183,6 +203,31 @@ class AbstractQueryStreamTest extends AbstractQueryTestSupport {
         verify(delivered, never()).free();
         verify(first).close();
         verify(next).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void lazyRowStreamPreservesAnInputBoundBeforeTheFirstRead(final boolean prefetch) throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final Blob input = mock(Blob.class);
+        when(preparedStatement.executeQuery()).thenReturn(rows);
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getObject(1)).thenReturn(input);
+        when(input.length()).thenReturn(1L);
+        when(input.getBytes(1, 1)).thenReturn(new byte[] { 42 });
+
+        try (Stream<Object> stream = query.stream(row -> JdbcUtil.getColumnValue(row, 1))) {
+            query.setBlob(1, input);
+            final Iterator<Object> iterator = Stream.iteratorWithoutCloseWarning(stream);
+            if (prefetch) {
+                assertTrue(iterator.hasNext());
+            }
+            assertArrayEquals(new byte[] { 42 }, (byte[]) iterator.next());
+        }
+
+        verify(preparedStatement).setBlob(1, input);
+        verify(input, never()).free();
+        verify(rows).close();
     }
 
     @ParameterizedTest
@@ -1051,6 +1096,403 @@ class AbstractQueryStreamTest extends AbstractQueryTestSupport {
         when(statement.getResultSet()).thenReturn(rows);
         when(statement.getUpdateCount()).thenReturn(-1);
         return statement;
+    }
+
+    @ParameterizedTest
+    @Tag("2025")
+    @ValueSource(strings = { "dataset", "biDataset", "list", "biList", "adapted", "class", "biClass" })
+    void terminalCloseFromAnotherThreadDiscardsPartialResult(final String kind) throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        final SQLXML shared = mock(SQLXML.class);
+        final PreparedStatement statement = statementOf(rows);
+        when(rows.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(1);
+        when(metadata.getColumnLabel(1)).thenReturn("payload");
+        when(rows.getObject(1)).thenReturn(shared);
+        final AtomicInteger delivered = new AtomicInteger();
+
+        try (PreparedQuery pq = new PreparedQuery(statement);
+             Stream<?> results = switch (kind) {
+                 case "dataset" -> pq.streamAllResultSets();
+                 case "biDataset" -> pq.streamAllResultSets(Jdbc.BiResultExtractor.TO_DATASET);
+                 case "list" -> pq.streamAllResultSets(Jdbc.ResultExtractor.toList(Jdbc.BiRowMapper.TO_ARRAY.toRowMapper()));
+                 case "biList" -> pq.streamAllResultSets(Jdbc.BiResultExtractor.toList(Jdbc.BiRowMapper.TO_ARRAY));
+                 case "adapted" -> pq.streamAllResultSets(Jdbc.ResultExtractor.toList(Jdbc.BiRowMapper.TO_ARRAY.toRowMapper()).toBiResultExtractor());
+                 case "class" -> pq.streamAllResultSets(Jdbc.ResultExtractor.toList(Object[].class));
+                 default -> pq.streamAllResultSets(Jdbc.BiResultExtractor.toList(Object[].class));
+             }) {
+            when(rows.next()).thenReturn(true, true).thenAnswer(invocation -> {
+                // Synchronize the close with the third driver call, without a timing assumption.
+                closeOnAnotherThread(results);
+                verify(rows, never()).close();
+                return true;
+            }).thenReturn(true, false);
+            results.forEach(value -> delivered.incrementAndGet());
+        }
+        assertEquals(0, delivered.get());
+        verify(rows, times(3)).next();
+        verify(rows, times(2)).getObject(1);
+        verify(shared).free();
+        verify(rows).close();
+        verify(statement).close();
+    }
+
+    @ParameterizedTest
+    @Tag("2025")
+    @ValueSource(strings = { "next", "count", "advance", "close" })
+    void wholeResultLookaheadTransfersOwnershipOnlyOnNext(final String operation) throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final Blob blob = mock(Blob.class);
+        final Blob bound = mock(Blob.class);
+        when(rows.next()).thenReturn(true, true, false);
+        when(rows.getBlob(1)).thenReturn(bound, blob);
+        try (PreparedQuery pq = new PreparedQuery(statementOf(rows));
+             Stream<List<Blob>> results = pq.streamAllResultSets(Jdbc.ResultExtractor.toList(Jdbc.Columns.ColumnOne.GET_BLOB))) {
+            pq.setBlob(1, bound);
+            final ObjIteratorEx<List<Blob>> iterator = (ObjIteratorEx<List<Blob>>) Stream.iteratorWithoutCloseWarning(results);
+            verify(rows, never()).next();
+            assertTrue(iterator.hasNext());
+            assertTrue(iterator.hasNext());
+            verify(rows, times(3)).next();
+            verify(blob, never()).free();
+            switch (operation) {
+                case "next" -> assertSame(blob, iterator.next().getLast());
+                case "count" -> assertEquals(1, iterator.count());
+                case "advance" -> iterator.advance(1);
+                default -> results.close();
+            }
+            assertFalse(iterator.hasNext());
+        }
+        verify(bound, never()).free();
+        verify(blob, times("next".equals(operation) ? 0 : 1)).free();
+        verify(rows).close();
+    }
+
+    private static ResultSet beanRows(final String... labels) throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        when(rows.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(labels.length);
+        for (int i = 0; i < labels.length; i++) {
+            when(metadata.getColumnLabel(i + 1)).thenReturn(labels[i]);
+        }
+        return rows;
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "query,close", "biQuery,close", "statement,close", "biStatement,close", "query,next", "biQuery,next", "statement,next", "biStatement,next",
+            "query,advance", "biQuery,count" })
+    void prefetchedBeanListsTransferHandlesOnlyOnNext(final String source, final String operation) throws SQLException {
+        final ResultSet rows = beanRows("payload");
+        final PreparedStatement statement = statementOf(rows);
+        final Blob shared = mock(Blob.class);
+        when(rows.next()).thenReturn(true, true, false);
+        when(rows.getBlob(1)).thenReturn(shared);
+
+        try (Stream<List<Payload>> results = switch (source) {
+            case "query" -> new PreparedQuery(statement).streamAllResultSets(Jdbc.ResultExtractor.toList(Payload.class));
+            case "biQuery" -> new PreparedQuery(statement).streamAllResultSets(Jdbc.BiResultExtractor.toList(Payload.class));
+            case "statement" -> JdbcUtil.streamAllResultSets(statement, Jdbc.ResultExtractor.toList(Payload.class));
+            default -> JdbcUtil.streamAllResultSets(statement, Jdbc.BiResultExtractor.toList(Payload.class));
+        }) {
+            final ObjIteratorEx<List<Payload>> iterator = (ObjIteratorEx<List<Payload>>) Stream.iteratorWithoutCloseWarning(results);
+            assertTrue(iterator.hasNext());
+            assertTrue(iterator.hasNext());
+            verify(rows, times(2)).getBlob(1);
+            verify(shared, never()).free();
+            switch (operation) {
+                case "next" -> {
+                    final List<Payload> delivered = iterator.next();
+                    assertSame(shared, delivered.getFirst().payload());
+                    assertSame(shared, delivered.getLast().payload());
+                }
+                case "advance" -> iterator.advance(1);
+                case "count" -> assertEquals(1, iterator.count());
+                default -> results.close();
+            }
+        }
+        verify(shared, times("next".equals(operation) ? 0 : 1)).free();
+        verify(rows).close();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,cancel", "true,cancel", "false,failure", "true,failure" })
+    void incompleteBeanListsReleaseBothEarlierRowsAndThePendingRow(final boolean labels, final String stop) throws SQLException {
+        final ResultSet rows = beanRows("payload", "other");
+        final Blob complete = mock(Blob.class);
+        final Blob pending = mock(Blob.class);
+        final SQLException failure = new SQLException("second row");
+        when(rows.next()).thenReturn(true, true, false);
+        when(rows.getBlob(1)).thenReturn(complete, pending);
+        try (PreparedQuery pq = new PreparedQuery(statementOf(rows));
+             Stream<List<PairedPayload>> results = labels ? pq.streamAllResultSets(Jdbc.BiResultExtractor.toList(PairedPayload.class))
+                     : pq.streamAllResultSets(Jdbc.ResultExtractor.toList(PairedPayload.class))) {
+            // The second row has already acquired its first locator when its last getter is interrupted.
+            when(rows.getBlob(2)).thenReturn(complete).thenAnswer(invocation -> {
+                if ("failure".equals(stop)) {
+                    throw failure;
+                }
+                closeOnAnotherThread(results);
+                return pending;
+            });
+            final Iterator<List<PairedPayload>> iterator = Stream.iteratorWithoutCloseWarning(results);
+            if ("failure".equals(stop)) {
+                assertSame(failure, assertThrows(UncheckedSQLException.class, iterator::hasNext).getCause());
+            } else {
+                assertFalse(iterator.hasNext());
+            }
+        }
+        verify(rows, times(2)).next();
+        verify(complete).free();
+        verify(pending).free();
+        verify(rows).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void discardingALaterBeanListPreservesBoundAndPreviouslyDeliveredHandles(final boolean labels) throws SQLException {
+        final ResultSet first = beanRows("payload");
+        final ResultSet second = beanRows("payload");
+        final Blob input = mock(Blob.class);
+        final Blob delivered = mock(Blob.class);
+        final Blob owned = mock(Blob.class);
+        when(preparedStatement.execute()).thenReturn(true);
+        when(preparedStatement.getResultSet()).thenReturn(first, second);
+        when(preparedStatement.getMoreResults(Statement.KEEP_CURRENT_RESULT)).thenReturn(true, false);
+        when(preparedStatement.getUpdateCount()).thenReturn(-1);
+        when(first.next()).thenReturn(true, false);
+        when(first.getBlob(1)).thenReturn(delivered);
+        when(second.next()).thenReturn(true, true, true, false);
+        when(second.getBlob(1)).thenReturn(input, delivered, owned);
+
+        try (Stream<List<Payload>> results = labels ? query.streamAllResultSets(Jdbc.BiResultExtractor.toList(Payload.class))
+                : query.streamAllResultSets(Jdbc.ResultExtractor.toList(Payload.class))) {
+            query.setBlob(1, input);
+            final Iterator<List<Payload>> iterator = Stream.iteratorWithoutCloseWarning(results);
+            assertTrue(iterator.hasNext());
+            assertSame(delivered, iterator.next().getFirst().payload());
+            assertTrue(iterator.hasNext());
+        }
+        verify(input, never()).free();
+        verify(delivered, never()).free();
+        verify(owned).free();
+    }
+
+    @Test
+    void aBeanReadByTheFilterOnTheSameCursorStaysWithTheFilter() throws SQLException {
+        final ResultSet rows = beanRows("payload");
+        final Blob retained = mock(Blob.class);
+        final Blob abandoned = mock(Blob.class);
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getBlob(1)).thenReturn(retained, abandoned);
+        final Jdbc.BiRowMapper<Payload> mapper = Jdbc.BiRowMapper.to(Payload.class);
+        final AtomicReference<Payload> saved = new AtomicReference<>();
+        final Jdbc.BiRowFilter filter = (rs, labels) -> {
+            saved.set(mapper.apply(rs, labels));
+            return true;
+        };
+
+        try (PreparedQuery pq = new PreparedQuery(statementOf(rows));
+             Stream<List<Payload>> results = pq.streamAllResultSets(Jdbc.BiResultExtractor.toList(filter, mapper))) {
+            assertTrue(Stream.iteratorWithoutCloseWarning(results).hasNext());
+        }
+        assertSame(retained, saved.get().payload());
+        verify(retained, never()).free();
+        verify(abandoned).free();
+    }
+
+    @Test
+    void discardedNestedBeanStreamsCloseWithoutFreeingTheBoundLocator() throws Exception {
+        final ResultSet rows = beanRows("nested.data");
+        final Blob borrowed = mock(Blob.class);
+        final Blob owned = mock(Blob.class);
+        final InputStream first = mock(InputStream.class);
+        final InputStream second = mock(InputStream.class);
+        when(borrowed.getBinaryStream()).thenReturn(first);
+        when(owned.getBinaryStream()).thenReturn(second);
+        when(rows.next()).thenReturn(true, true, false);
+        when(rows.getBlob(1)).thenReturn(borrowed, owned);
+
+        try (PreparedQuery pq = new PreparedQuery(statementOf(rows));
+             Stream<List<NestedPayload>> results = pq.streamAllResultSets(Jdbc.ResultExtractor.toList(NestedPayload.class))) {
+            pq.setBlob(1, borrowed);
+            assertTrue(Stream.iteratorWithoutCloseWarning(results).hasNext());
+        }
+        verify(first).close();
+        verify(second).close();
+        verify(borrowed, never()).free();
+        verify(owned).free();
+    }
+
+    @Test
+    void cleanupFailuresFromBeanHandlesPreserveTheOriginalReadFailure() throws SQLException {
+        final ResultSet rows = beanRows("payload", "other");
+        final Blob broken = mock(Blob.class);
+        final Blob other = mock(Blob.class);
+        final SQLException read = new SQLException("read");
+        final SQLException release = new SQLException("release");
+        when(rows.next()).thenReturn(true).thenThrow(read);
+        when(rows.getBlob(1)).thenReturn(broken);
+        when(rows.getBlob(2)).thenReturn(other);
+        doThrow(release).when(broken).free();
+
+        try (PreparedQuery pq = new PreparedQuery(statementOf(rows));
+             Stream<List<PairedPayload>> results = pq.streamAllResultSets(Jdbc.ResultExtractor.toList(PairedPayload.class))) {
+            final Iterator<?> iterator = Stream.iteratorWithoutCloseWarning(results);
+            final UncheckedSQLException failure = assertThrows(UncheckedSQLException.class, iterator::hasNext);
+            assertSame(read, failure.getCause());
+            // The stream adapts the checked read error before the iterator releases its buffered handles.
+            assertEquals(List.of(release), List.of(failure.getSuppressed()));
+        }
+        verify(broken).free();
+        verify(other).free();
+    }
+
+    @Test
+    void prefetchedBuilderBeansProtectHandlesLentByCustomGettersEvenWhenAliased() throws SQLException {
+        final ResultSet rows = beanRows("payload", "other");
+        final Blob shared = mock(Blob.class);
+        final Blob owned = mock(Blob.class);
+        when(rows.next()).thenReturn(true, true, false);
+        when(rows.getBlob(1)).thenReturn(shared, owned);
+        final var mapper = Jdbc.BiRowMapper.builder().get("payload", Jdbc.ColumnGetter.GET_BLOB).get("other", (rs, i) -> shared).to(PairedPayload.class);
+        try (PreparedQuery pq = new PreparedQuery(statementOf(rows));
+             Stream<List<PairedPayload>> results = pq.streamAllResultSets(Jdbc.BiResultExtractor.toList(mapper))) {
+            assertTrue(Stream.iteratorWithoutCloseWarning(results).hasNext());
+        }
+        verify(shared, never()).free();
+        verify(owned).free();
+    }
+
+    @ParameterizedTest
+    @Tag("2025")
+    @ValueSource(booleans = { false, true })
+    void countingACancelledListStopsEvenWhenTheFilterRejectsEveryRow(final boolean labels) throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final Jdbc.RowFilter filter = row -> row.getBoolean(1);
+        final var extractor = Jdbc.ResultExtractor.toList(filter, Jdbc.RowMapper.toDisposableObjArray());
+        try (PreparedQuery pq = new PreparedQuery(statementOf(rows));
+             Stream<?> results = labels ? pq.streamAllResultSets(extractor.toBiResultExtractor()) : pq.streamAllResultSets(extractor)) {
+            when(rows.next()).thenReturn(true, true, false);
+            when(rows.getBoolean(1)).thenAnswer(invocation -> {
+                results.close();
+                return false;
+            });
+            assertEquals(0, results.count());
+        }
+        verify(rows).next();
+        verify(rows).getBoolean(1);
+        verify(rows, never()).getObject(1);
+        verify(rows).close();
+    }
+
+    @ParameterizedTest
+    @Tag("2025")
+    @ValueSource(strings = { "dataset", "biDataset", "list", "biList", "custom" })
+    void closeDuringLabelLookupKeepsTheDriverFailurePrimary(final String kind) throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        final SQLException drain = new SQLException("deferred error");
+        when(rows.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(2);
+        when(rows.next()).thenReturn(true, false);
+        final ResultSet cursor = ResultSetProxy.wrap(rows, false, () -> {
+            rows.close();
+            throw drain;
+        });
+        final Stream<ResultSet> source = Stream.of(cursor);
+        try (Stream<?> results = switch (kind) {
+            case "dataset" -> AbstractQuery.extractResults(source, Jdbc.ResultExtractor.TO_DATASET);
+            case "biDataset" -> AbstractQuery.extractResults(source, Jdbc.BiResultExtractor.TO_DATASET);
+            case "list" -> AbstractQuery.extractResults(source, Jdbc.ResultExtractor.toList(Object[].class));
+            case "biList" -> AbstractQuery.extractResults(source, Jdbc.BiResultExtractor.toList(Object[].class));
+            default -> AbstractQuery.extractResults(source, (rs, labels) -> rs.getInt(1));
+        }) {
+            when(metadata.getColumnLabel(1)).thenAnswer(invocation -> {
+                results.close();
+                return "id";
+            });
+            assertSame(drain, assertThrows(UncheckedSQLException.class, results::toList).getCause());
+        }
+        verify(metadata, never()).getColumnLabel(2);
+        verify(rows, never()).getInt(1);
+        verify(rows).close();
+    }
+
+    @Test
+    @Tag("2025")
+    void closeAfterLookaheadPreservesHandleAndSourceFailures() throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final Blob blob = mock(Blob.class);
+        final SQLException free = new SQLException("free");
+        final RuntimeException close = new IllegalStateException("close");
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getBlob(1)).thenReturn(blob);
+        Mockito.doThrow(free).when(blob).free();
+        final Stream<ResultSet> source = Stream.of(rows).onClose(() -> {
+            throw close;
+        });
+        try (Stream<List<Blob>> results = AbstractQuery.extractResults(source, Jdbc.ResultExtractor.toList(Jdbc.Columns.ColumnOne.GET_BLOB))) {
+            assertTrue(Stream.iteratorWithoutCloseWarning(results).hasNext());
+            final UncheckedSQLException failure = assertThrows(UncheckedSQLException.class, results::close);
+            assertSame(free, failure.getCause());
+            assertEquals(List.of(close), List.of(failure.getSuppressed()));
+        }
+        verify(blob).free();
+    }
+
+    @Test
+    @Tag("2025")
+    void cancellationCannotSwallowAnExceptionFromTheMapper() throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final NoSuchElementException failure = new NoSuchElementException("user callback");
+        when(rows.next()).thenReturn(true, false);
+        try (PreparedQuery pq = new PreparedQuery(statementOf(rows));
+             Stream<?> results = pq.streamAllResultSets(Jdbc.ResultExtractor.toList(row -> row.getInt(1)))) {
+            when(rows.getInt(1)).thenAnswer(invocation -> {
+                results.close();
+                throw failure;
+            });
+            assertSame(failure, assertThrows(NoSuchElementException.class, results::toList));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false,next", "true,next", "false,column", "true,column", "false,end", "true,end" })
+    void closingDuringDatasetReadStopsFetchingAndReleasesPartialRows(final boolean withLabels, final String stage) throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        final PreparedStatement statement = statementOf(rows);
+        final SQLXML shared = mock(SQLXML.class);
+        when(rows.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnCount()).thenReturn(2);
+        when(metadata.getColumnLabel(1)).thenReturn("firstCol");
+        when(metadata.getColumnLabel(2)).thenReturn("secondCol");
+
+        try (PreparedQuery pq = new PreparedQuery(statement);
+             Stream<Dataset> stream = withLabels ? pq.streamAllResultSets(Jdbc.BiResultExtractor.TO_DATASET) : pq.streamAllResultSets()) {
+            when(rows.next()).thenReturn(true).thenAnswer(invocation -> {
+                if (!stage.equals("column")) {
+                    stream.close();
+                }
+                return !stage.equals("end");
+            }).thenReturn(false);
+            when(rows.getObject(1)).thenReturn(shared).thenAnswer(invocation -> {
+                stream.close();
+                return shared;
+            });
+
+            final Iterator<Dataset> iterator = Stream.iteratorWithoutCloseWarning(stream);
+            assertThrows(NoSuchElementException.class, iterator::next);
+            assertFalse(iterator.hasNext());
+            verify(rows, times(2)).next();
+            verify(rows, times(stage.equals("column") ? 2 : 1)).getObject(1);
+            verify(rows).getObject(2);
+            verify(shared).free();
+            verify(rows).close();
+            verify(statement).close();
+        }
     }
 
     @ParameterizedTest

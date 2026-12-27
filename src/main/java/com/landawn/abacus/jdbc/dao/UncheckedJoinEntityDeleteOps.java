@@ -288,11 +288,10 @@ sealed interface UncheckedJoinEntityDeleteOps<T, TD extends UncheckedDao<T, TD>>
     @Override
     default int deleteJoinEntities(final T entity, final Collection<String> joinEntityPropNames, final boolean inParallel) throws IllegalArgumentException,
             IllegalStateException, RejectedExecutionException, UncheckedInterruptedException, UncheckedSQLException, ArithmeticException {
-        if (inParallel) {
-            N.checkArgNotNull(entity, cs.entity);
-            return deleteJoinEntities(entity, JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames), executor());
-        } else {
-            return deleteJoinEntities(entity, joinEntityPropNames);
+        try {
+            return JoinEntityDeleteOps.super.deleteJoinEntities(entity, joinEntityPropNames, inParallel);
+        } catch (final SQLException e) {
+            throw new UncheckedSQLException(e);
         }
     }
 
@@ -419,10 +418,10 @@ sealed interface UncheckedJoinEntityDeleteOps<T, TD extends UncheckedDao<T, TD>>
     default int deleteJoinEntities(final Collection<T> entities, final Collection<String> joinEntityPropNames, final boolean inParallel)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException, UncheckedInterruptedException, UncheckedSQLException,
             ArithmeticException {
-        if (inParallel) {
-            return deleteJoinEntities(DaoUtil.snapshotJoinOwners(entities), JoinEntityReadOps.snapshotJoinEntityPropNames(joinEntityPropNames), executor());
-        } else {
-            return deleteJoinEntities(entities, joinEntityPropNames);
+        try {
+            return JoinEntityDeleteOps.super.deleteJoinEntities(entities, joinEntityPropNames, inParallel);
+        } catch (final SQLException e) {
+            throw new UncheckedSQLException(e);
         }
     }
 
@@ -668,10 +667,10 @@ sealed interface UncheckedJoinEntityDeleteOps<T, TD extends UncheckedDao<T, TD>>
     @Override
     default int deleteAllJoinEntities(final Collection<T> entities, final boolean inParallel) throws IllegalArgumentException, IllegalStateException,
             RejectedExecutionException, UncheckedInterruptedException, UncheckedSQLException, ArithmeticException {
-        if (inParallel) {
-            return deleteAllJoinEntities(DaoUtil.snapshotJoinOwners(entities), executor());
-        } else {
-            return deleteAllJoinEntities(entities);
+        try {
+            return JoinEntityDeleteOps.super.deleteAllJoinEntities(entities, inParallel);
+        } catch (final SQLException e) {
+            throw new UncheckedSQLException(e);
         }
     }
 

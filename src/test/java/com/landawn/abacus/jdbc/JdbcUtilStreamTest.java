@@ -280,6 +280,30 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void datasetCancellationCannotMaskADeferredCursorError(final boolean labels) throws SQLException {
+        final java.sql.SQLXML handle = mock(java.sql.SQLXML.class);
+        final SQLException drain = new SQLException("drain");
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("item");
+        when(mockResultSet.next()).thenReturn(true, false);
+        final ResultSet cursor = ResultSetProxy.wrap(mockResultSet, false, () -> {
+            mockResultSet.close();
+            throw drain;
+        });
+        try (Stream<Dataset> results = labels ? AbstractQuery.extractResults(Stream.of(cursor), Jdbc.BiResultExtractor.TO_DATASET)
+                : AbstractQuery.extractResults(Stream.of(cursor), Jdbc.ResultExtractor.TO_DATASET)) {
+            when(mockResultSet.getObject(1)).thenAnswer(invocation -> {
+                results.close();
+                return handle;
+            });
+            assertSame(drain, assertThrows(UncheckedSQLException.class, results::toList).getCause());
+        }
+        verify(handle).free();
+        verify(mockResultSet).close();
+    }
+
+    @ParameterizedTest
     @CsvSource({ "true,true", "true,false", "false,true", "false,false" })
     void streamedDatasetDeferredCloseFailureHonorsExtractorOwnership(final boolean labels, final boolean builtIn) throws SQLException {
         final java.sql.Array handle = mock(java.sql.Array.class);

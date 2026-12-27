@@ -210,6 +210,72 @@ class JdbcUtilOutParameterTest extends JdbcUtilTestSupport {
 
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
+    void nullOutputCannotReleaseAnArrayDeliveredUnderAnotherKey(final boolean nullFirst) throws SQLException {
+        final java.sql.Array shared = mock(java.sql.Array.class);
+        when(mockCallableStatement.getArray(1)).thenReturn(shared);
+        when(mockCallableStatement.getArray("items")).thenReturn(shared);
+        when(mockCallableStatement.wasNull()).thenReturn(nullFirst, !nullFirst);
+
+        final OutParamResult result = JdbcUtil.getOutParameters(mockCallableStatement, List.of(OutParam.of(1, Types.ARRAY), OutParam.of("items", Types.ARRAY)));
+
+        assertSame(nullFirst ? null : shared, result.getOutParamValue(1));
+        assertSame(nullFirst ? shared : null, result.getOutParamValue("items"));
+        verify(shared, never()).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void repeatedNullHandlesAreReleasedOnceEvenWhenALaterGetterFails(final boolean fails) throws SQLException {
+        final java.sql.SQLXML shared = mock(java.sql.SQLXML.class);
+        when(mockCallableStatement.getSQLXML(1)).thenReturn(shared);
+        when(mockCallableStatement.getSQLXML(2)).thenReturn(shared);
+        when(mockCallableStatement.wasNull()).thenReturn(true, true, false);
+        final List<OutParam> params = List.of(OutParam.of(1, Types.SQLXML), OutParam.of(2, Types.SQLXML), OutParam.of(3, Types.INTEGER));
+
+        if (fails) {
+            final SQLException read = new SQLException("getInt");
+            when(mockCallableStatement.getInt(3)).thenThrow(read);
+            assertSame(read, assertThrows(SQLException.class, () -> JdbcUtil.getOutParameters(mockCallableStatement, params)));
+        } else {
+            final OutParamResult result = JdbcUtil.getOutParameters(mockCallableStatement, params);
+            assertNull(result.getOutParamValue(1));
+            assertNull(result.getOutParamValue(2));
+        }
+        verify(shared).free();
+    }
+
+    @Test
+    void nullOutputPreservesBorrowedValuesDisplacedFromMixedRows() throws SQLException {
+        final java.sql.SQLXML borrowed = mock(java.sql.SQLXML.class);
+        final Jdbc.MixedRows<Object[]> prior = new Jdbc.MixedRows<>();
+        prior.add(new Object[] { "replacement" });
+        prior.remember(List.of(borrowed));
+        when(mockCallableStatement.getSQLXML(1)).thenReturn(borrowed);
+        when(mockCallableStatement.wasNull()).thenReturn(true);
+
+        final List<OutParam> params = List.of(OutParam.of(1, Types.SQLXML));
+        final OutParamResult result = JdbcUtil.readOutParameters(mockCallableStatement, params, JdbcUtil.newOutParameterMap(params), prior,
+                Jdbc.ResultShape.ROWS);
+        assertNull(result.getOutParamValue(1));
+        verify(borrowed, never()).free();
+    }
+
+    @Test
+    void nullArrayOutputCanShareAHandleWithACursorCell() throws SQLException {
+        final java.sql.Array array = mock(java.sql.Array.class);
+        stubCursorWithHandles(array, mock(java.sql.SQLXML.class));
+        when(mockCallableStatement.getArray(2)).thenReturn(array);
+        when(mockCallableStatement.wasNull()).thenReturn(false, true);
+
+        final OutParamResult result = JdbcUtil.getOutParameters(mockCallableStatement, List.of(OutParam.of(1, Types.REF_CURSOR), OutParam.of(2, Types.ARRAY)));
+        final Dataset rows = result.getOutParamValue(1);
+        assertSame(array, rows.get(0, 0));
+        assertNull(result.getOutParamValue(2));
+        verify(array, never()).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
     void aHandleReturnedForTwoOutputKeysIsFreedOnceIfALaterReadFails(final boolean nullCheck) throws SQLException {
         final java.sql.Array shared = mock(java.sql.Array.class);
         final SQLException read = new SQLException("last output");
@@ -227,6 +293,24 @@ class JdbcUtilOutParameterTest extends JdbcUtilTestSupport {
         assertSame(read, assertThrows(SQLException.class, () -> JdbcUtil.getOutParameters(mockCallableStatement, parameters)));
         verify(shared).free();
         assertArrayEquals(new Throwable[] { cleanup }, read.getSuppressed());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void failingOutCursorReleasesHandlesSharedWithAnEarlierOutputOnce(final boolean nullFirst) throws SQLException {
+        final java.sql.Array shared = mock(java.sql.Array.class);
+        final java.sql.SQLXML other = mock(java.sql.SQLXML.class);
+        final SQLException read = new SQLException("third cell");
+        stubCursorWithHandles(shared, other);
+        when(mockCallableStatement.getArray("items")).thenReturn(shared);
+        when(mockCallableStatement.wasNull()).thenReturn(nullFirst, false);
+        when(mockResultSet.getObject(3)).thenThrow(read);
+        final List<OutParam> parameters = List.of(OutParam.of("items", Types.ARRAY), OutParam.of(1, Types.REF_CURSOR));
+
+        assertSame(read, assertThrows(SQLException.class, () -> JdbcUtil.getOutParameters(mockCallableStatement, parameters)));
+        verify(shared).free();
+        verify(other).free();
+        verify(mockResultSet).close();
     }
 
     @ParameterizedTest

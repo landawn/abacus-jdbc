@@ -557,24 +557,45 @@ class ResultSetProxyObjectMappingTest extends ResultSetProxyTestSupport {
 
     @ParameterizedTest
     @ValueSource(strings = { "java.sql.Timestamp", "oracle.sql.TIMESTAMP", "oracle.sql.TIMESTAMPTZ", "oracle.sql.TIMESTAMPLTZ" })
-    void getObject_oracleZonedTimestamp_cachesTemporalMetadataAcrossRows(final String declaredType) throws SQLException {
+    void oracleTimestampsDeferTheDeclaredTypeLookupUntilTheFirstDate(final String declaredType) throws SQLException {
         final ResultSetMetaData meta = mock(ResultSetMetaData.class);
         when(meta.getColumnCount()).thenReturn(1);
         when(meta.getColumnClassName(1)).thenReturn(declaredType);
         when(delegate.getMetaData()).thenReturn(meta);
         when(delegate.findColumn("created")).thenReturn(1);
         final Object zoned = "oracle.sql.TIMESTAMPTZ".equals(declaredType) ? new oracle.sql.TIMESTAMPTZ() : new oracle.sql.TIMESTAMPLTZ();
-        when(delegate.getObject(1)).thenReturn(zoned);
+        when(delegate.getObject(1)).thenReturn(zoned, zoned, zoned, Date.valueOf("2024-02-29"), new oracle.sql.DATE());
         final Timestamp first = Timestamp.valueOf("2024-02-29 08:00:00.123456789");
         final Timestamp last = Timestamp.valueOf("2024-03-01 08:00:00.987654321");
-        when(delegate.getTimestamp(1)).thenReturn(first, null, last);
+        when(delegate.getTimestamp(1)).thenReturn(first, null, last, first, last);
 
         assertSame(first, proxy.getObject(1));
         assertNull(proxy.getObject("created"));
         assertSame(last, proxy.getObject("created"));
-        verify(delegate, times(3)).getObject(1);
-        verify(delegate, times(3)).getTimestamp(1);
+        verify(meta, never()).getColumnClassName(1);
+
+        assertSame(first, proxy.getObject("created"));
+        assertSame(last, proxy.getObject(1));
+        verify(delegate, times(5)).getObject(1);
+        verify(delegate, times(5)).getTimestamp(1);
         verify(meta).getColumnClassName(1);
+    }
+
+    @Test
+    void oracleTimestampLabelsDoNotRequireDriverMetadata() throws SQLException {
+        final Timestamp plain = Timestamp.valueOf("2024-02-29 08:00:00.123456789");
+        final Timestamp zoned = Timestamp.valueOf("2024-03-01 08:00:00.987654321");
+        when(delegate.getMetaData()).thenThrow(new SQLException("metadata unavailable"));
+        when(delegate.findColumn("created")).thenReturn(1);
+        when(delegate.getObject(1)).thenReturn(new oracle.sql.TIMESTAMP(plain), new oracle.sql.TIMESTAMPTZ(), new oracle.sql.TIMESTAMPLTZ());
+        when(delegate.getTimestamp(1)).thenReturn(zoned);
+
+        assertEquals(plain, proxy.getObject("created"));
+        assertSame(zoned, proxy.getObject("created"));
+        assertSame(zoned, proxy.getObject("created"));
+        verify(delegate, never()).getMetaData();
+        verify(delegate).findColumn("created");
+        verify(delegate, times(2)).getTimestamp(1);
     }
 
     @ParameterizedTest

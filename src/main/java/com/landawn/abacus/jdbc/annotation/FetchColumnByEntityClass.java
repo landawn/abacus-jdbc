@@ -100,7 +100,9 @@ public @interface FetchColumnByEntityClass {
      * }
      *
      * // DAO method
-     * @Query("SELECT id, name, email, COUNT(*) as login_count FROM users GROUP BY id, name, email")
+     * @Query("SELECT u.id, u.name, u.email, COUNT(l.user_id) AS login_count " +
+     *        "FROM users u LEFT JOIN user_logins l ON l.user_id = u.id " +
+     *        "GROUP BY u.id, u.name, u.email")
      * @FetchColumnByEntityClass(false)  // Use the default column-value mapping for every column
      * Dataset getUserLoginStats() throws SQLException;
      * }</pre>

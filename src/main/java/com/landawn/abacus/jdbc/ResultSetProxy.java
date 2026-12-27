@@ -100,15 +100,14 @@ final class ResultSetProxy implements ResultSet {
     /**
      * Lazily initialized cache of date conversion rules for each column index,
      * used by {@link #getObject(int)}. Sized to the column count plus one so it can be indexed
-     * directly by the 1-based JDBC column index; an entry stays {@code null} until the first
-     * non-null value is read for that column.
+     * directly by the 1-based JDBC column index. An entry stays {@code null} until a date
+     * needs to be interpreted using the declared column type.
      */
     private DateConversion[] columnGetters;
 
     /**
      * Lazily-initialized cache of resolved indexes and date conversion rules for column labels.
-     * Indexes are cached even when a column contains only nulls; date conversion still waits
-     * for the first non-null value.
+     * Indexes are cached even when a column contains only nulls. Only dates require a conversion rule.
      */
     private Map<String, LabelGetter> columnGettersByLabel;
 
@@ -123,7 +122,7 @@ final class ResultSetProxy implements ResultSet {
     private ResultSetMetaData metaData;
 
     /**
-     * The resolved column index of one label and, once a non-null value has been read, its date conversion rule.
+     * The resolved column index of one label and its date conversion rule, if known.
      */
     private static final class LabelGetter {
         final int columnIndex;
@@ -141,7 +140,7 @@ final class ResultSetProxy implements ResultSet {
 
     // A driver's declared date class tells us how to interpret dates, never what the next row contains.
     private enum DateConversion {
-        UNRESOLVED, AS_DATE, AS_TIMESTAMP
+        AS_DATE, AS_TIMESTAMP
     }
 
     /**
@@ -1103,84 +1102,54 @@ final class ResultSetProxy implements ResultSet {
     private Object readValue(final int columnIndex, final LabelGetter label, final ResultSetMetaData knownMetadata, final DateConversion cachedGetter,
             final boolean noMetadata) throws SQLException {
         // Even a declared DATE or TIMESTAMP column can return text, a LOB or another type on later rows.
-        Object value = delegate.getObject(columnIndex);
-
-        if (value == null) {
-            return null; // A SQL NULL supplies no evidence about date conversion.
+        final Object value = delegate.getObject(columnIndex);
+        if (value == null || value instanceof String || value instanceof Number || value instanceof Timestamp || value instanceof Boolean) {
+            return value;
         }
 
-        DateConversion getter = DateConversion.UNRESOLVED;
-        boolean updateCache = cachedGetter == null;
-
-        if (!(value instanceof String || value instanceof Number || value instanceof Timestamp || value instanceof Boolean)) {
-            // Materialize and release a LOB before any further metadata access. A failed metadata lookup
-            // after getObject() used to leave the driver handle unfreed, even though LOBs need no metadata.
-            if (value instanceof final Blob blob) {
-                value = JdbcUtil.materializeBlob(blob);
-            } else if (value instanceof final Clob clob) {
-                value = JdbcUtil.materializeClob(clob);
-            } else {
-                final String className = value.getClass().getName();
-                final boolean oracleTimestamp = "oracle.sql.TIMESTAMP".equals(className);
-                final boolean zonedTimestamp = "oracle.sql.TIMESTAMPTZ".equals(className) || "oracle.sql.TIMESTAMPLTZ".equals(className);
-                final boolean oracleDate = className.startsWith("oracle.sql.DATE");
-
-                if (oracleTimestamp || zonedTimestamp || oracleDate || value instanceof Date) {
-                    if (cachedGetter != null && (oracleTimestamp || zonedTimestamp)) {
-                        // Oracle timestamps can be converted without another metadata lookup.
-                        return oracleTimestampValue(value, columnIndex);
-                    }
-                    if (cachedGetter == DateConversion.AS_DATE) {
-                        return oracleDate ? delegate.getDate(columnIndex) : value;
-                    }
-                    if (cachedGetter == DateConversion.AS_TIMESTAMP) {
-                        return delegate.getTimestamp(columnIndex);
-                    }
-
-                    // The index lookup may already have metadata that a closed wrapper cannot retain.
-                    final ResultSetMetaData metadata = knownMetadata != null || noMetadata ? knownMetadata : cachedMetaData();
-
-                    if (metadata == null) {
-                        // Without metadata there is no date conversion rule to cache. An Oracle DATE
-                        // carries a time of day (Oracle reports such a column as java.sql.Timestamp), so read it as one.
-                        return (oracleTimestamp || zonedTimestamp) ? oracleTimestampValue(value, columnIndex)
-                                : (oracleDate ? delegate.getTimestamp(columnIndex) : value);
-                    }
-
-                    final String declaredType = JdbcUtil.declaredColumnClassName(metadata, columnIndex);
-                    final boolean timestampColumn = JdbcUtil.isTimestampColumnClassName(declaredType);
-                    getter = timestampColumn ? DateConversion.AS_TIMESTAMP : DateConversion.AS_DATE;
-                    if (oracleTimestamp || zonedTimestamp) {
-                        value = oracleTimestampValue(value, columnIndex);
-                    } else if (timestampColumn) {
-                        value = delegate.getTimestamp(columnIndex);
-                    } else if (oracleDate) {
-                        value = delegate.getDate(columnIndex);
-                    }
-                    updateCache = true;
-                }
-            }
+        // Materialize a locator before any further driver call can fail and leave it unclaimed.
+        if (value instanceof final Blob blob) {
+            return JdbcUtil.materializeBlob(blob);
+        }
+        if (value instanceof final Clob clob) {
+            return JdbcUtil.materializeClob(clob);
         }
 
-        if (updateCache) {
-            if (label != null) {
-                label.getter = getter;
-            }
-
-            if (columnGetters != null && columnIndex > 0 && columnIndex < columnGetters.length) {
-                columnGetters[columnIndex] = getter;
-            }
+        final JdbcUtil.ColumnConversion conversion = JdbcUtil.ColumnConversion.of(value.getClass());
+        if (conversion == JdbcUtil.ColumnConversion.IDENTITY) {
+            return value;
+        }
+        if (conversion == JdbcUtil.ColumnConversion.ORACLE_TIMESTAMP || conversion == JdbcUtil.ColumnConversion.ORACLE_ZONED_TIMESTAMP) {
+            // The runtime class determines how to convert this timestamp, including a foreign
+            // Oracle driver copy. Leave the declared type unresolved until a date needs it.
+            return conversion.converters._1.apply(delegate, columnIndex, value);
         }
 
-        return value;
-    }
+        final boolean oracleDate = conversion == JdbcUtil.ColumnConversion.ORACLE_DATE;
+        if (cachedGetter == DateConversion.AS_DATE) {
+            return oracleDate ? delegate.getDate(columnIndex) : value;
+        }
+        if (cachedGetter == DateConversion.AS_TIMESTAMP) {
+            return delegate.getTimestamp(columnIndex);
+        }
 
-    // WHY the shared JdbcUtil converter instead of casting to oracle.sql.Datum here: an oracle.sql.TIMESTAMP of another copy
-    // of the Oracle driver (a web application's own ojdbc beside one visible to this library, or none visible here) cannot
-    // be cast to this library's Datum; the converter reads such a value, and TIMESTAMPTZ/TIMESTAMPLTZ (which need the
-    // connection's session time zone), through the driver's getTimestamp. It keeps both read paths converting alike.
-    private Object oracleTimestampValue(final Object value, final int columnIndex) throws SQLException {
-        return JdbcUtil.columnConvertersOf(value.getClass())._1.apply(delegate, columnIndex, value);
+        // The index lookup may already have metadata that a closed wrapper cannot retain.
+        final ResultSetMetaData metadata = knownMetadata != null || noMetadata ? knownMetadata : cachedMetaData();
+        if (metadata == null) {
+            // Oracle DATE carries a time of day. Preserve it when no declaration is available.
+            return oracleDate ? delegate.getTimestamp(columnIndex) : value;
+        }
+
+        final boolean timestamp = JdbcUtil.isTimestampColumnClassName(JdbcUtil.declaredColumnClassName(metadata, columnIndex));
+        final Object result = timestamp ? delegate.getTimestamp(columnIndex) : oracleDate ? delegate.getDate(columnIndex) : value;
+        final DateConversion getter = timestamp ? DateConversion.AS_TIMESTAMP : DateConversion.AS_DATE;
+        if (label != null) {
+            label.getter = getter;
+        }
+        if (columnGetters != null && columnIndex > 0 && columnIndex < columnGetters.length) {
+            columnGetters[columnIndex] = getter;
+        }
+        return result;
     }
 
     /**

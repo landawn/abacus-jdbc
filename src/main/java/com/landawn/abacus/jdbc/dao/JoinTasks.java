@@ -18,7 +18,6 @@ package com.landawn.abacus.jdbc.dao;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
@@ -29,11 +28,10 @@ import java.util.function.Function;
 
 import javax.sql.DataSource;
 
-import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.jdbc.JdbcUtil;
+import com.landawn.abacus.jdbc.JoinDelivery;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.ContinuableFuture;
-import com.landawn.abacus.util.Fn;
 import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.stream.Stream;
 
@@ -333,6 +331,11 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
         });
     }
 
+    static <R> R readJoined(final JoinEntityBase<?, ?> dao, final Throwables.Supplier<R, SQLException> read, final Throwables.Consumer<R, SQLException> loader)
+            throws SQLException {
+        return callPinned(dao, () -> JoinDelivery.read(dao instanceof final DaoBase<?, ?> base ? base : null, read, loader));
+    }
+
     /** Whether {@link #callPinned(JoinEntityBase, Throwables.Supplier)} is running for {@code dao} on this thread. */
     static boolean isReadingParent(final DaoBase<?, ?> dao) {
         return dao != null && READING_PARENT.get() == dao;
@@ -383,22 +386,10 @@ final class JoinTasks<R> implements Function<String, ContinuableFuture<R>> {
             return withPin(dao, ds, () -> {
                 final Stream<T> parent = dao.stream(selection, cond);
                 try {
-                    final Stream<List<T>> batches = parent.split(JdbcUtil.DEFAULT_BATCH_SIZE).onEach(batch -> {
-                        try {
-                            batchLoader.accept(batch);
-                        } catch (final SQLException e) {
-                            throw new UncheckedSQLException(e);
-                        }
-                    });
-                    if (ds == null) {
-                        return batches.flatmap(Fn.identity());
-                    }
-
-                    // Either iterator operation can fetch another page. Flatten outside the pin before invoking caller code.
-                    final Iterator<List<T>> iterator = Stream.iteratorWithoutCloseWarning(batches);
-                    return Stream.iterate(() -> withPin(dao, ds, iterator::hasNext), () -> withPin(dao, ds, iterator::next))
-                            .onClose(batches::close)
-                            .flatmap(Fn.identity());
+                    final JoinDelivery.Batches<T> batches = new JoinDelivery.Batches<>(dao, parent, batchLoader);
+                    // The loader fetches each batch under the captured route. Transfer individual rows
+                    // only on next(), so closing after hasNext() can still reclaim the whole batch.
+                    return Stream.iterate(batches::hasNext, batches::next).onClose(batches::close);
                 } catch (final Throwable failure) {
                     // Stream.defer can only close a successfully constructed pipeline.
                     try (parent) {

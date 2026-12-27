@@ -32,6 +32,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.function.Consumer;
 
 import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.annotation.JoinedBy;
@@ -861,20 +862,37 @@ public final class JoinInfo {
      */
     void loadSingle(final Object owner, final PreparedQuery query) throws SQLException {
         final Object entity = ownerEntity(owner);
+        JoinDelivery.loadChildren(this, List.of(owner), children -> loadSingle(owner, entity, query, children));
+    }
 
+    private void loadSingle(final Object owner, final Object entity, final PreparedQuery query, final BatchProjection children) throws SQLException {
         if (joinPropInfo.type.isCollection()) {
             final List<?> rows = query.list(referencedEntityClass);
             final Class<?> type = joinPropInfo.clazz;
 
             // These rows are private to this owner. Immutable list views can safely share them.
-            joinPropInfo.setPropValue(entity,
-                    type.isInstance(rows) || type == ImmutableList.class || type == ImmutableCollection.class ? Jdbc.finishCollectionRow(type, rows)
-                            : copyJoinCollection(rows));
+            final Object assigned = type.isInstance(rows) || type == ImmutableList.class || type == ImmutableCollection.class
+                    ? Jdbc.finishCollectionRow(type, rows)
+                    : copyJoinCollection(rows);
+            joinPropInfo.setPropValue(entity, assigned);
+            attachChildren(children, entity, (Collection<?>) assigned);
         } else if (joinPropInfo.type.isMap()) {
             final List<?> rows = loadAtMostTwoRows(query);
             setJoinMap(entity, rows.size() == 1 ? srcEntityKeyExtractor.apply(owner) : null, rows);
+            attachChildren(children, entity, rows);
         } else {
-            joinPropInfo.setPropValue(entity, query.setFetchSizeHint(1).findFirstOrNull(referencedEntityClass));
+            final Object child = query.setFetchSizeHint(1).findFirstOrNull(referencedEntityClass);
+            joinPropInfo.setPropValue(entity, child);
+            JoinDelivery.attached(children, entity, child);
+        }
+    }
+
+    private static void attachChildren(final BatchProjection children, final Object entity, final Collection<?> rows) {
+        if (children != null) {
+            // A set conversion can collapse rows. Associate only values in the collection that actually reached the parent.
+            for (final Object row : rows) {
+                JoinDelivery.attached(children, entity, row);
+            }
         }
     }
 
@@ -941,6 +959,11 @@ public final class JoinInfo {
      */
     void loadBatch(final List<?> entities, final PreparedQuery query, final Throwables.Function<List<?>, PreparedQuery, SQLException> queryForOwners)
             throws SQLException {
+        JoinDelivery.loadChildren(this, entities, children -> loadBatch(entities, query, queryForOwners, children));
+    }
+
+    void loadBatch(final List<?> entities, final PreparedQuery query, final Throwables.Function<List<?>, PreparedQuery, SQLException> queryForOwners,
+            final BatchProjection children) throws SQLException {
         final Map<Object, List<Object>> groups = query.query((rs, labels) -> {
             final Map<Object, List<Object>> byKey = N.newHashMap(entities.size());
             final int keyColumn = labels.size();
@@ -959,7 +982,7 @@ public final class JoinInfo {
 
         // Only publish associations once every query and its cleanup have succeeded.
         final Object[] ownerKeys = verifyKeyAliases && !groups.isEmpty() ? verifyOwnerKeys(entities, groups, queryForOwners) : null;
-        assignJoinPropEntities(entities, groups, ownerKeys);
+        assignJoinPropEntities(entities, groups, ownerKeys, children);
     }
 
     private static final Object MULTIPLE_OWNERS = new Object();
@@ -1407,7 +1430,7 @@ public final class JoinInfo {
             }
         }
 
-        assignJoinPropEntities(entities, groupedPropEntities, null);
+        assignJoinPropEntities(entities, groupedPropEntities, null, null);
     }
 
     /**
@@ -1476,7 +1499,7 @@ public final class JoinInfo {
         }
 
         N.checkArgNotNull(groupedPropEntities, cs.groupedPropEntities);
-        assignJoinPropEntities(entities, normalizeJoinKeys ? groupByContentKey(groupedPropEntities) : groupedPropEntities, null);
+        assignJoinPropEntities(entities, normalizeJoinKeys ? groupByContentKey(groupedPropEntities) : groupedPropEntities, null, null);
     }
 
     private boolean hasCompleteJoinKey(final Object joinKey) {
@@ -1491,9 +1514,10 @@ public final class JoinInfo {
      * @param entities the source entities to populate, or their owners captured by {@link #captureOwners(Collection)}
      * @param propEntitiesByKey the join entities grouped by {@link #comparisonKey(Object)}. May be {@code null} only when {@code entities} is empty
      * @param ownerKeys the owner keys captured during SQL verification, or {@code null} to read them here
+     * @param children the mapper's ownership records for this load, or {@code null} for an independent assignment
      */
-    private void assignJoinPropEntities(final Collection<?> entities, final Map<Object, List<Object>> propEntitiesByKey, final Object[] ownerKeys)
-            throws IllegalArgumentException, UnsupportedOperationException {
+    private void assignJoinPropEntities(final Collection<?> entities, final Map<Object, List<Object>> propEntitiesByKey, final Object[] ownerKeys,
+            final BatchProjection children) throws IllegalArgumentException, UnsupportedOperationException {
         if (entities.isEmpty()) {
             return;
         }
@@ -1522,11 +1546,16 @@ public final class JoinInfo {
                     }
                     reuse = assignedGroups.add(matchedPropEntities);
                 }
-                joinPropInfo.setPropValue(entity, reuse ? propEntities : copyJoinCollection(propEntities));
+                final Object assigned = reuse ? propEntities : copyJoinCollection(propEntities);
+                joinPropInfo.setPropValue(entity, assigned);
+                attachChildren(children, entity, (Collection<?>) assigned);
             } else if (isMapProp) {
                 setJoinMap(entity, joinKey, propEntities);
+                attachChildren(children, entity, propEntities);
             } else {
-                joinPropInfo.setPropValue(entity, propEntities.isEmpty() ? null : propEntities.get(0));
+                final Object child = propEntities.isEmpty() ? null : propEntities.get(0);
+                joinPropInfo.setPropValue(entity, child);
+                JoinDelivery.attached(children, entity, child);
             }
         }
     }
@@ -1700,6 +1729,10 @@ public final class JoinInfo {
      * @throws IllegalArgumentException as thrown by {@link #checkJoinKeys(Object)}
      */
     Object captureOwner(final Object entity) throws IllegalArgumentException {
+        if (srcPropInfos.length == 1) {
+            return new JoinOwner(entity, getJoinPropValue(srcPropInfos[0], entity));
+        }
+
         final Object[] keys = new Object[srcPropInfos.length];
 
         for (int i = 0; i < keys.length; i++) {
@@ -1738,26 +1771,47 @@ public final class JoinInfo {
         return owners;
     }
 
-    private static Object ownerEntity(final Object owner) {
+    // Only aliases of mapped child handles are of interest. Use the keys captured for SQL
+    // binding so even a stateful join-key accessor is still read just once.
+    void visitOwnerHandles(final List<?> owners, final Consumer<Object> visitor) {
+        for (final PropInfo prop : entityInfo.propInfoList) {
+            if (!BatchProjection.Handles.canRetainHandle(prop) || prop.isAnnotationPresent(JoinedBy.class)) {
+                continue;
+            }
+            final boolean key = sourcePropNames.contains(prop.name);
+            for (final Object owner : owners) {
+                final Object value = key && owner instanceof final JoinOwner captured ? captured.keyOf(prop, srcPropInfos)
+                        : prop.getPropValue(ownerEntity(owner));
+                BatchProjection.Handles.visitHandles(value, visitor);
+            }
+        }
+    }
+
+    static Object ownerEntity(final Object owner) {
         return owner instanceof final JoinOwner captured ? captured.entity : owner;
     }
 
     // A class, not a record: neither the identity nor the text of an owner may call methods of the entity.
     private static final class JoinOwner {
         private final Object entity;
-        private final Object[] keys; // in the order of srcPropInfos
+        private final Object key; // Single value or components in srcPropInfos order.
 
-        JoinOwner(final Object entity, final Object[] keys) {
+        JoinOwner(final Object entity, final Object key) {
             this.entity = entity;
-            this.keys = keys;
+            this.key = key;
         }
 
         Object keyOf(final PropInfo propInfo, final PropInfo[] srcPropInfos) {
+            // A single column can itself hold an array.
+            if (srcPropInfos.length == 1) {
+                return key;
+            }
+
             int index = 0;
             while (srcPropInfos[index] != propInfo) {
                 index++;
             }
-            return keys[index];
+            return ((Object[]) key)[index];
         }
     }
 

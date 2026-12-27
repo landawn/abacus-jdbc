@@ -238,6 +238,13 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
     }
 
     @Test
+    void inferredSubscriptsStopAtTheFromClauseAfterABracketedAlias() throws SQLException {
+        final String expression = "(SELECT abs(1) [a[b] /* alias */ fRoM [c]]d])";
+        assertEquals("UPDATE records SET score = " + expression,
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(dataSourceReporting("H2"), "INSERT INTO records(score) VALUES (" + expression + ")"));
+    }
+
+    @Test
     void bracketedAliasWithAnApostropheIsNotAnArraySubscript() throws SQLException {
         final String value = "(SELECT n [customer's number] FROM numbers)";
         assertEquals("UPDATE records SET score = " + value + ", id = 1",
@@ -246,7 +253,8 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
 
     @ParameterizedTest
     @ValueSource(strings = { "items[length($q$),]$q$)]", "items[length('a''b')]", "items[$1]", "items[$1 + $2]", "items[index$tag$]", "matrix[1][2]",
-            "\"items\"[coalesce(i, 3)]", "(ARRAY[2, 4])[1]", "items[length($_x_2$),]$_x_2$)]", "items[i_$part$2]", "items[i$$part$2]" })
+            "\"items\"[coalesce(i, 3)]", "(ARRAY[2, 4])[1]", "items[length($_x_2$),]$_x_2$)]", "items[i_$part$2]", "items[i$$part$2]",
+            "items[(SELECT indices[1] FROM offsets)]", "items[indices[1] + 1]" })
     void conversionPreservesQuotedAndParameterizedArraySubscripts(final String expression) throws SQLException {
         final DataSource dataSource = dataSourceReporting("PostgreSQL");
 
@@ -784,10 +792,25 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
     @ParameterizedTest
     @ValueSource(strings = { "INSERT INTO t(a)) VALUES (1)", "INSERT INTO t(a) VALUES (1))", "INSERT INTO t(a) VALUES ('abc)",
             "INSERT INTO t(a) VALUES (fn(1, 2)", "INSERT INTO t(a) VALUES (ARRAY[1, 2)", "INSERT INTO t(a) VALUES ($tag$abc)",
-            "INSERT INTO t(a, b) VALUES (1, /* missing */)", "INSERT INTO t(a, b) VALUES (-- missing\n, 2)" })
+            "INSERT INTO t(a) VALUES (ARRAY[fn(1, 2]))", "INSERT INTO t(a) VALUES (fn(ARRAY[1, 2)])", "INSERT INTO t(a, b) VALUES (1, /* missing */)",
+            "INSERT INTO t(a, b) VALUES (-- missing\n, 2)" })
     void conversionRejectsUnbalancedTokensAndMissingExpressions(final String sql) throws SQLException {
         final DataSource ds = dataSourceReporting("PostgreSQL");
         assertThrows(IllegalArgumentException.class, () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(ds, sql));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "PostgreSQL", "Microsoft SQL Server", "SQLite", "DuckDB", "Snowflake", "H2" })
+    void conversionRejectsStrayClosersOutsideQuotedTokensAndEscapes(final String product) throws SQLException {
+        final DataSource ds = dataSourceReporting(product);
+        for (final String expression : List.of("1]", "1}", "fn(1])", "fn(1})", "{fn NOW()}}", "#{id}]")) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(ds, "INSERT INTO records(a, b) VALUES (" + expression + ", 2)"), expression);
+        }
+
+        final String values = "{fn CONCAT(']', '}')} /* ] } */";
+        assertEquals("UPDATE records SET a = " + values + ", b = #{id}",
+                JdbcCodeGenerationUtil.convertInsertSqlToUpdateSql(ds, "INSERT INTO records(a, b) VALUES (" + values + ", #{id})"));
     }
 
     @Test
@@ -1012,6 +1035,16 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
 
         @ParameterizedTest
         @ValueSource(strings = { "DuckDB", "Snowflake" })
+        void arraysAndObjectsMustCloseInNestingOrder(final String product) throws SQLException {
+            for (final String expression : List.of("{'x': [1, 2}]", "[{'x': 1]}", "{'k': fn(2})")) {
+                assertThrows(IllegalArgumentException.class, () -> convert(product, "INSERT INTO records(a) VALUES (" + expression + ")", null));
+            }
+            final String valid = "[{'x': fn('}', [1, 2])}]";
+            assertEquals("UPDATE records SET a = " + valid, convert(product, "INSERT INTO records(a) VALUES (" + valid + ")", null));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "DuckDB", "Snowflake" })
         void structAndObjectLiteralsAreSingleValues(final String product) throws SQLException {
             for (final String literal : new String[] { "{'x': 1, 'y': 2}", "{'x': {'y': [1, 2], 'z': '}, ('}, 'w': (1)}", "{'a': '{', 'b': $$ }, $$}",
                     "{'k': 1 /* }, */, 'm': 2}" }) {
@@ -1031,13 +1064,13 @@ class JdbcCodeGenerationSqlConversionTest extends JdbcCodeGenerationUtilTestSupp
         void bracesDoNotDisturbNamedParametersOrJdbcEscapes(final String product) throws SQLException {
             assertEquals("UPDATE records SET a = #{amount, jdbcType=BIGINT}, b = {fn CONCAT('x', 'y')}, c = {d '2024-01-02'}",
                     convert(product, "INSERT INTO records(a, b, c) VALUES (#{amount, jdbcType=BIGINT}, {fn CONCAT('x', 'y')}, {d '2024-01-02'})", null));
-            assertEquals("UPDATE records SET a = }, b = 2", convert(product, "INSERT INTO records(a, b) VALUES (}, 2)", null));
+            assertThrows(IllegalArgumentException.class, () -> convert(product, "INSERT INTO records(a, b) VALUES (}, 2)", null));
             assertThrows(IllegalArgumentException.class, () -> convert(product, "INSERT INTO records(a, b) VALUES ({'x': 1, 2)", null));
         }
 
         @ParameterizedTest
         @ValueSource(strings = { "PostgreSQL", "H2", "MySQL" })
-        void otherDatabasesStillSplitAtCommasInsideBraces(final String product) throws SQLException {
+        void otherDatabasesAcceptJdbcEscapesButRejectTopLevelObjectFields(final String product) throws SQLException {
             assertThrows(IllegalArgumentException.class, () -> convert(product, "INSERT INTO records(s, b) VALUES ({'x': 1, 'y': 2}, 3)", null));
             assertEquals("UPDATE records SET a = {fn CONCAT('x', 'y')}, b = 2",
                     convert(product, "INSERT INTO records(a, b) VALUES ({fn CONCAT('x', 'y')}, 2)", null));

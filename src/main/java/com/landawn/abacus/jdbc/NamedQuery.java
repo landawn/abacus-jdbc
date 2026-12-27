@@ -376,9 +376,8 @@ public final class NamedQuery extends AbstractQuery<PreparedStatement, NamedQuer
 
     private <T> Supplier<T> repeatableStream(final String parameterName, final int firstIndex, final T value, final long length, final String lengthArgName)
             throws SQLException {
-        if (length < 0) {
-            checkArgument(false, "'" + lengthArgName + "' can't be negative: " + length);
-        }
+        checkStreamLength(length, lengthArgName);
+
         // Fast path: null or single-occurrence placeholder needs no buffering and allocates no Supplier lambda.
         if (value == null || nextParameterIndex(parameterName, firstIndex) == 0) {
             return null;

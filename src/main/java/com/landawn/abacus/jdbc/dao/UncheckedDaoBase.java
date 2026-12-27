@@ -32,6 +32,9 @@ import com.landawn.abacus.query.condition.Condition;
  * is translated to {@link UncheckedSQLException}, including a SQL cause of a Spring acquisition failure.
  * Other runtime failures, including a Spring connection failure without a SQL cause, propagate unchanged.
  *
+ * <p>The returned {@link PreparedQuery} or {@link NamedQuery} retains its own exception contract.
+ * Binding parameters and executing the statement can still throw {@link SQLException}.</p>
+ *
  * @param <T> the entity type managed by this DAO
  * @param <TD> the self-referencing DAO type
  * @see DaoBase

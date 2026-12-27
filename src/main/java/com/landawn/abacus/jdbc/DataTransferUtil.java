@@ -215,6 +215,12 @@ import com.landawn.abacus.util.Throwables;
  * If the driver returns no metadata, these operations throw {@link SQLException} before writing output
  * or queuing a row.</p>
  *
+ * <p>Query copies and CSV exports accept a source SELECT with trailing statement terminators.
+ * They remove those semicolons before preparing the statement, preserving comments, optimizer hints
+ * and semicolons inside quoted values. When a copy uses one physical connection and the driver cannot
+ * report the database product, it sends the original SELECT unchanged. Caller-supplied prepared
+ * statements are used as provided.</p>
+ *
  * <p>Data-source connections are acquired through {@link JdbcUtil#getConnection(javax.sql.DataSource)}, which does not
  * look up this library's current {@link SqlTransaction}. Pass {@link SqlTransaction#connection()} explicitly to enlist a
  * transfer in that transaction. Spring's connection acquisition rules still apply to data-source overloads.</p>
@@ -2906,17 +2912,20 @@ public final class DataTransferUtil {
                 && commentStyle != SqlCommentStyle.HSQLDB && commentStyle != SqlCommentStyle.COCKROACHDB && commentStyle != SqlCommentStyle.SNOWFLAKE;
         final boolean oracle = commentStyle == SqlCommentStyle.ORACLE;
         final int lastHsqlCarriageReturn = commentStyle.lastHsqlCarriageReturn(trimmed);
-        final List<Integer> terminators = new ArrayList<>(2);
+        int firstTerminator = -1;
         final int length = trimmed.length();
 
         for (int i = 0; i < length;) {
             final char ch = trimmed.charAt(i);
-            if (isSqlWhitespaceForExport(ch, commentStyle)) {
+            if (isSourceSqlWhitespace(ch, commentStyle)) {
                 i++;
                 continue;
             }
             if (ch == ';') {
-                terminators.add(i++);
+                if (firstTerminator < 0) {
+                    firstTerminator = i;
+                }
+                i++;
                 continue;
             }
 
@@ -2929,7 +2938,7 @@ public final class DataTransferUtil {
                 continue;
             }
 
-            terminators.clear();
+            firstTerminator = -1;
 
             if (commentStyle == SqlCommentStyle.SQLITE) {
                 final int parameterEnd = JdbcCodeGenerationUtil.skipSqliteParameter(trimmed, i);
@@ -2962,21 +2971,35 @@ public final class DataTransferUtil {
             }
         }
 
-        if (terminators.isEmpty()) {
+        if (firstTerminator < 0) {
             return trimmed;
         }
-        final StringBuilder result = new StringBuilder(length);
-        int from = 0;
-        for (final int terminator : terminators) {
-            result.append(trimmed, from, terminator);
-            from = terminator + 1;
+        if (firstTerminator == length - 1) {
+            return stripTrailingSqlWhitespace(trimmed.substring(0, firstTerminator), commentStyle);
         }
-        return stripTrailingSqlWhitespace(result.append(trimmed, from, length).toString(), commentStyle);
+
+        // The suffix contains only terminators, comments and whitespace. Copy the comments intact
+        // without retaining a list of offsets for every candidate semicolon in the original query.
+        final StringBuilder result = new StringBuilder(length).append(trimmed, 0, firstTerminator);
+        for (int i = firstTerminator + 1; i < length;) {
+            final char ch = trimmed.charAt(i);
+            if (ch == ';') {
+                i++;
+            } else if (isSourceSqlWhitespace(ch, commentStyle)) {
+                result.append(ch);
+                i++;
+            } else {
+                final int afterComment = JdbcCodeGenerationUtil.skipSqlComment(trimmed, i, commentStyle, lastHsqlCarriageReturn);
+                result.append(trimmed, i, afterComment);
+                i = afterComment;
+            }
+        }
+        return stripTrailingSqlWhitespace(result.toString(), commentStyle);
     }
 
     // SQLite and MySQL accept non-ASCII characters, including Unicode space separators, in unquoted identifiers.
     // Only H2 and HSQLDB document those characters as SQL whitespace.
-    private static boolean isSqlWhitespaceForExport(final char ch, final SqlCommentStyle style) {
+    private static boolean isSourceSqlWhitespace(final char ch, final SqlCommentStyle style) {
         if (style == SqlCommentStyle.H2 || style == SqlCommentStyle.HSQLDB) {
             return DaoSqlLiterals.isSqlWhitespace(ch, style);
         }
@@ -2985,39 +3008,75 @@ public final class DataTransferUtil {
 
     private static String stripTrailingSqlWhitespace(final String sql, final SqlCommentStyle style) {
         int end = sql.length();
-        while (end > 0 && isSqlWhitespaceForExport(sql.charAt(end - 1), style)) {
+        while (end > 0 && isSourceSqlWhitespace(sql.charAt(end - 1), style)) {
             end--;
         }
         return end == sql.length() ? sql : sql.substring(0, end);
     }
 
-    private record ExportDbProduct(DatabaseMetaData metaData, ProductInfo productInfo) {
+    private record SourceDbProduct(DatabaseMetaData metaData, ProductInfo productInfo) {
     }
 
-    private static ExportDbProduct dbProductInfoForExport(final Connection conn) {
+    private static SourceDbProduct sourceDbProduct(final Connection conn, final boolean requiredForStreaming) {
         try {
             final DatabaseMetaData metadata = conn.getMetaData();
+            final String productName = metadata == null ? null : metadata.getDatabaseProductName();
+            if (!requiredForStreaming && Strings.isBlank(productName)) {
+                return null;
+            }
             if (metadata == null) {
                 throw new SQLException("Database metadata is not available");
             }
-            return new ExportDbProduct(metadata, ProductInfo.of(metadata.getDatabaseProductName()));
+            return new SourceDbProduct(metadata, ProductInfo.of(productName));
         } catch (final SQLException e) {
-            throw new UncheckedSQLException(e);
+            // A shared connection needs the dialect only to distinguish terminators from quoted
+            // semicolons. Keep the caller's SQL intact if this optional lookup is unavailable.
+            if (requiredForStreaming) {
+                throw new UncheckedSQLException(e);
+            }
+            return null;
+        } catch (final UnsupportedOperationException | AbstractMethodError e) {
+            if (requiredForStreaming) {
+                throw e;
+            }
+            return null;
         }
     }
 
     /** Executes a validated export and closes only the statement and cursor opened here. */
     private static long exportFromConnection(final Connection conn, final ParsedSql sql, final Jdbc.ResultExtractor<Long> exporter) throws SQLException {
-        // Run the caller's (trimmed) text, as copy does: there is no parameter to convert, and parameterizedSql() rebuilds a
-        // SELECT from its tokens, dropping comments such as optimizer hints (/*+ ... */) and MySQL executable comments (/*! ... */).
-        // Only its stripping of trailing semicolons is kept: Oracle and Derby reject "SELECT ... ;", which exports accepted.
-        final String originalSql = sql.originalSql();
-        final ExportDbProduct exportProduct = originalSql.indexOf(';') < 0 ? null : dbProductInfoForExport(conn);
-        final String exportSql = exportProduct == null ? originalSql : withoutTrailingSemicolons(originalSql, exportProduct.productInfo());
-        final PreparedStatement source = JdbcUtil.prepareStatement(conn, exportSql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
+        return withSourceStatement(conn, sql.originalSql(), SourceFetch.DEFAULT, null, stmt -> JdbcFailures.useAndClose(JdbcUtil.executeQuery(stmt), exporter));
+    }
+
+    // A terminator can only be followed by whitespace, comments, more terminators or the end of the SQL.
+    // This cheap check rules out common quoted semicolons without trying to parse dialect-specific quotes.
+    private static boolean mayHaveTrailingTerminator(final String sql) {
+        for (int i = sql.indexOf(';'); i >= 0; i = sql.indexOf(';', i + 1)) {
+            int next = i + 1;
+            while (next < sql.length()
+                    && (isSourceSqlWhitespace(sql.charAt(next), SqlCommentStyle.H2) || isSourceSqlWhitespace(sql.charAt(next), SqlCommentStyle.HSQLDB))) {
+                next++;
+            }
+            if (next == sql.length() || sql.startsWith("--", next) || sql.startsWith("/*", next) || sql.startsWith("//", next) || sql.charAt(next) == '#') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static long withSourceStatement(final Connection conn, final String selectSql, final SourceFetch fetchSize, final Connection targetConn,
+            final Throwables.ToLongFunction<PreparedStatement, SQLException> action) throws SQLException {
+        // A streaming MySQL/MariaDB cursor would block inserts on the same physical connection.
+        final boolean allowStreaming = targetConn == null || !isSameConnection(conn, targetConn);
+        // Oracle and Derby reject terminal semicolons. Rebuilding SQL from parsed tokens would
+        // also strip optimizer hints and executable comments, so edit only the original text.
+        final boolean checkTerminators = allowStreaming ? selectSql.indexOf(';') >= 0 : mayHaveTrailingTerminator(selectSql);
+        final SourceDbProduct product = checkTerminators ? sourceDbProduct(conn, allowStreaming) : null;
+        final String sql = product == null ? selectSql : withoutTrailingSemicolons(selectSql, product.productInfo());
+        final PreparedStatement source = JdbcUtil.prepareStatement(conn, sql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
         return JdbcFailures.useAndClose(source, stmt -> {
-            setFetchForLargeResult(conn, stmt, SourceFetch.DEFAULT, true, exportProduct);
-            return JdbcFailures.useAndClose(JdbcUtil.executeQuery(stmt), exporter);
+            setFetchForLargeResult(conn, stmt, fetchSize, allowStreaming, product);
+            return action.applyAsLong(stmt);
         });
     }
 
@@ -4364,18 +4423,9 @@ public final class DataTransferUtil {
             final String insertSql, final int batchSize, final long batchIntervalInMillis,
             final Throwables.BiConsumer<? super PreparedQuery, ? super ResultSet, SQLException> parameterSetter) throws SQLException {
 
-        final PreparedStatement source = JdbcUtil.prepareStatement(sourceConn, selectSql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
-        return JdbcFailures.useAndClose(source, selectStmt -> {
-            // MySQL/MariaDB cannot run the batch inserts on a connection that still holds an open streaming result set
-            // ("Streaming result set ... is still active"). One connection arrives twice when a caller passes it as both
-            // arguments or uses one DataSource for both sides inside a Spring transaction, where a
-            // TransactionAwareDataSourceProxy hands out a distinct proxy around the transaction's connection on every
-            // acquisition, so the comparison unwraps Spring's proxies instead of relying on identity alone.
-            setFetchForLargeResult(sourceConn, selectStmt, fetchSize, !isSameConnection(sourceConn, targetConn), null);
-
-            return JdbcFailures.useAndClose(JdbcUtil.prepareStatement(targetConn, insertSql),
-                    insertStmt -> copy(selectStmt, insertStmt, batchSize, batchIntervalInMillis, parameterSetter));
-        });
+        return withSourceStatement(sourceConn, selectSql, fetchSize, targetConn,
+                selectStmt -> JdbcFailures.useAndClose(JdbcUtil.prepareStatement(targetConn, insertSql),
+                        insertStmt -> copy(selectStmt, insertStmt, batchSize, batchIntervalInMillis, parameterSetter)));
     }
 
     /**
@@ -4590,7 +4640,7 @@ public final class DataTransferUtil {
      * @throws UncheckedSQLException if the database product metadata lookup fails.
      */
     private static void setFetchForLargeResult(final Connection conn, final PreparedStatement stmt, final SourceFetch fetchSize, final boolean allowStreaming,
-            final ExportDbProduct cachedProduct) throws IllegalArgumentException, SQLException, UncheckedSQLException {
+            final SourceDbProduct cachedProduct) throws IllegalArgumentException, SQLException, UncheckedSQLException {
         try {
             stmt.setFetchDirection(ResultSet.FETCH_FORWARD);
         } catch (final SQLException | UnsupportedOperationException | AbstractMethodError e) {
@@ -4616,7 +4666,7 @@ public final class DataTransferUtil {
         }
     }
 
-    private static boolean isMySqlOrMariaDb(final Connection conn, final ExportDbProduct cachedProduct) {
+    private static boolean isMySqlOrMariaDb(final Connection conn, final SourceDbProduct cachedProduct) {
         final ProductInfo productInfo = cachedProduct == null ? JdbcUtil.getDBProductInfo(conn) : cachedProduct.productInfo();
 
         if (Strings.containsAnyIgnoreCase(productInfo.name(), "MySQL", "MariaDB")) {
@@ -4624,7 +4674,7 @@ public final class DataTransferUtil {
         }
 
         try {
-            // An export that had to strip a trailing semicolon has read the product name only.
+            // Stripping a trailing semicolon requires only the product name.
             final String version = cachedProduct == null ? productInfo.version() : cachedProduct.metaData().getDatabaseProductVersion();
             return Strings.containsIgnoreCase(version, "MariaDB");
         } catch (final SQLException e) {

@@ -3,6 +3,7 @@ package com.landawn.abacus.jdbc;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -689,6 +690,27 @@ class CallableQueryResultTest extends CallableQueryTestSupport {
         when(rs.next()).thenReturn(true, false);
         when(rs.getObject(1)).thenReturn(handle);
         return rs;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void aNullOutputPreservesAnXmlHandleInAnEarlierResult(final boolean allResults) throws SQLException {
+        final SQLXML shared = mock(SQLXML.class);
+        stubResults(resultWithHandle(shared));
+        when(callableStatement.getSQLXML(1)).thenReturn(shared);
+        when(callableStatement.wasNull()).thenReturn(true);
+        callableQuery.registerOutParameter(1, Types.SQLXML);
+
+        if (allResults) {
+            final var result = callableQuery.queryAllResultSetsAndGetOutParameters();
+            assertSame(shared, result._1.getFirst().get(0, 0));
+            assertNull(result._2.getOutParamValue(1));
+        } else {
+            final var result = callableQuery.queryAndGetOutParameters();
+            assertSame(shared, result._1.get(0, 0));
+            assertNull(result._2.getOutParamValue(1));
+        }
+        verify(shared, never()).free();
     }
 
     @ParameterizedTest

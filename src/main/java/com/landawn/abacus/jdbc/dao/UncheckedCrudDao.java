@@ -28,7 +28,7 @@ import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.condition.Condition;
 
 /**
- * An ID-based DAO whose synchronous SQL operations translate checked {@link SQLException} failures to
+ * An ID-based DAO whose built-in synchronous operations translate checked {@link SQLException} failures to
  * {@link UncheckedSQLException}. See {@link CrudDao} for ID semantics, null handling, and how generated
  * IDs are restored after a rollback.
  *

@@ -33,8 +33,9 @@ import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.Throwables;
 
 /**
- * A {@link Dao} that translates checked SQL failures from synchronous operations to {@link UncheckedSQLException}.
- * Its statement preparation and upsert methods can be used in callbacks without a checked exception declaration.
+ * A {@link Dao} that translates checked SQL failures from built-in synchronous operations to {@link UncheckedSQLException}.
+ * A custom {@link com.landawn.abacus.jdbc.annotation.Query @Query} method can omit the exception declaration
+ * for the same translation or declare {@code throws SQLException} to propagate checked failures.
  *
  * <p><b>Connection acquisition failures.</b> With Spring connection acquisition enabled, Spring reports every failure to
  * obtain a connection as an unchecked runtime exception. The built-in operations of this DAO obtain their
@@ -43,8 +44,8 @@ import com.landawn.abacus.util.Throwables;
  * only if the data source returns {@code null} or throws an {@code IllegalStateException}. A built-in operation that opens a
  * transaction first, such as a batch operation with more than one element, obtains the transaction's connection without
  * this translation; the {@code @throws} documentation of each operation names such cases. SQL-annotated methods declared by
- * the DAO interface (for example with {@code @Query}) prepare their statements from the data source directly and are not
- * translated either.</p>
+ * the DAO interface (for example with {@code @Query}) prepare their statements from the data source directly,
+ * so Spring acquisition failures also propagate unchanged there.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code

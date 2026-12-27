@@ -23,8 +23,10 @@
  * {@link com.landawn.abacus.jdbc.dao.ReadOnlyDao} and {@link com.landawn.abacus.jdbc.dao.ReadOnlyCrudDao}
  * expose reads. {@link com.landawn.abacus.jdbc.dao.NonUpdateDao} and
  * {@link com.landawn.abacus.jdbc.dao.NonUpdateCrudDao} also expose inserts.
- * Corresponding {@code Unchecked*} interfaces translate checked SQL failures to
- * {@link com.landawn.abacus.exception.UncheckedSQLException}.</p>
+ * Corresponding {@code Unchecked*} interfaces translate checked SQL failures in built-in synchronous
+ * operations to {@link com.landawn.abacus.exception.UncheckedSQLException}. A custom
+ * {@link com.landawn.abacus.jdbc.annotation.Query @Query} method can still declare
+ * {@code throws SQLException} to propagate checked failures.</p>
  *
  * <p>The DAO contracts are composed from small sealed capability interfaces (such as
  * {@code ReadOps}, {@code InsertOps}, {@code UpdateOps}, and {@code DeleteOps}) rooted at

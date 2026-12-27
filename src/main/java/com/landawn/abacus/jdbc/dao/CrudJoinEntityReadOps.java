@@ -23,6 +23,7 @@ import java.util.List;
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.exception.DuplicateResultException;
 import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.jdbc.BatchProjection;
 import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.util.N;
@@ -48,6 +49,10 @@ import com.landawn.abacus.util.u.Optional;
  * batch reads also retain the requested IDs across routing callbacks. These snapshots are shallow.
  * Keep mutable ID values stable throughout the call. All requested keys are checked before
  * loading the first batch of associations.</p>
+ *
+ * <p>Joined reads transfer JDBC handles from built-in parent and child mappers when the result is delivered.
+ * If loading a join fails, handles in rows that could not be delivered are released. Custom mappers and
+ * type handlers remain responsible for the resources they supply.</p>
  *
  * <p>When joins are requested, the helper bypasses result caches for the parent lookup and the
  * assembled result. This keeps the in-place changes isolated from a cached parent and lets the
@@ -319,14 +324,10 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
         final CrudReadOps<T, ID, TD> crudReadOps = DaoUtil.getCrudReadOps(this);
 
         // WHY: pin dynamically routed dataSource() across parent query and join load so both read the same database.
-        return JoinTasks.callPinned(this, () -> {
-            final T result = crudReadOps.getOrNull(id);
-
+        return JoinTasks.readJoined(this, () -> crudReadOps.getOrNull(id), result -> {
             if (result != null) {
                 loadJoinEntities(result, joinEntityClass);
             }
-
-            return result;
         });
     }
 
@@ -370,14 +371,10 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
         }
 
         // WHY: pin dynamically routed dataSource() across parent query and join loads so all queries read the same database.
-        return JoinTasks.callPinned(this, () -> {
-            final T result = crudReadOps.getOrNull(id);
-
+        return JoinTasks.readJoined(this, () -> crudReadOps.getOrNull(id), result -> {
             if (result != null) {
                 loadAllJoinEntities(result);
             }
-
-            return result;
         });
     }
 
@@ -424,14 +421,10 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
         final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceColumns, joinEntityClass);
 
         // WHY: pin dynamically routed dataSource() across parent query and join load so both read the same database.
-        return JoinTasks.callPinned(this, () -> {
-            final T result = crudReadOps.getOrNull(id, selectPropNames);
-
+        return JoinTasks.readJoined(this, () -> crudReadOps.getOrNull(id, selectPropNames), result -> {
             if (result != null) {
                 loadJoinEntities(result, joinEntityClass);
             }
-
-            return result;
         });
     }
 
@@ -486,12 +479,8 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
         }
 
         // WHY: pin dynamically routed dataSource() across parent query and join loads so all queries read the same database.
-        return JoinTasks.callPinned(this, () -> {
-            final T result = crudReadOps.getOrNull(id, selectPropNames);
-
+        return JoinTasks.readJoined(this, () -> crudReadOps.getOrNull(id, selectPropNames), result -> {
             JoinLoader.load(this, result, distinctJoinEntityClasses);
-
-            return result;
         });
     }
 
@@ -546,14 +535,10 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
         final Collection<String> selectPropNames = DaoUtil.includeAllSourceJoinPropNames(this, sourceColumns);
 
         // WHY: pin dynamically routed dataSource() across parent query and join loads so all queries read the same database.
-        return JoinTasks.callPinned(this, () -> {
-            final T result = crudReadOps.getOrNull(id, selectPropNames);
-
+        return JoinTasks.readJoined(this, () -> crudReadOps.getOrNull(id, selectPropNames), result -> {
             if (result != null) {
                 loadAllJoinEntities(result);
             }
-
-            return result;
         });
     }
 
@@ -833,13 +818,8 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
         }
 
         // WHY: pin dynamically routed dataSource() across parent batchGet and join loads so all queries read the same database.
-        return JoinTasks.callPinned(this, () -> {
-            final List<T> result = crudReadOps.batchGet(requestedIds, selectPropNames, batchSize);
-
-            JoinLoader.loadBatches(this, result, List.of(joinEntityClass), batchSize);
-
-            return result;
-        });
+        return JoinTasks.callPinned(this, () -> BatchProjection.loadJoins(crudReadOps.batchGet(requestedIds, selectPropNames, batchSize),
+                result -> JoinLoader.loadBatches(this, result, List.of(joinEntityClass), batchSize)));
     }
 
     /**
@@ -909,13 +889,8 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
         }
 
         // WHY: pin dynamically routed dataSource() across parent batchGet and join loads so all queries read the same database.
-        return JoinTasks.callPinned(this, () -> {
-            final List<T> result = crudReadOps.batchGet(requestedIds, selectPropNames, batchSize);
-
-            JoinLoader.loadBatches(this, result, distinctJoinEntityClasses, batchSize);
-
-            return result;
-        });
+        return JoinTasks.callPinned(this, () -> BatchProjection.loadJoins(crudReadOps.batchGet(requestedIds, selectPropNames, batchSize),
+                result -> JoinLoader.loadBatches(this, result, distinctJoinEntityClasses, batchSize)));
     }
 
     /**
@@ -982,12 +957,7 @@ sealed interface CrudJoinEntityReadOps<T, ID, TD extends DaoBase<T, TD>> extends
         }
 
         // WHY: pin dynamically routed dataSource() across parent batchGet and join loads so all queries read the same database.
-        return JoinTasks.callPinned(this, () -> {
-            final List<T> result = crudReadOps.batchGet(requestedIds, selectPropNames, batchSize);
-
-            JoinLoader.loadAllBatches(this, result, batchSize);
-
-            return result;
-        });
+        return JoinTasks.callPinned(this, () -> BatchProjection.loadJoins(crudReadOps.batchGet(requestedIds, selectPropNames, batchSize),
+                result -> JoinLoader.loadAllBatches(this, result, batchSize)));
     }
 }

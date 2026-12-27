@@ -220,7 +220,7 @@ final class DaoImpl {
      * @throws SQLException if preparing, binding or executing the statement fails
      * @throws ArithmeticException if the count overflows an {@code int}
      */
-    private static int executeNamedBatchUpdate(final DaoBase<?, ?> dao, final Throwables.Supplier<NamedQuery, SQLException> prepare, final Collection<?> rows,
+    private static int executeNamedBatchUpdate(final DaoBase<?, ?> dao, final Throwables.Supplier<NamedQuery, SQLException> prepare, final List<?> rows,
             final int batchSize, final Jdbc.BiParametersSetter<NamedQuery, Object> setter) throws SQLException {
         if (rows.size() == 1) {
             final NamedQuery query = prepare.get();
@@ -229,10 +229,8 @@ final class DaoImpl {
         }
 
         return inBatchTransaction(dao, () -> JdbcFailures.useAndClose(prepare.get().closeAfterExecution(false), query -> {
-            final Seq<?, SQLException> parameters = Seq.of(rows);
-            final long total = parameters.split(batchSize)
-                    .sumLong(chunk -> sumUpdateCounts(
-                            (setter == null ? query.addBatchParameters(chunk) : query.addBatchParameters(chunk, setter)).batchUpdate()));
+            final long total = executeBatchChunks(rows, batchSize,
+                    chunk -> sumUpdateCounts((setter == null ? query.addBatchParameters(chunk) : query.addBatchParameters(chunk, setter)).batchUpdate()));
             // Narrow before committing so a count overflow rolls back every chunk.
             return Numbers.toIntExact(total);
         }));
@@ -248,8 +246,8 @@ final class DaoImpl {
      * @param batchSize maximum rows per JDBC batch
      * @throws SQLException if preparing, binding or executing the statement fails
      */
-    private static void executeNamedBatchSave(final DaoBase<?, ?> dao, final Throwables.Supplier<NamedQuery, SQLException> prepare,
-            final Collection<?> entities, final int batchSize) throws SQLException {
+    private static void executeNamedBatchSave(final DaoBase<?, ?> dao, final Throwables.Supplier<NamedQuery, SQLException> prepare, final List<?> entities,
+            final int batchSize) throws SQLException {
         if (entities.size() == 1) {
             prepare.get().addBatchParameters(entities).batchUpdate();
             return;
@@ -257,9 +255,53 @@ final class DaoImpl {
 
         inBatchTransaction(dao, () -> JdbcFailures.useAndClose(prepare.get().closeAfterExecution(false), query -> {
             // A save has no count to return, so don't sum or narrow the driver's update counts.
-            Stream.of(entities).split(batchSize).forEach(chunk -> query.addBatchParameters(chunk).batchUpdate());
+            executeBatchChunks(entities, batchSize, chunk -> {
+                query.addBatchParameters(chunk).batchUpdate();
+                return 0;
+            });
             return null;
         }));
+    }
+
+    // Only private snapshots reach this loop. Binding consumes each view synchronously and passes
+    // individual rows or keys to application callbacks, so no caller can retain a view of the full batch.
+    private static long executeBatchChunks(final List<?> rows, final int batchSize, final Throwables.ToLongFunction<List<?>, SQLException> execute)
+            throws SQLException {
+        N.checkArgPositive(batchSize, cs.batchSize);
+        final int size = rows.size();
+        if (size == 0) {
+            return 0;
+        }
+        if (size <= batchSize) {
+            return execute.applyAsLong(rows);
+        }
+
+        long total = 0;
+        for (int from = 0, end; from < size; from = end) {
+            end = from + Math.min(batchSize, size - from);
+            total = Math.addExact(total, execute.applyAsLong(rows.subList(from, end)));
+        }
+        return total;
+    }
+
+    // Keep every key slot, including null or default keys. Validate the whole group after its last chunk.
+    private static List<Object> collectBatchKeys(final List<?> rows, final int batchSize, final Throwables.Function<List<?>, List<Object>, SQLException> insert)
+            throws SQLException {
+        if (!rows.isEmpty() && rows.size() <= batchSize) {
+            // The usual collector returns a private, mutable ArrayList. Keep specialized cleanup
+            // metadata out of DAO results and preserve a mutable list for key conversion.
+            final List<Object> keys = insert.apply(rows);
+            return keys.getClass() == ArrayList.class ? keys : new ArrayList<>(keys);
+        }
+
+        final List<Object> ids = new ArrayList<>();
+        executeBatchChunks(rows, batchSize, chunk -> {
+            for (final Object key : insert.apply(chunk)) {
+                ids.add(key);
+            }
+            return 0;
+        });
+        return ids;
     }
 
     // Even one JDBC batch can contain several writes. Enlist them together, including in a caller's Spring transaction.
@@ -6026,10 +6068,8 @@ final class DaoImpl {
                         insertMixedBatch(dataSource, keyExtractor, batchSize, assignments);
                     } else {
                         ids = JdbcFailures.useAndClose(JdbcUtil.prepareNamedQuery(dataSource, sql, keyColumns).closeAfterExecution(false),
-                                query -> Seq.of(entities, SQLException.class)
-                                        .split(batchSize)
-                                        .flatmap(chunk -> query.addBatchParameters(chunk).batchInsert(keyExtractor, KEEP_CHUNK_KEYS))
-                                        .toList());
+                                query -> collectBatchKeys(entities, batchSize,
+                                        chunk -> query.addBatchParameters(chunk).batchInsert(keyExtractor, KEEP_CHUNK_KEYS)));
                         if (JdbcUtil.isAllNullIds(ids, isDefaultIdTester)) {
                             ids = null;
                         }
@@ -11995,9 +12035,11 @@ final class DaoImpl {
                                                 .setParameters(owners.getFirst(), single._2);
                                     };
 
-                                    Stream.of(allOwners)
-                                            .split(JdbcUtil.DEFAULT_BATCH_SIZE)
-                                            .forEach(bp -> propJoinInfo.loadBatch(bp, batchQuery.apply(bp), verifyQuery));
+                                    JoinDelivery.loadChildren(propJoinInfo, allOwners,
+                                            children -> executeBatchChunks(allOwners, JdbcUtil.DEFAULT_BATCH_SIZE, chunk -> {
+                                                propJoinInfo.loadBatch(chunk, batchQuery.apply(chunk), verifyQuery, children);
+                                                return 0;
+                                            }));
                                 }
 
                                 return null;
@@ -12061,10 +12103,9 @@ final class DaoImpl {
                                 return runBatchTransaction(source, () -> {
                                     final Tuple3<IntFunction<String>, IntFunction<String>, Jdbc.BiParametersSetter<PreparedStatement, Collection<?>>> tp = propJoinInfo
                                             .batchDeleteSqlPlan(parameterizedDsl);
-                                    final long result = Seq.of(owners, SQLException.class)
-                                            .split(JdbcUtil.DEFAULT_BATCH_SIZE)
-                                            .sumLong(bp -> DaoUtil.prepareJoinQuery(joinEntityDao, tp._1.apply(bp.size()), throwsSQLException)
-                                                    .setParameters(bp, tp._3)
+                                    final long result = executeBatchChunks(owners, JdbcUtil.DEFAULT_BATCH_SIZE,
+                                            chunk -> DaoUtil.prepareJoinQuery(joinEntityDao, tp._1.apply(chunk.size()), throwsSQLException)
+                                                    .setParameters(chunk, tp._3)
                                                     .update());
 
                                     // Check the sum before committing so overflow rolls back every chunk.
@@ -12704,17 +12745,18 @@ final class DaoImpl {
 
                                     try {
                                         final int chunkSize = batchSize;
-                                        ids = JdbcFailures.useAndClose(
-                                                methodQuery.prepareQuery(proxy, dataSource, args, generatedKeys, expandedSql, batchParameters)
-                                                        .closeAfterExecution(false),
-                                                preparedQuery -> Seq.of(batchParameters, SQLException.class).split(chunkSize).flatmap(chunk -> {
-                                                    if (isSingleParameter) {
-                                                        preparedQuery.addBatchParameters(chunk, singleBatchParameterSetter);
-                                                    } else {
-                                                        preparedQuery.addBatchParameters(chunk);
-                                                    }
-                                                    return executeCustomBatchInsert(preparedQuery, generatedKeys);
-                                                }).toList());
+                                        ids = JdbcFailures
+                                                .useAndClose(
+                                                        methodQuery.prepareQuery(proxy, dataSource, args, generatedKeys, expandedSql, batchParameters)
+                                                                .closeAfterExecution(false),
+                                                        preparedQuery -> collectBatchKeys(batchParameters, chunkSize, chunk -> {
+                                                            if (isSingleParameter) {
+                                                                preparedQuery.addBatchParameters(chunk, singleBatchParameterSetter);
+                                                            } else {
+                                                                preparedQuery.addBatchParameters(chunk);
+                                                            }
+                                                            return executeCustomBatchInsert(preparedQuery, generatedKeys);
+                                                        }));
                                         if (generatedKeys != null) {
                                             ids = generatedKeys.finishBatch(ids, isEntityBatch);
                                         }
@@ -12831,10 +12873,8 @@ final class DaoImpl {
                                     final int chunkSize = batchSize;
                                     final long total = JdbcFailures.useAndClose(
                                             methodQuery.prepareQuery(proxy, dataSource, args, null, expandedSql, batchParameters).closeAfterExecution(false),
-                                            batchQuery -> Seq.of(batchParameters, SQLException.class)
-                                                    .split(chunkSize)
-                                                    .reduce(0L, (sum, chunk) -> Math.addExact(sum,
-                                                            executeUpdateChunk(batchQuery, chunk, singleBatchParameterSetter, isLargeUpdate))));
+                                            batchQuery -> executeBatchChunks(batchParameters, chunkSize,
+                                                    chunk -> executeUpdateChunk(batchQuery, chunk, singleBatchParameterSetter, isLargeUpdate)));
 
                                     final Object result = updateResultConverter.apply(total);
                                     tran.commit();

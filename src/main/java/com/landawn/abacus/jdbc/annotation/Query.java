@@ -130,10 +130,15 @@ import com.landawn.abacus.util.RegExUtil;
  * with {@code UnsupportedOperationException}; use {@code com.landawn.abacus.util.u.Optional*} or {@code Nullable}
  * instead.</p>
  *
- * <p>On a checked {@code Dao} interface, every non-{@code Stream} abstract {@code @Query} method must declare
- * either {@code throws SQLException} or {@code throws UncheckedSQLException}. Declaring both on any method, or
- * declaring either on a {@code Stream}-returning method, fails DAO initialization with
- * {@code UnsupportedOperationException}.</p>
+ * <p>On a checked DAO, an abstract {@code @Query} method returning a non-stream result must declare
+ * {@code throws SQLException} or {@code throws UncheckedSQLException}. An unchecked DAO or a method marked
+ * {@link NonDBOperation} may omit both. The proxy propagates a checked {@code SQLException} when the
+ * declaration permits it, even on an unchecked DAO. Otherwise it wraps the exception in
+ * {@code UncheckedSQLException}.</p>
+ *
+ * <p>Declaring both exceptions on an abstract query method, or either on one returning an Abacus
+ * {@code Stream}, fails DAO initialization with {@code UnsupportedOperationException}. A declared
+ * supertype such as {@code Exception} counts as permitting {@code SQLException}.</p>
  *
  * <h2>Parameters and resources</h2>
  * <p>Use {@link Bind} for named values and {@link BindList} for variable-length lists in positional SQL.
@@ -178,6 +183,7 @@ import com.landawn.abacus.util.RegExUtil;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
+ * @SqlSource("user-queries.xml")  // The mapper shown in the id() example
  * public interface UserDao extends CrudDao<User, Long, UserDao> {
  *     // Inline SQL with a named parameter
  *     @Query("SELECT * FROM users WHERE email = :email")
@@ -261,7 +267,7 @@ public @interface Query {
      * {@code ;;} to keep one semicolon. Parameters in a procedural block are bound positionally ({@code ?}): its named
      * parameters are not recognized.</p>
      *
-     * <p>Named parameter examples:</p>
+     * <p>Parameter binding examples:</p>
      * <pre>{@code
      * // Simple parameter binding
      * @Query("SELECT * FROM users WHERE age > :minAge")
@@ -277,7 +283,7 @@ public @interface Query {
      * @Query("SELECT * FROM orders WHERE user_id = :user.id AND status = :status")
      * List<Order> findOrders(OrderFilter filter) throws SQLException;
      *
-     * // IN clause with collection (uses {ids} template variable expanded via @BindList)
+     * // @BindList expands {ids} into positional placeholders. Use positional SQL for this method.
      * @Query("SELECT * FROM users WHERE id IN ({ids})")
      * List<User> findByIds(@BindList("ids") List<Long> ids) throws SQLException;
      * }</pre>
@@ -285,7 +291,7 @@ public @interface Query {
      * <p>Complex SQL examples:</p>
      * <pre>{@code
      * // JOIN with aggregation
-     * @Query("SELECT u.*, COUNT(o.id) as order_count " +
+     * @Query("SELECT u.id, COUNT(o.id) AS order_count " +
      *               "FROM users u LEFT JOIN orders o ON u.id = o.user_id " +
      *               "WHERE u.created_date > :startDate " +
      *               "GROUP BY u.id HAVING COUNT(o.id) > :minOrders")
@@ -302,10 +308,12 @@ public @interface Query {
      *               "FROM users u JOIN recent_orders ro ON u.id = ro.user_id")
      * List<UserOrderSummary> findActiveUserSummary(@Bind("since") Date since) throws SQLException;
      *
-     * // Window function
-     * @Query("SELECT *, ROW_NUMBER() OVER (PARTITION BY department ORDER BY salary DESC) as rank " +
-     *               "FROM employees WHERE department = :dept")
-     * List<Employee> rankEmployeesByDepartment(@Bind("dept") String department) throws SQLException;
+     * // The salary_rank column maps to salaryRank in the result record.
+     * record RankedEmployee(long id, long salaryRank) {}
+     *
+     * @Query("SELECT e.id, ROW_NUMBER() OVER (ORDER BY e.salary DESC, e.id) AS salary_rank " +
+     *               "FROM employees e WHERE e.department = :dept ORDER BY salary_rank")
+     * List<RankedEmployee> rankEmployeesByDepartment(@Bind("dept") String department) throws SQLException;
      * }</pre>
      *
      * <p>A single {@code value} entry that contains no whitespace and equals an id defined through
@@ -336,9 +344,14 @@ public @interface Query {
      * // In DAO interface
      * @SqlSource("user-queries.xml")
      * public interface UserDao extends CrudDao<User, Long, UserDao> {
+     *     record SearchCriteria(String status, int minAge) {}
+     *
+     *     // profile_data maps to profileData, which is null for a user without a profile.
+     *     record UserProfile(long id, String profileData) {}
+     *
      *     // The single unannotated bean parameter supplies :status and :minAge from its properties
      *     @Query(id = "findUsersByComplexCriteria")
-     *     List<User> findUsers(SearchCriteria criteria) throws SQLException;
+     *     List<UserProfile> findUsers(SearchCriteria criteria) throws SQLException;
      *
      *     @Query(id = "updateUserStatus")
      *     int updateStatus(@Bind("userId") Long userId, @Bind("status") String status) throws SQLException;
@@ -347,13 +360,22 @@ public @interface Query {
      *     UserStats getStatistics(@Bind("startDate") Date start, @Bind("endDate") Date end) throws SQLException;
      * }
      *
-     * // In user-queries.xml or similar SQL mapper file:
-     * // <sql id="findUsersByComplexCriteria">
-     * //   SELECT u.*, p.profile_data
-     * //   FROM users u
-     * //   LEFT JOIN profiles p ON u.id = p.user_id
-     * //   WHERE u.status = :status AND u.age >= :minAge
-     * // </sql>
+     * // user-queries.xml
+     * // <sqlMapper>
+     * //   <sql id="findUsersByComplexCriteria">
+     * //     SELECT u.id, p.profile_data
+     * //     FROM users u
+     * //     LEFT JOIN profiles p ON u.id = p.user_id
+     * //     WHERE u.status = :status AND u.age >= :minAge
+     * //     ORDER BY u.id
+     * //   </sql>
+     * //   <sql id="updateUserStatus">
+     * //     UPDATE users SET status = :status WHERE id = :userId
+     * //   </sql>
+     * //   <sql id="getUserStatistics">
+     * //     SELECT COUNT(*) AS user_count FROM users WHERE created_date BETWEEN :startDate AND :endDate
+     * //   </sql>
+     * // </sqlMapper>
      * }</pre>
      *
      * @return the SQL statement id(s); empty by default when using {@link #value()}
@@ -368,7 +390,8 @@ public @interface Query {
      * <p>Common operation types:</p>
      * <ul>
      *   <li>{@link QueryOperation#DEFAULT} - Framework determines the operation (recommended for most cases)</li>
-     *   <li>{@link QueryOperation#list} - Returns all results as a List</li>
+     *   <li>{@link QueryOperation#list} - Collects matching rows into the declared collection type or,
+     *       with {@link MappedByKey}, into a map keyed by the selected property</li>
      *   <li>{@link QueryOperation#stream} - (Deprecated) Returns results as an Abacus
      *       {@link com.landawn.abacus.util.stream.Stream}; prefer {@link QueryOperation#DEFAULT} with that return type</li>
      *   <li>{@link QueryOperation#findFirst} - Returns the first result (wrapped in an Abacus
@@ -388,9 +411,9 @@ public @interface Query {
      *   <li>{@link QueryOperation#largeUpdate} - For updates affecting potentially more than {@code Integer.MAX_VALUE} rows</li>
      * </ul>
      *
-     * <p><b>Method names and {@code DEFAULT}.</b> For a {@code SELECT} left at {@code DEFAULT}, the method name takes part
-     * in the choice. A prefix counts only when an upper-case letter follows it or it is the whole name ({@code getNames}
-     * starts with {@code get}; {@code getnames} does not):</p>
+     * <p><b>Method names and {@code DEFAULT}.</b> For a {@code SELECT} left at {@code DEFAULT}, the method
+     * name helps determine the operation. A prefix counts only when an upper-case letter follows it or it is
+     * the whole name. For example, {@code getNames} matches {@code get} and {@code getnames} does not.</p>
      * <ul>
      *   <li>A {@code boolean}/{@code Boolean} method whose name starts with {@code exists} or {@code exist} tests whether a
      *       row exists, and one whose name starts with {@code notExists} or {@code notExist} whether none does. Other names

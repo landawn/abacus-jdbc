@@ -49,6 +49,7 @@ import com.landawn.abacus.jdbc.annotation.Bind;
 import com.landawn.abacus.jdbc.annotation.Query;
 import com.landawn.abacus.jdbc.annotation.SqlFragment;
 import com.landawn.abacus.jdbc.dao.CrudDao;
+import com.landawn.abacus.query.SqlMapper;
 import com.landawn.abacus.util.EntityId;
 
 @Tag("integration")
@@ -75,6 +76,47 @@ public class DaoImplQueryContractIntegrationTest extends TestBase {
 
         public void setScore(final int score) {
             this.score = score;
+        }
+    }
+
+    interface ProjectionDao extends CrudDao<ReviewRow, Long, ProjectionDao> {
+        record RankedEmployee(long id, long salaryRank) {
+        }
+
+        record UserProfile(long id, String profileData) {
+        }
+
+        record SearchCriteria(String status, int minAge) {
+        }
+
+        @Query("SELECT e.id, ROW_NUMBER() OVER (ORDER BY e.salary DESC, e.id) AS salary_rank "
+                + "FROM employees e WHERE e.department = :dept ORDER BY salary_rank")
+        List<RankedEmployee> rankEmployeesByDepartment(@Bind("dept") String department) throws SQLException;
+
+        @Query(id = "findUsersByComplexCriteria")
+        List<UserProfile> findUsers(SearchCriteria criteria) throws SQLException;
+    }
+
+    @Test
+    void queryExamplesMapComputedAndJoinedColumnsIntoRecords() throws SQLException {
+        final JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:dao_query_examples");
+        try (Connection connection = ds.getConnection();
+             Statement statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE employees (id BIGINT PRIMARY KEY, salary INTEGER, department VARCHAR)");
+            statement.execute("INSERT INTO employees VALUES (1, 100, 'IT'), (2, 110, 'IT'), (3, 150, 'HR')");
+            statement.execute("CREATE TABLE users (id BIGINT PRIMARY KEY, status VARCHAR, age INTEGER)");
+            statement.execute("INSERT INTO users VALUES (1, 'active', 26), (2, 'active', 27), (3, 'inactive', 29)");
+            statement.execute("CREATE TABLE profiles (user_id BIGINT PRIMARY KEY, profile_data VARCHAR)");
+            statement.execute("INSERT INTO profiles VALUES (1, 'profile one')");
+            final SqlMapper mapper = new SqlMapper();
+            mapper.add("findUsersByComplexCriteria", "SELECT u.id, p.profile_data FROM users u LEFT JOIN profiles p ON u.id = p.user_id "
+                    + "WHERE u.status = :status AND u.age >= :minAge ORDER BY u.id");
+            final ProjectionDao dao = JdbcUtil.createDao(ProjectionDao.class, ds, JdbcUtil.DaoCreationOptions.builder().sqlMapper(mapper).build());
+
+            assertEquals(List.of(new ProjectionDao.RankedEmployee(2, 1), new ProjectionDao.RankedEmployee(1, 2)), dao.rankEmployeesByDepartment("IT"));
+            assertEquals(List.of(new ProjectionDao.UserProfile(1, "profile one"), new ProjectionDao.UserProfile(2, null)),
+                    dao.findUsers(new ProjectionDao.SearchCriteria("active", 26)));
         }
     }
 

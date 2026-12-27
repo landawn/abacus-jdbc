@@ -113,7 +113,9 @@ import com.landawn.abacus.util.stream.Stream;
  * <p>Free any {@link java.sql.Array} or {@link java.sql.SQLXML} handles returned directly or
  * in a dataset, array, list or map row after use, as well as any {@link java.sql.Blob} or {@link java.sql.Clob}
  * a single-value read (such as {@code queryForSingleValue(Blob.class)}) returns directly. Built-in readers release handles they cannot
- * deliver after a read or close failure. Cleanup stops at each column, even when a driver returns
+ * deliver after a read or close failure. A handle bound through the query before execution remains
+ * with the caller if the driver returns that same object, including when binding after creating
+ * a lazy stream. Cleanup stops at each column, even when a driver returns
  * a container as one column. Custom types, getters, row mappers and extractors manage any
  * resources they supply.</p>
  *
@@ -125,6 +127,11 @@ import com.landawn.abacus.util.stream.Stream;
  * {@code closeAfterExecution(false)}. A try-with-resources block is still recommended when binding
  * parameters before execution: a binding failure can prevent the execution method from being reached,
  * and individual JDBC setters do not generally close the query when they fail.</p>
+ *
+ * <p>Stream setters with an explicit length reject a negative length and close the query, even for a
+ * {@code null} stream or reader. Use the overload without a length when the size is unknown.
+ * For {@code setObject}, this length check applies only when the value is an {@link InputStream}
+ * or {@link Reader}. A numeric scale can be negative.</p>
  *
  * <p>Single-result reads and generated-key reads close their cursor even if the query is reusable.
  * Generated-key reads follow the same ownership rules as ordinary queries. The default reader
@@ -148,6 +155,9 @@ import com.landawn.abacus.util.stream.Stream;
  * before closing it. Closing a query stream also invalidates any prefetched row.
  * A synchronous close during a driver callback stops subsequent filtering, mapping or extraction.
  * JDBC cleanup waits for the in-progress operation to return so it can release the cursor safely.
+ * When reading whole results with a built-in dataset or list extractor, a close during a row
+ * read discards the unfinished result and ends terminal traversal. Calling {@code next()}
+ * directly for the cancelled result throws {@link NoSuchElementException}.
  * An asynchronous action follows the same automatic closing
  * rules as synchronous code. With automatic closing enabled, task completion or cancellation before
  * the task starts also closes a still-open query. The returned future needs no cleanup.</p>
@@ -1860,6 +1870,19 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         return self();
     }
 
+    final void checkStreamLength(final long length, final String argName) {
+        if (length < 0) {
+            checkArgument(false, "'" + argName + "' can't be negative: " + length);
+        }
+    }
+
+    final void checkScaleOrLength(final Object value, final int scaleOrLength) {
+        // Negative numeric scales are valid. Only streams and readers use this argument as a length.
+        if (scaleOrLength < 0 && (value instanceof InputStream || value instanceof Reader)) {
+            checkStreamLength(scaleOrLength, "scaleOrLength");
+        }
+    }
+
     /**
      * Sets an ASCII stream parameter value.
      * The JDBC driver will read the data from the stream as needed until end-of-file is reached.
@@ -1899,10 +1922,12 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the input stream containing ASCII data, or {@code null} to set SQL {@code NULL}
      * @param length the number of bytes in the stream
      * @return this AbstractQuery instance for method chaining
+     * @throws IllegalArgumentException if {@code length} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed, or
      *         the driver fails to bind the {@code value}
      */
-    public This setAsciiStream(final int parameterIndex, final InputStream value, final int length) throws SQLException {
+    public This setAsciiStream(final int parameterIndex, final InputStream value, final int length) throws IllegalArgumentException, SQLException {
+        checkStreamLength(length, "length");
         stmt.setAsciiStream(parameterIndex, value, length);
 
         return self();
@@ -1923,10 +1948,12 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the input stream containing ASCII data, or {@code null} to set SQL {@code NULL}
      * @param length the number of bytes in the stream
      * @return this AbstractQuery instance for method chaining
+     * @throws IllegalArgumentException if {@code length} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed, or
      *         the driver fails to bind the {@code value}
      */
-    public This setAsciiStream(final int parameterIndex, final InputStream value, final long length) throws SQLException {
+    public This setAsciiStream(final int parameterIndex, final InputStream value, final long length) throws IllegalArgumentException, SQLException {
+        checkStreamLength(length, "length");
         stmt.setAsciiStream(parameterIndex, value, length);
 
         return self();
@@ -1971,10 +1998,12 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the input stream containing binary data, or {@code null} to set SQL {@code NULL}
      * @param length the number of bytes in the stream
      * @return this AbstractQuery instance for method chaining
+     * @throws IllegalArgumentException if {@code length} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed, or
      *         the driver fails to bind the {@code value}
      */
-    public This setBinaryStream(final int parameterIndex, final InputStream value, final int length) throws SQLException {
+    public This setBinaryStream(final int parameterIndex, final InputStream value, final int length) throws IllegalArgumentException, SQLException {
+        checkStreamLength(length, "length");
         stmt.setBinaryStream(parameterIndex, value, length);
 
         return self();
@@ -1995,10 +2024,12 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the input stream containing binary data, or {@code null} to set SQL {@code NULL}
      * @param length the number of bytes in the stream
      * @return this AbstractQuery instance for method chaining
+     * @throws IllegalArgumentException if {@code length} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed, or
      *         the driver fails to bind the {@code value}
      */
-    public This setBinaryStream(final int parameterIndex, final InputStream value, final long length) throws SQLException {
+    public This setBinaryStream(final int parameterIndex, final InputStream value, final long length) throws IllegalArgumentException, SQLException {
+        checkStreamLength(length, "length");
         stmt.setBinaryStream(parameterIndex, value, length);
 
         return self();
@@ -2040,10 +2071,12 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the reader containing character data, or {@code null} to set SQL {@code NULL}
      * @param length the number of characters in the stream
      * @return this AbstractQuery instance for method chaining
+     * @throws IllegalArgumentException if {@code length} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed, or
      *         the driver fails to bind the {@code value}
      */
-    public This setCharacterStream(final int parameterIndex, final Reader value, final int length) throws SQLException {
+    public This setCharacterStream(final int parameterIndex, final Reader value, final int length) throws IllegalArgumentException, SQLException {
+        checkStreamLength(length, "length");
         stmt.setCharacterStream(parameterIndex, value, length);
 
         return self();
@@ -2064,10 +2097,12 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the reader containing character data, or {@code null} to set SQL {@code NULL}
      * @param length the number of characters in the stream
      * @return this AbstractQuery instance for method chaining
+     * @throws IllegalArgumentException if {@code length} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed, or
      *         the driver fails to bind the {@code value}
      */
-    public This setCharacterStream(final int parameterIndex, final Reader value, final long length) throws SQLException {
+    public This setCharacterStream(final int parameterIndex, final Reader value, final long length) throws IllegalArgumentException, SQLException {
+        checkStreamLength(length, "length");
         stmt.setCharacterStream(parameterIndex, value, length);
 
         return self();
@@ -2110,10 +2145,12 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the reader containing national character data, or {@code null} to set SQL {@code NULL}
      * @param length the number of characters in the stream
      * @return this AbstractQuery instance for method chaining
+     * @throws IllegalArgumentException if {@code length} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed, or
      *         the driver fails to bind the {@code value}
      */
-    public This setNCharacterStream(final int parameterIndex, final Reader value, final long length) throws SQLException {
+    public This setNCharacterStream(final int parameterIndex, final Reader value, final long length) throws IllegalArgumentException, SQLException {
+        checkStreamLength(length, "length");
         stmt.setNCharacterStream(parameterIndex, value, length);
 
         return self();
@@ -2184,10 +2221,12 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the input stream containing the data for the Blob, or {@code null} to set SQL {@code NULL}
      * @param length the number of bytes in the stream
      * @return this AbstractQuery instance for method chaining
+     * @throws IllegalArgumentException if {@code length} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed, or
      *         the driver fails to bind the {@code value}
      */
-    public This setBlob(final int parameterIndex, final InputStream value, final long length) throws SQLException {
+    public This setBlob(final int parameterIndex, final InputStream value, final long length) throws IllegalArgumentException, SQLException {
+        checkStreamLength(length, "length");
         stmt.setBlob(parameterIndex, value, length);
 
         return self();
@@ -2254,10 +2293,12 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the reader containing the data for the Clob, or {@code null} to set SQL {@code NULL}
      * @param length the number of characters in the stream
      * @return this AbstractQuery instance for method chaining
+     * @throws IllegalArgumentException if {@code length} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed, or
      *         the driver fails to bind the {@code value}
      */
-    public This setClob(final int parameterIndex, final Reader value, final long length) throws SQLException {
+    public This setClob(final int parameterIndex, final Reader value, final long length) throws IllegalArgumentException, SQLException {
+        checkStreamLength(length, "length");
         stmt.setClob(parameterIndex, value, length);
 
         return self();
@@ -2325,10 +2366,12 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param value the reader containing the national character data, or {@code null} to set SQL {@code NULL}
      * @param length the number of characters in the stream
      * @return this AbstractQuery instance for method chaining
+     * @throws IllegalArgumentException if {@code length} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed, or
      *         the driver fails to bind the {@code value}
      */
-    public This setNClob(final int parameterIndex, final Reader value, final long length) throws SQLException {
+    public This setNClob(final int parameterIndex, final Reader value, final long length) throws IllegalArgumentException, SQLException {
+        checkStreamLength(length, "length");
         stmt.setNClob(parameterIndex, value, length);
 
         return self();
@@ -2548,7 +2591,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param scaleOrLength for DECIMAL/NUMERIC types, the number of decimal places; for an
      *                      {@link InputStream} or {@link Reader}, the data length; otherwise ignored
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if {@code sqlType} is not a standard {@code java.sql.Types} constant; this query is closed before the exception is thrown
+     * @throws IllegalArgumentException if {@code sqlType} is not a standard {@code java.sql.Types} constant, or if {@code value} is a stream
+     *         or reader and {@code scaleOrLength} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed,
      *         the driver does not support {@code sqlType} (typically reported as a {@code SQLFeatureNotSupportedException}), or the driver fails
      *         to bind the {@code value}
@@ -2562,6 +2606,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             // scale/length is irrelevant for a SQL NULL, so route to the dedicated setNull path (see setObject(int, Object, int)).
             stmt.setNull(parameterIndex, sqlType);
         } else {
+            checkScaleOrLength(value, scaleOrLength);
             observeBinding(value);
             stmt.setObject(parameterIndex, value, sqlType, scaleOrLength);
         }
@@ -2613,7 +2658,8 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * @param scaleOrLength for DECIMAL/NUMERIC types, the number of decimal places; for an
      *                      {@link InputStream} or {@link Reader}, the data length; otherwise ignored
      * @return this AbstractQuery instance for method chaining
-     * @throws IllegalArgumentException if {@code sqlType} is {@code null}; this query is closed before the exception is thrown
+     * @throws IllegalArgumentException if {@code sqlType} is {@code null}, or if {@code value} is a stream or reader and
+     *         {@code scaleOrLength} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if {@code parameterIndex} does not correspond to a parameter marker in the SQL statement, the statement is closed,
      *         the driver does not support {@code sqlType} (typically reported as a {@code SQLFeatureNotSupportedException}), or the driver fails
      *         to bind the {@code value}
@@ -2621,6 +2667,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     public This setObject(final int parameterIndex, final Object value, final SQLType sqlType, final int scaleOrLength)
             throws IllegalArgumentException, SQLException {
         checkArgNotNull(sqlType, cs.sqlType);
+        checkScaleOrLength(value, scaleOrLength);
 
         // See setObject(int, Object, SQLType): there is no setNull(int, SQLType), so a null value is passed
         // through to the driver's implementation, which must support the JDBC 4.2 overload.
@@ -6812,17 +6859,17 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         if (extractor == BiResultExtractor.TO_DATASET) {
             return (ResultExtractor<R>) ResultExtractor.TO_DATASET;
         }
+        if (extractor instanceof final Jdbc.BiListReader<? extends R> reader) {
+            return Jdbc.asListReader(reader, true);
+        }
         if (extractor instanceof Jdbc.OwnedBiDatasetExtractor) {
             return (ResultExtractor<R>) (Jdbc.OwnedDatasetExtractor) rs -> (Dataset) extractor.apply(rs, JdbcUtil.getColumnLabels(rs));
         }
         if (extractor instanceof Jdbc.SingleColumn) {
-            return (Jdbc.OwnedResultExtractor<R> & Jdbc.SingleColumn) rs -> extractor.apply(rs, JdbcUtil.getColumnLabels(rs));
+            return (Jdbc.SingleColumnOwnedResultExtractor<R>) rs -> extractor.apply(rs, JdbcUtil.getColumnLabels(rs));
         }
         if (extractor instanceof Jdbc.OwnedBiResultExtractor<?>) {
             return (Jdbc.OwnedResultExtractor<R>) rs -> extractor.apply(rs, JdbcUtil.getColumnLabels(rs));
-        }
-        if (extractor instanceof final Jdbc.SkippableBiResultExtractor<? extends R> reader) {
-            return (Jdbc.SkippableResultExtractor<R>) (rs, skip) -> reader.read(rs, JdbcUtil.getColumnLabels(rs), skip);
         }
         return rs -> extractor.apply(rs, JdbcUtil.getColumnLabels(rs));
     }
@@ -9102,6 +9149,11 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * the stream frees its handles. A direct {@code count()} also frees discarded handles.
      * Handles already delivered in an earlier result remain with the caller.</p>
      *
+     * <p>The iterator's {@code hasNext()} may read one complete dataset. Closing the stream during
+     * a row read or after a lookahead discards the undelivered dataset and stops terminal traversal.
+     * A direct {@code next()} for the cancelled dataset throws {@link NoSuchElementException}.
+     * A driver failure while draining the statement still propagates.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Print row counts from each returned result set
@@ -9139,11 +9191,19 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * The query is still closed unless {@code closeAfterExecution(false)} has been set. If a driver
      * callback closes the stream during cursor lookup, that result is released without extraction.</p>
      *
-     * <p>With built-in dataset and class-based list extractors, free any returned JDBC arrays or
-     * SQLXML handles after use. The stream releases owned handles in results lost to a read or close
-     * failure or discarded by a direct {@code count()}. Handles already delivered in an earlier result
-     * remain with the caller. Counting a built-in list of beans or disposable views runs the row filter
-     * without mapping the rows. Custom extractors manage their own resources.</p>
+     * <p>For {@link ResultExtractor#TO_DATASET} and {@code ResultExtractor.toList(...)} the iterator's
+     * {@code hasNext()} may read a whole result, including its filter and mapper callbacks. Closing during
+     * a row read stops that traversal and discards the partial result. A direct {@code next()} for the
+     * cancelled result throws {@link NoSuchElementException}. A driver failure while draining the statement
+     * still propagates. A custom result extractor controls its own row loop.</p>
+     *
+     * <p>With built-in dataset and list extractors, release returned JDBC handles such as {@link java.sql.Blob},
+     * {@link java.sql.Array} and {@link java.sql.SQLXML} after use. The stream releases owned handles, including
+     * those mapped to bean properties, if the result is skipped, lost to a read or close failure, or
+     * abandoned by closing after {@code hasNext()} and before {@code next()}. Bound inputs, borrowed
+     * handles and handles delivered in earlier results stay with the caller. Counting a built-in list
+     * of beans or disposable views runs the filter without mapping rows. Custom extractors and row
+     * mappers manage their own resources.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9196,11 +9256,19 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
      * callback closes the stream during cursor or column-label lookup, the cursor is released
      * without invoking the extractor.</p>
      *
-     * <p>With built-in dataset and class-based list extractors, free any returned JDBC arrays or
-     * SQLXML handles after use. The stream releases owned handles in results lost to a read or close
-     * failure or discarded by a direct {@code count()}. Handles already delivered in an earlier result
-     * remain with the caller. Counting a built-in list of beans or disposable views runs the row filter
-     * without mapping the rows. Custom extractors manage their own resources.</p>
+     * <p>For {@link BiResultExtractor#TO_DATASET} and {@code BiResultExtractor.toList(...)} the iterator's
+     * {@code hasNext()} may read a whole result, including its filter and mapper callbacks. Closing during
+     * a row read stops that traversal and discards the partial result. A direct {@code next()} for the
+     * cancelled result throws {@link NoSuchElementException}. A driver failure while draining the statement
+     * still propagates. A custom result extractor controls its own row loop.</p>
+     *
+     * <p>With built-in dataset and list extractors, release returned JDBC handles such as {@link java.sql.Blob},
+     * {@link java.sql.Array} and {@link java.sql.SQLXML} after use. The stream releases owned handles, including
+     * those mapped to bean properties, if the result is skipped, lost to a read or close failure, or
+     * abandoned by closing after {@code hasNext()} and before {@code next()}. Bound inputs, borrowed
+     * handles and handles delivered in earlier results stay with the caller. Counting a built-in list
+     * of beans or disposable views runs the filter without mapping rows. Custom extractors and row
+     * mappers manage their own resources.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9274,10 +9342,17 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         if (extractor == ResultExtractor.TO_DATASET) {
             return wrapDatasetExtraction(results, traversal);
         }
-        final ResultExtractor<? extends R> reader = extractor instanceof final Jdbc.SkippableResultExtractor<? extends R> rows
-                ? rs -> rows.read(rs, traversal.skipping)
-                : extractor;
-        return traversal.wrap(results.mapE(rs -> JdbcUtil.extractAndCloseResultSet(rs, reader)));
+        if (extractor instanceof final Jdbc.ListReader<? extends R> reader) {
+            if (reader instanceof Jdbc.SkippableResultExtractor<?>) {
+                // Bean lists are opaque to ResultShape. Their built-in mappers record handle ownership
+                // directly, while count() can still drain the cursor without constructing any beans.
+                traversal.priorResults = new JdbcUtil.ResultHandles();
+                traversal.inputs = DaoImpl.BoundInputs.forStream(query);
+            }
+            final BooleanSupplier cancelled = () -> traversal.iterator == null;
+            return traversal.wrapBuiltIn(results.mapE(rs -> JdbcUtil.readAndCloseList(rs, reader, cancelled, traversal.skipping)));
+        }
+        return traversal.wrap(results.mapE(rs -> JdbcUtil.extractAndCloseResultSet(rs, extractor)));
     }
 
     static <R> Stream<R> extractResults(final Stream<ResultSet> results, final Jdbc.BiResultExtractor<? extends R> extractor) {
@@ -9286,25 +9361,24 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
     private static <R> Stream<R> extractResults(final Stream<ResultSet> results, final Jdbc.BiResultExtractor<? extends R> extractor,
             final AbstractQuery<?, ?> query) {
+        if (extractor instanceof final Jdbc.BiListReader<? extends R> reader) {
+            return extractResults(results, Jdbc.asListReader(reader, true), query);
+        }
         final QueryIterator<R> traversal = new QueryIterator<>(ResultShape.forExtractor(extractor, false), query);
         if (extractor == BiResultExtractor.TO_DATASET) {
             return wrapDatasetExtraction(results, traversal);
         }
         final BooleanSupplier cancelled = () -> traversal.iterator == null;
-        final BiResultExtractor<? extends R> reader = extractor instanceof final Jdbc.SkippableBiResultExtractor<? extends R> rows
-                ? (rs, labels) -> rows.read(rs, labels, traversal.skipping)
-                : extractor;
-        return traversal.wrap(results.mapE(rs -> JdbcUtil.extractAndCloseResultSet(rs, reader, cancelled)));
+        return traversal.wrap(results.mapE(rs -> JdbcUtil.extractAndCloseResultSet(rs, extractor, cancelled)));
     }
 
     @SuppressWarnings("unchecked")
     private static <R> Stream<R> wrapDatasetExtraction(final Stream<ResultSet> results, final QueryIterator<R> traversal) {
         // TO_DATASET reads its own metadata: reading the column labels first doubled the metadata calls per result set.
-        // The dataset read checks the cancellation between its metadata calls, as the label read does, so a close
-        // from a metadata callback still stops before any row is read.
+        // Check cancellation during both metadata and row reads so a close does not buffer the rest of the cursor.
         final BooleanSupplier cancelled = () -> traversal.iterator == null;
         final ResultExtractor<?> toDataset = (Jdbc.OwnedDatasetExtractor) rs -> JdbcUtil.extractDataUnlessCancelled(rs, cancelled);
-        return traversal.wrap(results.mapE(rs -> (R) JdbcUtil.extractAndCloseResultSet(rs, toDataset)));
+        return traversal.wrapBuiltIn(results.mapE(rs -> (R) JdbcUtil.extractAndCloseResultSet(rs, toDataset)));
     }
 
     /**
@@ -9331,9 +9405,12 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
         private final ResultShape shape;
         private final Jdbc.MixedRead mixed;
         private volatile DaoImpl.BoundInputs inputs;
+        private volatile AbstractQuery<?, ?> pendingQuery;
         private volatile WeakIdentityConcurrentMap<Boolean> directInputs;
         private volatile JdbcUtil.ResultHandles priorResults;
         private boolean skipping;
+        private boolean lookAhead;
+        private volatile T buffered;
         private volatile Iterator<T> iterator;
         private volatile ObjIteratorEx<T> activeRows;
         // The thread inside a driver call or callback of the traversal, or null.
@@ -9351,7 +9428,26 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             this.shape = shape;
             this.mixed = mixed;
             inputs = shape == ResultShape.OTHER ? null : DaoImpl.BoundInputs.forStream(query);
-            directInputs = query == null ? null : query.boundHandles;
+            pendingQuery = query;
+        }
+
+        private JdbcUtil.HandleProtection protectInputs() {
+            // Binding the first handle creates the table. Capture it at traversal, just before
+            // deferred execution, and retain it through cleanup even if the query closes first.
+            final AbstractQuery<?, ?> query = pendingQuery;
+            if (query != null) {
+                directInputs = query.boundHandles;
+                pendingQuery = null;
+            }
+            return JdbcUtil.HandleProtection.enter(directInputs);
+        }
+
+        Stream<T> wrapBuiltIn(final Stream<T> source) {
+            // Terminal loops call hasNext() before next(). Only a complete built-in result
+            // can be advertised, as cancellation may still discard one during a row read.
+            // Arbitrary result extractors must keep their original next()-only timing.
+            lookAhead = true;
+            return wrap(source);
         }
 
         Stream<T> wrap(final Stream<T> source) {
@@ -9370,10 +9466,20 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         @Override
         public boolean hasNext() {
+            if (!lookAhead) {
+                return hasNextCursor();
+            }
+            if (buffered != null) {
+                return iterator != null;
+            }
+            return consumeNext(false, true) != null;
+        }
+
+        private boolean hasNextCursor() {
             // A filter can read and materialize a locator here, even if no row reaches next().
             final DaoImpl.BoundInputs borrowed = inputs;
             final Object previous = DaoImpl.BoundInputs.enter(borrowed);
-            try (var protection = JdbcUtil.HandleProtection.enter(directInputs)) {
+            try (var protection = protectInputs()) {
                 return checkNext();
             } catch (final Throwable primaryFailure) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
                 closeAfterFailure(primaryFailure);
@@ -9419,8 +9525,11 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         private long skipValues(final long limit) {
             long skipped = 0;
-            while (skipped < limit && hasNext()) {
-                consumeNext(true);
+            while (skipped < limit && (buffered != null || hasNextCursor())) {
+                // Bypass lookahead so counting a bean list still drains without mapping it.
+                if (consumeNext(true, false) == null && lookAhead) {
+                    break;
+                }
                 skipped++;
             }
             return skipped;
@@ -9428,20 +9537,24 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         @Override
         public T next() {
-            return consumeNext(false);
+            return consumeNext(false, false);
         }
 
-        private T consumeNext(final boolean skip) {
+        private T consumeNext(final boolean skip, final boolean prefetch) {
             // The mapper can run after the DAO returns or on another thread. A null
             // scope also matters here. It masks an unrelated DAO reading a nested stream.
             final DaoImpl.BoundInputs borrowed = inputs;
             final Object previous = DaoImpl.BoundInputs.enter(borrowed);
             final JdbcUtil.ResultHandles prior = priorResults;
-            try (var protection = JdbcUtil.HandleProtection.enter(directInputs);
-                 var earlier = prior == null ? null : prior.beginResult(skip)) {
+            final boolean ready = buffered != null;
+            try (var protection = protectInputs();
+                 var earlier = prior == null ? null : ready ? prior.protect() : prior.beginResult(skip)) {
                 // Finish a cursor lookup before extraction even for a direct next(). Once a
                 // row iterator is attached, its own next() already checks for closure.
-                if (activeRows == null && !checkNext()) {
+                if (!ready && activeRows == null && !checkNext()) {
+                    if (prefetch || skip && lookAhead) {
+                        return null;
+                    }
                     throw new NoSuchElementException(iterator == null ? "Query stream is closed" : "No further query result");
                 }
                 final Thread outer = traversingThread;
@@ -9453,14 +9566,35 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                 try {
                     current = iterator;
                     // Preserve custom mapper callbacks. Skip built-in row readers before they fetch handles.
-                    if (skip && current != null && JdbcUtil.discardPrefetchedRow(activeRows, shape != ResultShape.OTHER)) {
+                    if (ready && current != null) {
+                        value = buffered;
+                        buffered = null;
+                    } else if (skip && current != null && JdbcUtil.discardPrefetchedRow(activeRows, shape != ResultShape.OTHER)) {
                         value = null;
                     } else {
                         value = current == null ? null : current.next();
                     }
+                    if (prefetch && value != null) {
+                        if (prior != null) {
+                            prior.buffer(earlier);
+                        }
+                        buffered = value;
+                    }
+                } catch (final Throwable failure) { // NOSONAR - a later row or cursor close may strand earlier mapped handles
+                    if (shape == ResultShape.OTHER && prior != null && !ready) {
+                        prior.failBeans(earlier, failure);
+                    }
+                    throw failure;
                 } finally {
                     skipping = previousSkip;
                     traversingThread = outer;
+                }
+                if (prefetch) {
+                    if (iterator == null) {
+                        closeResource();
+                        return null;
+                    }
+                    return value;
                 }
                 if (iterator == null) {
                     try {
@@ -9470,25 +9604,59 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                             mixed.release(value, failure);
                         } else if (shape != ResultShape.OTHER && value != null) {
                             JdbcUtil.releaseUndeliveredOutputs(List.of(), failure, value, shape);
+                        } else if (prior != null && value != null) {
+                            prior.failBeans(earlier, failure);
                         }
                         throw failure;
                     }
                     if (current == null) {
+                        if (skip && lookAhead) {
+                            return null;
+                        }
                         throw new NoSuchElementException("Query stream is closed");
                     }
                 }
                 // A failed deferred close above already releases the undelivered value.
                 if (prior != null && value != null) {
-                    prior.finishResult(value, shape, earlier);
+                    if (ready) {
+                        prior.finishBuffered(value, shape, skip);
+                    } else {
+                        prior.finishResult(value, shape, earlier);
+                    }
                 }
                 return value;
             } catch (final Throwable primaryFailure) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
+                final boolean cancelled = primaryFailure instanceof JdbcUtil.ResultReadCancelled && iterator == null;
                 closeAfterFailure(primaryFailure);
+                if (cancelled && (prefetch || skip) && primaryFailure.getSuppressed().length == 0) {
+                    return null;
+                }
                 throw primaryFailure;
             } finally {
                 if (mixed != null) {
                     mixed.delivered();
                 }
+                if (previous != borrowed) {
+                    DaoImpl.BoundInputs.restore(previous);
+                }
+            }
+        }
+
+        private void discardBuffered() {
+            final T value = buffered;
+            buffered = null;
+            final JdbcUtil.ResultHandles prior = priorResults;
+            if (prior == null) {
+                return;
+            }
+            // A peek transfers no handles. Restore both bound-input and earlier
+            // result protection before discarding, even when another thread closes.
+            final DaoImpl.BoundInputs borrowed = inputs;
+            final Object previous = DaoImpl.BoundInputs.enter(borrowed);
+            try (var protection = protectInputs();
+                 var earlier = prior.protect()) {
+                prior.finishBuffered(value, shape, true);
+            } finally {
                 if (previous != borrowed) {
                     DaoImpl.BoundInputs.restore(previous);
                 }
@@ -9518,11 +9686,24 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
                 // Claimed once: the traversal and a closing thread can both get here.
                 final Stream<T> owned = source.getAndSet(null);
                 if (owned != null) {
-                    activeRows = null;
-                    inputs = null;
-                    directInputs = null;
-                    priorResults = null;
-                    owned.close();
+                    Throwable failure = null;
+                    try {
+                        if (buffered != null) {
+                            discardBuffered();
+                        }
+                    } catch (final Throwable discardFailure) { // NOSONAR - the source must still be closed
+                        failure = discardFailure;
+                    } finally {
+                        activeRows = null;
+                        inputs = null;
+                        pendingQuery = null;
+                        directInputs = null;
+                        priorResults = null;
+                        failure = JdbcFailures.closeAndMerge(owned, failure);
+                    }
+                    if (failure != null) {
+                        throw JdbcFailures.rethrow(failure);
+                    }
                 }
             }
         }
@@ -9531,6 +9712,11 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
             try {
                 closeResource();
             } catch (final Throwable closeFailure) { //NOSONAR - also an undeclared checked exception (Kotlin, sneaky throw)
+                if (primaryFailure instanceof JdbcUtil.ResultReadCancelled) {
+                    // Cancellation is a traversal signal. Keep a genuine deferred close failure visible to the caller.
+                    JdbcFailures.addSuppressed(closeFailure, primaryFailure);
+                    throw closeFailure;
+                }
                 JdbcFailures.propagateCleanupFailure(primaryFailure, closeFailure);
             }
         }

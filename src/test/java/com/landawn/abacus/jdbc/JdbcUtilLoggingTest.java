@@ -189,9 +189,14 @@ class JdbcUtilLoggingTest extends JdbcUtilTestSupport {
             });
 
             JdbcUtil.logSql("SELECT 42");
-            JdbcUtil.handleSqlLog(mockStatement, new SqlLogConfig(Long.MAX_VALUE, 16), 1L, System.nanoTime(), null);
+            final SqlLogConfig disabled = new SqlLogConfig(Long.MAX_VALUE, 16);
+            assertFalse(JdbcUtil.isToHandleSqlLog(disabled));
+            JdbcUtil.handleSqlLog(mockStatement, disabled, 1L, System.nanoTime(), null);
 
             assertTrue(messages.isEmpty());
+
+            JdbcUtil.setSqlLogHandler((sql, start, end) -> messages.add(sql));
+            assertTrue(JdbcUtil.isToHandleSqlLog(disabled));
         });
     }
 

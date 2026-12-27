@@ -2865,6 +2865,24 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
     }
 
     @Test
+    void getAllColumnValuesRechecksTypeAfterScalarsAndNulls() throws SQLException {
+        final ResultSet rows = mock(ResultSet.class);
+        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
+        final java.sql.Date date = java.sql.Date.valueOf("2026-02-01");
+        final Timestamp first = Timestamp.valueOf("2026-02-01 10:30:00");
+        final Timestamp last = Timestamp.valueOf("2026-02-01 18:45:00");
+        when(rows.next()).thenReturn(true, true, true, true, true, true, false);
+        when(rows.getObject(1)).thenReturn("a", "b", date, null, 42, date);
+        when(rows.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumnClassName(1)).thenReturn("java.sql.Timestamp");
+        when(rows.getTimestamp(1)).thenReturn(first, last);
+
+        assertEquals(Arrays.asList("a", "b", first, null, 42, last), JdbcUtil.getAllColumnValues(rows, 1));
+        verify(rows, times(2)).getTimestamp(1);
+        verify(metadata).getColumnClassName(1);
+    }
+
+    @Test
     void getAllColumnValues_cachesOracleDateColumnMetadataAcrossRows() throws Exception {
         final ResultSet rs = mock(ResultSet.class);
         final Statement stmt = mock(Statement.class);

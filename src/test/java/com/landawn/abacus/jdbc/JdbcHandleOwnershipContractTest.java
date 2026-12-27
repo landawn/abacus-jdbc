@@ -268,6 +268,25 @@ class JdbcHandleOwnershipContractTest extends CallableQueryTestSupport {
     }
 
     @Test
+    void listAdaptersPreserveOwnershipAndCellDepthAcrossCompilers() {
+        // Both adapters must retain the list reader and its ownership markers. Losing the latter
+        // leaves an undelivered list without cleanup, even though extraction itself still succeeds.
+        assertListShape(Jdbc.ResultExtractor.toList(Jdbc.Columns.ColumnOne.GET_OBJECT), Jdbc.ResultShape.CELLS);
+        assertListShape(Jdbc.ResultExtractor.toList(Blob.class), Jdbc.ResultShape.CELLS);
+        assertListShape(Jdbc.ResultExtractor.toList(Object[].class), Jdbc.ResultShape.ROWS);
+        assertListShape(Jdbc.ResultExtractor.toList(rs -> rs.getBlob(1)), Jdbc.ResultShape.OTHER);
+    }
+
+    private static void assertListShape(final Jdbc.ResultExtractor<?> extractor, final Jdbc.ResultShape expected) {
+        assertSame(expected, Jdbc.ResultShape.forExtractor(extractor, false));
+        final Jdbc.BiResultExtractor<?> labelled = extractor.toBiResultExtractor();
+        assertSame(expected, Jdbc.ResultShape.forExtractor(labelled, false));
+        assertTrue(labelled instanceof Jdbc.BiListReader<?>);
+        final Jdbc.ListReader<?> roundTrip = Jdbc.asListReader((Jdbc.BiListReader<?>) labelled, true);
+        assertSame(expected, Jdbc.ResultShape.forExtractor(roundTrip, false));
+    }
+
+    @Test
     void userRowMapperListKeepsItsHandlesOnALaterFailure() throws SQLException {
         final ResultSet rs = mock(ResultSet.class);
         final java.sql.Array first = mock(java.sql.Array.class);

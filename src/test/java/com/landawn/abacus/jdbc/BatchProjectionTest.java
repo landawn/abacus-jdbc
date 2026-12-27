@@ -399,15 +399,18 @@ public class BatchProjectionTest extends TestBase {
         try (var handles = new BatchProjection.Handles();
              var alone = new BatchProjection(null, info, new PropInfo[0], handles)) {
             assertNull(BatchProjection.beginRow(info, docIds, null));
+            assertNull(alone.idOf(doc));
         }
         try (var handles = new BatchProjection.Handles();
              var outer = new BatchProjection(null, info, docIds, handles);
              var middle = new BatchProjection(null, info, new PropInfo[0], handles);
              var inner = new BatchProjection(null, info, new PropInfo[0], handles)) {
+            assertNull(outer.idOf(doc));
             final BatchProjection.Row row = BatchProjection.beginRow(info, docIds, null);
             row.read(0, "abc");
             row.finish(doc);
             assertArrayEquals(new Object[] { "abc" }, outer.idOf(doc));
+            assertArrayEquals(outer.idOf(doc), inner.idOf(doc));
         }
     }
 

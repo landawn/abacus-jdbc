@@ -3522,7 +3522,9 @@ public final class JdbcCodeGenerationUtil {
             final GeneratedColumns columns = extractGeneratedColumns(rsmd, columnCount, preparedMetadata, validatedConfig, strippedEntityName, annotations,
                     shadowedJavaLangTypeNames, memberTypes);
 
-            final Set<String> exactFieldNames = new HashSet<>(columns.fieldNameList());
+            final boolean needsFieldLookup = !selectors.ids().isEmpty() || !selectors.readOnly().isEmpty() || !selectors.nonUpdatable().isEmpty()
+                    || N.notEmpty(configToUse.getFieldTypeAnnotationArguments());
+            final Set<String> exactFieldNames = needsFieldLookup ? new HashSet<>(columns.fieldNameList()) : Collections.emptySet();
             final FieldSelectors ids = FieldSelectors.of(selectors.ids(), columns.exactColumnNames(), exactFieldNames);
             final FieldSelectors readOnly = FieldSelectors.of(selectors.readOnly(), columns.exactColumnNames(), exactFieldNames);
             final FieldSelectors nonUpdatable = FieldSelectors.of(selectors.nonUpdatable(), columns.exactColumnNames(), exactFieldNames);
@@ -3901,6 +3903,10 @@ public final class JdbcCodeGenerationUtil {
         }
 
         final Set<String> primaryKeys = primaryKeyColumnNames(metadata, pkCatalog, pkSchema, pkTable);
+        if (primaryKeys.isEmpty()) {
+            return idFieldNames;
+        }
+
         final Map<String, String> fieldsByKey = new HashMap<>();
         final Set<String> confirmedKeys = new HashSet<>();
         final String[] candidateFieldNames = columns.candidateFieldNames();
@@ -6793,7 +6799,7 @@ public final class JdbcCodeGenerationUtil {
 
             first = false;
             final String parameter = parameters == null ? null : parameters.name(label);
-            sql.append(renderStoredColumnLabel(label, identifierQuote, unquotedIdentifierCase)).append(" = ");
+            sql.append(SqlIdentifierUtil.renderStoredIdentifier(label, identifierQuote, unquotedIdentifierCase)).append(" = ");
 
             if (parameter != null) {
                 sql.append(':').append(parameter);
@@ -7111,7 +7117,8 @@ public final class JdbcCodeGenerationUtil {
      *   <li>Nested {@code ARRAY[...]} constructors, including {@code ARRAY[[...], [...]]}, and array subscripts are kept
      *       together. DuckDB and Snowflake also accept standalone arrays, and their struct, map and object
      *       literals in braces ({@code {'x': 1, 'y': 2}}) are kept together as well. Array elements follow the same literal
-     *       and comment rules as other expressions. On SQLite, SQL Server and ASE, brackets always delimit
+     *       and comment rules as other expressions. Parentheses, array brackets and braces must be
+     *       paired and close in reverse order. On SQLite, SQL Server and ASE, brackets always delimit
      *       identifiers, so quotes or comment markers inside a bracketed alias remain literal.</li>
      *   <li>For MySQL/MariaDB, {@code #} also starts a line comment (except in a {@code #{name}} named-parameter placeholder,
      *       which is copied like any other value text), a {@code --} line comment must be followed by whitespace or a
@@ -7245,7 +7252,9 @@ public final class JdbcCodeGenerationUtil {
             final boolean appendWhere = Strings.isNotBlank(whereClause);
             final InsertSyntax syntax = InsertSyntax.of(dbProductInfo, insertSql, appendWhere ? whereClause : null);
             final List<String> columnNames = new ArrayList<>();
-            final int idx3 = readSqlList(insertSql, idx2, syntax, false, columnNames);
+            // The output buffer is still empty. Reuse it for the delimiter stack, which is empty again
+            // after each complete list. Independent depth counters would accept crossed delimiters.
+            final int idx3 = readSqlList(insertSql, idx2, syntax, false, columnNames, sb);
 
             final int valuesIdx = skipSqlWhitespaceAndComments(insertSql, idx3 + 1, syntax);
             final int afterValuesIdx = valuesIdx + "VALUES".length();
@@ -7262,7 +7271,7 @@ public final class JdbcCodeGenerationUtil {
             }
 
             final List<String> values = new ArrayList<>(columnNames.size());
-            final int idx5 = readSqlList(insertSql, idx4, syntax, true, values);
+            final int idx5 = readSqlList(insertSql, idx4, syntax, true, values, sb);
             // A comment after the tuple or its semicolon is dropped: the WHERE clause is appended after the last value.
             int trailingIdx = skipSqlWhitespaceAndComments(insertSql, idx5 + 1, syntax);
 
@@ -7491,11 +7500,10 @@ public final class JdbcCodeGenerationUtil {
      * Delimiters inside comments, literals, arrays, DuckDB/Snowflake struct or object literals ({@code {'x': 1, 'y': 2}})
      * and nested expressions belong to the current item.
      */
-    private static int readSqlList(final String sql, final int opening, final InsertSyntax syntax, final boolean values, final List<String> result) {
+    private static int readSqlList(final String sql, final int opening, final InsertSyntax syntax, final boolean values, final List<String> result,
+            final StringBuilder closers) {
         final SqlCommentStyle commentStyle = syntax.comments;
-        int parenthesisDepth = 0;
         int arrayDepth = 0;
-        int braceDepth = 0;
         int previousTokenStart = -1;
         int previousTokenEnd = -1;
         int start = opening + 1;
@@ -7518,7 +7526,7 @@ public final class JdbcCodeGenerationUtil {
                 }
             }
 
-            if ((ch == ',' || ch == ')') && parenthesisDepth == 0 && arrayDepth == 0 && braceDepth == 0) {
+            if ((ch == ',' || ch == ')') && closers.isEmpty()) {
                 if (previousTokenStart < 0) {
                     throw new IllegalArgumentException("Empty item in SQL list: " + sql);
                 }
@@ -7589,6 +7597,7 @@ public final class JdbcCodeGenerationUtil {
                 i = parameterEnd - 1;
             } else if (ch == '[' && (arrayDepth > 0 || syntax.standaloneArrays || startsArrayExpression(sql, i, previousTokenStart, previousTokenEnd,
                     commentStyle, syntax.bracketIdentifiers, syntax.lastHsqlCarriageReturn, DollarQuoteMode.FULL))) {
+                closers.append(']');
                 arrayDepth++;
             } else if (ch == '\'' || ch == '"' || ch == '`' || ch == '[') {
                 i = findSqlQuotedTokenEnd(sql, i, commentStyle.escapes, commentStyle);
@@ -7615,21 +7624,27 @@ public final class JdbcCodeGenerationUtil {
                         i++;
                     }
                 }
-            } else if (ch == ']' && arrayDepth > 0) {
-                arrayDepth--;
-            } else if (ch == '{' && syntax.standaloneArrays) {
-                // DuckDB structs/maps and Snowflake objects (the dialects with standalone arrays) separate their fields with
-                // commas. Splitting there made a valid single value look like several. #{...} placeholders are skipped above.
-                braceDepth++;
-            } else if (ch == '}' && braceDepth > 0) {
-                braceDepth--;
+            } else if (ch == '{') {
+                // JDBC escapes such as {fn CONCAT('a', 'b')} use braces in every dialect.
+                // Named #{...} parameters have already been consumed as a single token.
+                closers.append('}');
+            } else if (ch == ',' && !syntax.standaloneArrays && closers.length() == 1 && closers.charAt(0) == '}') {
+                // Only DuckDB and Snowflake group comma-separated object fields with braces.
+                throw new IllegalArgumentException("Unexpected comma inside braces at index " + i + " in SQL: " + sql);
             } else if (ch == '(') {
-                parenthesisDepth++;
-            } else if (ch == ')') {
-                if (parenthesisDepth == 0) {
-                    break; // unclosed array or brace
+                closers.append(')');
+            } else if (ch == ')' || ch == ']' || ch == '}') {
+                final int top = closers.length() - 1;
+                if (top < 0) {
+                    throw new IllegalArgumentException("Unmatched '" + ch + "' at index " + i + " in SQL: " + sql);
                 }
-                parenthesisDepth--;
+                if (closers.charAt(top) != ch) {
+                    throw new IllegalArgumentException("Expected '" + closers.charAt(top) + "' before '" + ch + "' at index " + i + " in SQL: " + sql);
+                }
+                closers.setLength(top);
+                if (ch == ']') {
+                    arrayDepth--;
+                }
             } else if (Character.isJavaIdentifierStart(sql.codePointAt(i))) {
                 final int afterLiteral = commentStyle == SqlCommentStyle.ORACLE ? skipOracleQQuotedString(sql, i, len) : i;
                 if (afterLiteral < 0) {
@@ -7707,15 +7722,30 @@ public final class JdbcCodeGenerationUtil {
             final int lastHsqlCarriageReturn, final DollarQuoteMode dollarQuoteMode) {
         int bracketDepth = 1;
         int parenthesisDepth = 0;
+        boolean afterInnerBracket = false;
 
         for (int i = openingBracketIndex + 1, len = sql.length(); i < len; i++) {
             final char ch = sql.charAt(i);
+            if (Character.isWhitespace(ch)) {
+                continue;
+            }
+
             final int commentEnd = skipSqlComment(sql, i, commentStyle, lastHsqlCarriageReturn);
             if (commentEnd < 0) {
                 return false; // An apparent unclosed comment can be literal text in a bracketed identifier.
             } else if (commentEnd > i) {
                 i = commentEnd - 1;
-            } else if (ch == '#' && sql.startsWith("#{", i)) {
+                continue;
+            }
+
+            // In SELECT TOP (1) [a[b] FROM [c]]d], the escaped ]] in the table name would
+            // otherwise appear to balance a subscript that spans two separate identifiers.
+            if (afterInnerBracket && sql.regionMatches(true, i, "FROM", 0, 4) && javaIdentifierEnd(sql, i) == i + 4) {
+                return false;
+            }
+            afterInnerBracket = false;
+
+            if (ch == '#' && sql.startsWith("#{", i)) {
                 i = findHashParameterEnd(sql, i);
                 if (i < 0) {
                     return false;
@@ -7738,6 +7768,7 @@ public final class JdbcCodeGenerationUtil {
                 if (--bracketDepth == 0) {
                     return parenthesisDepth == 0 && (i + 1 == len || sql.charAt(i + 1) != ']');
                 }
+                afterInnerBracket = bracketDepth == 1 && parenthesisDepth == 0;
             } else if (ch == '(') {
                 parenthesisDepth++;
             } else if (ch == ')') {
@@ -8733,33 +8764,11 @@ public final class JdbcCodeGenerationUtil {
         return SqlIdentifierUtil.unquotedIdentifierCase(metadata);
     }
 
-    /**
-     * Renders the given exact column labels, read from result-set metadata, for generated SQL.
-     *
-     * @param columnLabelList the column labels to render
-     * @param identifierQuote the connection's identifier delimiter, or {@code null} when quoting is disabled or unsupported
-     * @param unquotedIdentifierCase positive for upper-case storage, negative for lower-case storage, or zero for no folding
-     * @return the rendered column labels
-     * @throws IllegalArgumentException if a column label is {@code null}, blank, or cannot retain its identity without quoting.
-     */
-    private static List<String> renderColumnLabels(final List<String> columnLabelList, final String identifierQuote, final int unquotedIdentifierCase)
-            throws IllegalArgumentException {
-        return N.map(columnLabelList, it -> renderStoredColumnLabel(it, identifierQuote, unquotedIdentifierCase));
-    }
-
-    /**
-     * Renders a metadata column's exact spelling under the fixed identifier-quoting policy. With quoting disabled,
-     * rejects non-simple names, common reserved names such as {@code USER}, and labels whose case would be folded.
-     *
-     * @param columnLabel the exact column label from metadata
-     * @param identifierQuote the connection's identifier delimiter, or {@code null} when quoting is disabled or unsupported
-     * @param unquotedIdentifierCase positive for upper-case storage, negative for lower-case storage, or zero for no folding
-     * @return the rendered column label
-     * @throws IllegalArgumentException if the label is {@code null}, blank, or cannot be rendered without quoting
-     */
-    private static String renderStoredColumnLabel(final String columnLabel, final String identifierQuote, final int unquotedIdentifierCase)
-            throws IllegalArgumentException {
-        return SqlIdentifierUtil.renderStoredIdentifier(columnLabel, identifierQuote, unquotedIdentifierCase);
+    // withTableColumns owns a fresh, mutable list of metadata labels. Render only after named
+    // parameters have been derived from the original labels, reusing that same list for the join.
+    private static List<String> renderColumnLabels(final List<String> labels, final String identifierQuote, final int unquotedIdentifierCase) {
+        labels.replaceAll(label -> SqlIdentifierUtil.renderStoredIdentifier(label, identifierQuote, unquotedIdentifierCase));
+        return labels;
     }
 
     /**
@@ -8781,28 +8790,20 @@ public final class JdbcCodeGenerationUtil {
     }
 
     private static List<String> filterColumnLabels(final List<String> labels, final Set<String> excluded, final Set<String> keyColumns) {
-        if (excluded.isEmpty() && keyColumns.isEmpty()) {
-            return labels;
-        }
-
-        final List<String> columns = new ArrayList<>(labels.size());
-
-        for (final String label : labels) {
-            // A resolved key must match exactly. Normalization would also exclude "userId" when the key is "user_id".
-            if (keyColumns.contains(label) || excluded.contains(label)) {
-                continue;
-            }
-            if (!excluded.isEmpty()) {
-                final String camelCase = Strings.toCamelCase(label);
-                if (!camelCase.isEmpty() && excluded.contains(camelCase)) {
-                    continue;
+        if (!excluded.isEmpty() || !keyColumns.isEmpty()) {
+            // The metadata list belongs to this SQL statement. Compact it in place, preserving column order.
+            labels.removeIf(label -> {
+                if (keyColumns.contains(label) || excluded.contains(label)) {
+                    return true;
                 }
-            }
-
-            columns.add(label);
+                if (excluded.isEmpty()) {
+                    return false;
+                }
+                final String camelCase = Strings.toCamelCase(label);
+                return !camelCase.isEmpty() && excluded.contains(camelCase);
+            });
         }
-
-        return columns;
+        return labels;
     }
 
     /**
@@ -9221,6 +9222,10 @@ public final class JdbcCodeGenerationUtil {
      * column whose name it matches ignoring case, so {@code "USER_ID"} selects column {@code user_id}. Field names are
      * only matched exactly: {@code "fullName"}, the field of column {@code full_name}, doesn't also select a column
      * {@code FULLNAME}.</p>
+     *
+     * <p>For ID, read-only and non-updatable annotations, each column consumes at most one exact selector.
+     * The generated field name takes precedence over the column name. If both names are configured, the
+     * unused column-name selector can still match a later field. Exclusions apply to every match.</p>
      *
      * <p><b>Example configuration:</b></p>
      * <pre>{@code

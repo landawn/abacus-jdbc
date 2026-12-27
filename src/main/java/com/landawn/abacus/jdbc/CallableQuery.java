@@ -108,7 +108,10 @@ import com.landawn.abacus.util.stream.ObjIteratorEx;
  *       {@link Jdbc.Columns.ColumnOne#GET_CLOB}, and by class-based {@link Jdbc.Columns.ColumnOne#get(Class)} readers.</li>
  * </ul>
  * <p>Explicit {@link Jdbc.Columns.ColumnOne#get(Type)} handlers, custom extractors and user-written or
- * composed mappers manage their own resources. Getter-based array, collection and map readers and
+ * composed mappers manage their own resources. The query cannot identify handles retained inside
+ * arbitrary custom results. In particular, if a driver returns the same array or SQLXML handle for a
+ * custom result and a SQL {@code NULL} output, output cleanup can free it. Materialize the value
+ * inside the custom reader if it must survive that cleanup. Getter-based array, collection and map readers and
  * {@code BiRowMapper.toMap(Function, IntFunction)} release undelivered handles during extraction of
  * their own result set. Pre-populated containers remain the supplier's responsibility.</p>
  *
@@ -1247,10 +1250,12 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * @param value the {@code InputStream} object containing the ASCII parameter value
      * @param length the number of bytes in the stream
      * @return this CallableQuery instance for method chaining
+     * @throws IllegalArgumentException if {@code length} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if the driver rejects {@code parameterName} (for example, it is not a parameter of the procedure), the statement is
      *         closed, or the driver fails to bind the {@code value}
      */
-    public CallableQuery setAsciiStream(final String parameterName, final InputStream value, final int length) throws SQLException {
+    public CallableQuery setAsciiStream(final String parameterName, final InputStream value, final int length) throws IllegalArgumentException, SQLException {
+        checkStreamLength(length, "length");
         stmt.setAsciiStream(parameterName, value, length);
 
         return this;
@@ -1271,10 +1276,12 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * @param value the {@code InputStream} object containing the ASCII parameter value
      * @param length the number of bytes in the stream
      * @return this CallableQuery instance for method chaining
+     * @throws IllegalArgumentException if {@code length} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if the driver rejects {@code parameterName} (for example, it is not a parameter of the procedure), the statement is
      *         closed, or the driver fails to bind the {@code value}
      */
-    public CallableQuery setAsciiStream(final String parameterName, final InputStream value, final long length) throws SQLException {
+    public CallableQuery setAsciiStream(final String parameterName, final InputStream value, final long length) throws IllegalArgumentException, SQLException {
+        checkStreamLength(length, "length");
         stmt.setAsciiStream(parameterName, value, length);
 
         return this;
@@ -1318,10 +1325,12 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * @param value the {@code InputStream} object containing the binary parameter value
      * @param length the number of bytes in the stream
      * @return this CallableQuery instance for method chaining
+     * @throws IllegalArgumentException if {@code length} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if the driver rejects {@code parameterName} (for example, it is not a parameter of the procedure), the statement is
      *         closed, or the driver fails to bind the {@code value}
      */
-    public CallableQuery setBinaryStream(final String parameterName, final InputStream value, final int length) throws SQLException {
+    public CallableQuery setBinaryStream(final String parameterName, final InputStream value, final int length) throws IllegalArgumentException, SQLException {
+        checkStreamLength(length, "length");
         stmt.setBinaryStream(parameterName, value, length);
 
         return this;
@@ -1342,10 +1351,12 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * @param value the {@code InputStream} object containing the binary parameter value
      * @param length the number of bytes in the stream
      * @return this CallableQuery instance for method chaining
+     * @throws IllegalArgumentException if {@code length} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if the driver rejects {@code parameterName} (for example, it is not a parameter of the procedure), the statement is
      *         closed, or the driver fails to bind the {@code value}
      */
-    public CallableQuery setBinaryStream(final String parameterName, final InputStream value, final long length) throws SQLException {
+    public CallableQuery setBinaryStream(final String parameterName, final InputStream value, final long length) throws IllegalArgumentException, SQLException {
+        checkStreamLength(length, "length");
         stmt.setBinaryStream(parameterName, value, length);
 
         return this;
@@ -1390,10 +1401,12 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * @param value the {@code Reader} object containing the Unicode data
      * @param length the number of characters in the stream
      * @return this CallableQuery instance for method chaining
+     * @throws IllegalArgumentException if {@code length} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if the driver rejects {@code parameterName} (for example, it is not a parameter of the procedure), the statement is
      *         closed, or the driver fails to bind the {@code value}
      */
-    public CallableQuery setCharacterStream(final String parameterName, final Reader value, final int length) throws SQLException {
+    public CallableQuery setCharacterStream(final String parameterName, final Reader value, final int length) throws IllegalArgumentException, SQLException {
+        checkStreamLength(length, "length");
         stmt.setCharacterStream(parameterName, value, length);
 
         return this;
@@ -1413,10 +1426,12 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * @param value the {@code Reader} object containing the Unicode data
      * @param length the number of characters in the stream
      * @return this CallableQuery instance for method chaining
+     * @throws IllegalArgumentException if {@code length} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if the driver rejects {@code parameterName} (for example, it is not a parameter of the procedure), the statement is
      *         closed, or the driver fails to bind the {@code value}
      */
-    public CallableQuery setCharacterStream(final String parameterName, final Reader value, final long length) throws SQLException {
+    public CallableQuery setCharacterStream(final String parameterName, final Reader value, final long length) throws IllegalArgumentException, SQLException {
+        checkStreamLength(length, "length");
         stmt.setCharacterStream(parameterName, value, length);
 
         return this;
@@ -1458,10 +1473,12 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * @param value the {@code Reader} object containing the Unicode data
      * @param length the number of characters in the stream
      * @return this CallableQuery instance for method chaining
+     * @throws IllegalArgumentException if {@code length} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if the driver rejects {@code parameterName} (for example, it is not a parameter of the procedure), the statement is
      *         closed, or the driver fails to bind the {@code value}
      */
-    public CallableQuery setNCharacterStream(final String parameterName, final Reader value, final long length) throws SQLException {
+    public CallableQuery setNCharacterStream(final String parameterName, final Reader value, final long length) throws IllegalArgumentException, SQLException {
+        checkStreamLength(length, "length");
         stmt.setNCharacterStream(parameterName, value, length);
 
         return this;
@@ -1532,10 +1549,12 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * @param value the {@code InputStream} object containing the data to set
      * @param length the number of bytes in the parameter data
      * @return this CallableQuery instance for method chaining
+     * @throws IllegalArgumentException if {@code length} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if the driver rejects {@code parameterName} (for example, it is not a parameter of the procedure), the statement is
      *         closed, or the driver fails to bind the {@code value}
      */
-    public CallableQuery setBlob(final String parameterName, final InputStream value, final long length) throws SQLException {
+    public CallableQuery setBlob(final String parameterName, final InputStream value, final long length) throws IllegalArgumentException, SQLException {
+        checkStreamLength(length, "length");
         stmt.setBlob(parameterName, value, length);
 
         return this;
@@ -1605,10 +1624,12 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * @param value the {@code Reader} object containing the data to set
      * @param length the number of characters in the parameter data
      * @return this CallableQuery instance for method chaining
+     * @throws IllegalArgumentException if {@code length} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if the driver rejects {@code parameterName} (for example, it is not a parameter of the procedure), the statement is
      *         closed, or the driver fails to bind the {@code value}
      */
-    public CallableQuery setClob(final String parameterName, final Reader value, final long length) throws SQLException {
+    public CallableQuery setClob(final String parameterName, final Reader value, final long length) throws IllegalArgumentException, SQLException {
+        checkStreamLength(length, "length");
         stmt.setClob(parameterName, value, length);
 
         return this;
@@ -1678,10 +1699,12 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      * @param value the {@code Reader} object containing the Unicode data to set
      * @param length the number of characters in the parameter data
      * @return this CallableQuery instance for method chaining
+     * @throws IllegalArgumentException if {@code length} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if the driver rejects {@code parameterName} (for example, it is not a parameter of the procedure), the statement is
      *         closed, or the driver fails to bind the {@code value}
      */
-    public CallableQuery setNClob(final String parameterName, final Reader value, final long length) throws SQLException {
+    public CallableQuery setNClob(final String parameterName, final Reader value, final long length) throws IllegalArgumentException, SQLException {
+        checkStreamLength(length, "length");
         stmt.setNClob(parameterName, value, length);
 
         return this;
@@ -1834,7 +1857,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
     }
 
     /**
-     * Sets an object value for the specified parameter with a specified SQL type and scale.
+     * Sets an object value for the specified parameter with a specified SQL type and scale or length.
      *
      * <p><b>Note:</b> unlike {@link AbstractQuery#setObject(int, Object, int, int)}, this name-based form does
      * not check {@code sqlType} against the standard {@link java.sql.Types} constants, so vendor-specific type
@@ -1854,16 +1877,20 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      *                      for {@link InputStream} or {@link Reader} values, the length of the data;
      *                      for all other types this value is ignored
      * @return this CallableQuery instance for method chaining
+     * @throws IllegalArgumentException if {@code value} is a stream or reader and {@code scaleOrLength} is negative.
+     *         The query is closed before this exception is thrown.
      * @throws SQLException if the driver rejects {@code parameterName} (for example, it is not a parameter of the procedure) or {@code sqlType},
      *         the statement is closed, or the driver fails to bind the {@code value}
      * @see java.sql.Types
      */
-    public CallableQuery setObject(final String parameterName, final Object value, final int sqlType, final int scaleOrLength) throws SQLException {
+    public CallableQuery setObject(final String parameterName, final Object value, final int sqlType, final int scaleOrLength)
+            throws IllegalArgumentException, SQLException {
         if (value == null) {
             // WHY: scaleOrLength is irrelevant for SQL NULL, so route through stmt.setNull to match
             // AbstractQuery.setObject(int, Object, int, int) and avoid driver inconsistencies.
             stmt.setNull(parameterName, sqlType);
         } else {
+            checkScaleOrLength(value, scaleOrLength);
             observeBinding(value);
             stmt.setObject(parameterName, value, sqlType, scaleOrLength);
         }
@@ -1901,7 +1928,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
 
     /**
      * Sets an object value for the specified named parameter using a JDBC 4.2 {@link SQLType} and a scale/length.
-     * The driver receives the supplied {@code scaleOrLength} directly and validates it for the given value.
+     * Negative stream lengths are rejected before binding. Numeric scales are forwarded unchanged.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1915,7 +1942,8 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
      *                      for {@link InputStream} or {@link Reader} values, the length of the data;
      *                      for all other types this value is ignored
      * @return this CallableQuery instance for method chaining
-     * @throws IllegalArgumentException if {@code sqlType} is {@code null}; this query is closed before the exception is thrown
+     * @throws IllegalArgumentException if {@code sqlType} is {@code null}, or if {@code value} is a stream or reader and
+     *         {@code scaleOrLength} is negative. The query is closed before this exception is thrown.
      * @throws SQLException if the driver rejects {@code parameterName} (for example, it is not a parameter of the procedure) or {@code sqlType},
      *         the driver does not implement this JDBC 4.2 method (the {@code CallableStatement} default throws
      *         {@code SQLFeatureNotSupportedException}), the statement is closed, or the driver fails to bind the {@code value}
@@ -1923,6 +1951,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
     public CallableQuery setObject(final String parameterName, final Object value, final SQLType sqlType, final int scaleOrLength)
             throws IllegalArgumentException, SQLException {
         checkArgNotNull(sqlType, cs.sqlType);
+        checkScaleOrLength(value, scaleOrLength);
 
         observeBinding(value);
         stmt.setObject(parameterName, value, sqlType, scaleOrLength);
@@ -3844,7 +3873,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             }
 
             outputs = JdbcUtil.newOutParameterMap(outParams);
-            return Tuple.of(result, JdbcUtil.readOutParameters(stmt, outParams, outputs));
+            return Tuple.of(result, JdbcUtil.readOutParameters(stmt, outParams, outputs, result, ResultShape.forExtractor(extractor, false)));
         } catch (final Throwable e) { // NOSONAR - keep any failure primary over cleanup, also an undeclared checked one (Kotlin, sneaky throw)
             primaryFailure = e;
             throw e;
@@ -4015,7 +4044,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             }
 
             outputs = JdbcUtil.newOutParameterMap(outParams);
-            return Tuple.of(resultList, JdbcUtil.readOutParameters(stmt, outParams, outputs));
+            return Tuple.of(resultList, JdbcUtil.readOutParameters(stmt, outParams, outputs, resultList, ResultShape.forExtractor(extractor, true)));
         } catch (final Throwable e) { // NOSONAR - keep any failure primary over cleanup, also an undeclared checked one (Kotlin, sneaky throw)
             primaryFailure = e;
             throw e;
@@ -4113,7 +4142,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             }
 
             outputs = JdbcUtil.newOutParameterMap(outParams);
-            return Tuple.of(result1, result2, JdbcUtil.readOutParameters(stmt, outParams, outputs));
+            return Tuple.of(result1, result2, JdbcUtil.readOutParameters(stmt, outParams, outputs, owned, ResultShape.RESULT_SETS));
         } catch (final Throwable e) { // NOSONAR - keep any failure primary over cleanup, also an undeclared checked one (Kotlin, sneaky throw)
             primaryFailure = e;
             throw e;
@@ -4222,7 +4251,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             }
 
             outputs = JdbcUtil.newOutParameterMap(outParams);
-            return Tuple.of(result1, result2, result3, JdbcUtil.readOutParameters(stmt, outParams, outputs));
+            return Tuple.of(result1, result2, result3, JdbcUtil.readOutParameters(stmt, outParams, outputs, owned, ResultShape.RESULT_SETS));
         } catch (final Throwable e) { // NOSONAR - keep any failure primary over cleanup, also an undeclared checked one (Kotlin, sneaky throw)
             primaryFailure = e;
             throw e;
@@ -4597,7 +4626,7 @@ public final class CallableQuery extends AbstractQuery<CallableStatement, Callab
             }
 
             outputs = JdbcUtil.newOutParameterMap(outParams);
-            return Tuple.of(result, JdbcUtil.readOutParameters(stmt, outParams, outputs));
+            return Tuple.of(result, JdbcUtil.readOutParameters(stmt, outParams, outputs, result, ResultShape.forExtractor(rowCollector, false)));
         } catch (final Throwable e) { // NOSONAR - keep any failure primary over cleanup, also an undeclared checked one (Kotlin, sneaky throw)
             primaryFailure = e;
             throw e;

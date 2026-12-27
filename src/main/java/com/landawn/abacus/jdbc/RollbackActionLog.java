@@ -51,7 +51,7 @@ import com.landawn.abacus.util.N;
  */
 final class RollbackActionLog {
 
-    /** The size at which obsolete ID snapshots are first purged; afterwards, twice the size that the last purge left. */
+    /** Initial purge threshold and lower bound when a purge or partial rollback shrinks the log. */
     static final int MIN_PURGE_THRESHOLD = 256;
 
     private ArrayList<Entry> entries = new ArrayList<>();
@@ -105,6 +105,14 @@ final class RollbackActionLog {
                 return entry.action() instanceof final IdSnapshot snapshot && snapshot.purgeCollectedEntities();
             });
             purgeThreshold = Math.clamp(2L * entries.size(), MIN_PURGE_THRESHOLD, Integer.MAX_VALUE);
+        }
+    }
+
+    private void lowerPurgeThreshold() {
+        // A large batch can leave a tiny outer transaction after rollback. Do not wait for
+        // the log to regain its old size before dropping subsequent obsolete snapshots.
+        if (entries.size() < purgeThreshold / 2) {
+            purgeThreshold = Math.max(MIN_PURGE_THRESHOLD, entries.size() * 2);
         }
     }
 
@@ -204,7 +212,7 @@ final class RollbackActionLog {
         purgeThreshold = MIN_PURGE_THRESHOLD;
         marks = 0;
 
-        run(toRun, failureHandler);
+        run(toRun, 0, failureHandler);
     }
 
     /**
@@ -301,27 +309,34 @@ final class RollbackActionLog {
             return;
         }
 
-        final List<Entry> since = entries.subList(firstAction, size);
-        // Detach the suffix before invoking callbacks, which may append actions or roll back again.
-        // Copy and count marks in one pass, avoiding the intermediate array of a sublist copy.
-        final ArrayList<Entry> toRun = new ArrayList<>(since.size());
-
-        for (final Entry entry : since) {
-            toRun.add(entry);
+        // Detach the suffix before callbacks can reenter the log. Copy only the smaller side
+        // so rolling back a large batch also releases the oversized list from the live log.
+        final int retained = removeMark ? markIndex : firstAction;
+        final boolean copyPrefix = retained < size - firstAction;
+        final int from = copyPrefix ? 0 : firstAction;
+        final int to = copyPrefix ? retained : size;
+        final ArrayList<Entry> copy = new ArrayList<>(to - from);
+        int copiedMarks = 0;
+        for (int i = from; i < to; i++) {
+            final Entry entry = entries.get(i);
+            copy.add(entry);
             if (entry.action() instanceof SavepointMark) {
-                marks--; // marks of savepoints created after it (released or rolled back with it)
+                copiedMarks++;
             }
         }
 
-        if (removeMark) {
-            // PROPAGATION_NESTED marks are permanently discarded; clearing [markIndex, size) drops the mark
-            // in O(1) so marks returns to 0 immediately for TransactionContext's fast drain path.
-            marks--;
-            entries.subList(markIndex, size).clear();
+        final ArrayList<Entry> toRun;
+        if (copyPrefix) {
+            toRun = entries;
+            entries = copy;
+            marks = copiedMarks;
         } else {
-            since.clear();
+            toRun = copy;
+            entries.subList(retained, size).clear();
+            marks -= copiedMarks + (removeMark ? 1 : 0);
         }
-        run(toRun, failureHandler);
+        lowerPurgeThreshold();
+        run(toRun, copyPrefix ? firstAction : 0, failureHandler);
     }
 
     /**
@@ -402,7 +417,7 @@ final class RollbackActionLog {
         runMatching(entries, tagFilter, failureHandler);
     }
 
-    private static void runMatching(final List<Entry> candidates, final Predicate<Object> tagFilter, final Consumer<? super Throwable> failureHandler) {
+    private void runMatching(final List<Entry> candidates, final Predicate<Object> tagFilter, final Consumer<? super Throwable> failureHandler) {
         final ArrayList<Entry> toRun = new ArrayList<>();
 
         // Compact the ArrayList in place. Keep marks and unmatched entries in order, and detach every
@@ -416,12 +431,13 @@ final class RollbackActionLog {
             return true;
         });
 
-        run(toRun, failureHandler);
+        lowerPurgeThreshold();
+        run(toRun, 0, failureHandler);
     }
 
-    private static void run(final ArrayList<Entry> toRun, final Consumer<? super Throwable> failureHandler) {
+    private static void run(final ArrayList<Entry> toRun, final int firstAction, final Consumer<? super Throwable> failureHandler) {
         Throwable reportingFailure = null;
-        while (!toRun.isEmpty()) {
+        while (toRun.size() > firstAction) {
             try {
                 toRun.removeLast().action().run();
             } catch (final Throwable e) { // NOSONAR - also an undeclared checked exception from an ID accessor

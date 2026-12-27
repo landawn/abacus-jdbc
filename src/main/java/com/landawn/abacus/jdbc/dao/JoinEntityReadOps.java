@@ -59,6 +59,16 @@ import com.landawn.abacus.util.u.Optional;
  * comments outside quoted text when it builds a query. A load that needs no query checks for
  * blank names without connecting to the database to interpret dialect-specific syntax.</p>
  *
+ * <p>Joined reads transfer JDBC handles from built-in parent and child mappers when the result is delivered.
+ * If loading a join fails, handles in rows that could not be delivered are released. Custom mappers and
+ * type handlers remain responsible for the resources they supply. A stream transfers one row at a time.
+ * Closing the stream releases handles in buffered rows that have not been returned.</p>
+ *
+ * <p>When loading associations into existing parents, a successful assignment transfers the child
+ * handles to the caller immediately. Earlier assignments remain valid if a later assignment or batch
+ * fails. The built-in loader releases unassigned child handles, including those from unmatched rows,
+ * unless they are shared with an assigned row or borrowed from the caller.</p>
+ *
  * <p>When joins are requested, the built-in find and list methods bypass result caches for the
  * parent lookup and the assembled result. An explicit load into an existing entity still modifies
  * the supplied instance. See {@link JdbcUtil#openDaoCacheScope()}.</p>
@@ -129,14 +139,10 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceColumns, joinEntityClass);
 
         // WHY: pin dynamically routed dataSource() across parent query and join load so both read the same database.
-        return JoinTasks.callPinned(this, () -> {
-            final Optional<T> result = readOps.findFirst(selectPropNames, cond);
-
+        return JoinTasks.readJoined(this, () -> readOps.findFirst(selectPropNames, cond), result -> {
             if (result.isPresent()) {
                 loadJoinEntities(result.get(), joinEntityClass);
             }
-
-            return result;
         });
     }
 
@@ -181,14 +187,10 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceColumns, distinctClasses);
 
         // WHY: pin dynamically routed dataSource() across parent query and join loads so all queries read the same database.
-        return JoinTasks.callPinned(this, () -> {
-            final Optional<T> result = readOps.findFirst(selectPropNames, cond);
-
+        return JoinTasks.readJoined(this, () -> readOps.findFirst(selectPropNames, cond), result -> {
             if (result.isPresent()) {
                 JoinLoader.load(this, result.get(), distinctClasses);
             }
-
-            return result;
         });
     }
 
@@ -231,14 +233,10 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         final Collection<String> selectPropNames = DaoUtil.includeAllSourceJoinPropNames(this, sourceColumns);
 
         // WHY: pin dynamically routed dataSource() across parent query and join loads so all queries read the same database.
-        return JoinTasks.callPinned(this, () -> {
-            final Optional<T> result = readOps.findFirst(selectPropNames, cond);
-
+        return JoinTasks.readJoined(this, () -> readOps.findFirst(selectPropNames, cond), result -> {
             if (result.isPresent()) {
                 loadAllJoinEntities(result.get());
             }
-
-            return result;
         });
     }
 
@@ -280,14 +278,10 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceColumns, joinEntityClass);
 
         // WHY: pin dynamically routed dataSource() across parent query and join load so both read the same database.
-        return JoinTasks.callPinned(this, () -> {
-            final Optional<T> result = readOps.findOnlyOne(selectPropNames, cond);
-
+        return JoinTasks.readJoined(this, () -> readOps.findOnlyOne(selectPropNames, cond), result -> {
             if (result.isPresent()) {
                 loadJoinEntities(result.get(), joinEntityClass);
             }
-
-            return result;
         });
     }
 
@@ -334,14 +328,10 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceColumns, distinctClasses);
 
         // WHY: pin dynamically routed dataSource() across parent query and join loads so all queries read the same database.
-        return JoinTasks.callPinned(this, () -> {
-            final Optional<T> result = readOps.findOnlyOne(selectPropNames, cond);
-
+        return JoinTasks.readJoined(this, () -> readOps.findOnlyOne(selectPropNames, cond), result -> {
             if (result.isPresent()) {
                 JoinLoader.load(this, result.get(), distinctClasses);
             }
-
-            return result;
         });
     }
 
@@ -386,14 +376,10 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         final Collection<String> selectPropNames = DaoUtil.includeAllSourceJoinPropNames(this, sourceColumns);
 
         // WHY: pin dynamically routed dataSource() across parent query and join loads so all queries read the same database.
-        return JoinTasks.callPinned(this, () -> {
-            final Optional<T> result = readOps.findOnlyOne(selectPropNames, cond);
-
+        return JoinTasks.readJoined(this, () -> readOps.findOnlyOne(selectPropNames, cond), result -> {
             if (result.isPresent()) {
                 loadAllJoinEntities(result.get());
             }
-
-            return result;
         });
     }
 
@@ -436,12 +422,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceColumns, joinEntityClass);
 
         // WHY: pin dynamically routed dataSource() across parent query and join loads so all queries read the same database.
-        return JoinTasks.callPinned(this, () -> {
-            final List<T> result = readOps.list(selectPropNames, cond);
-
+        return JoinTasks.readJoined(this, () -> readOps.list(selectPropNames, cond), result -> {
             JoinLoader.loadBatches(this, result, List.of(joinEntityClass), JdbcUtil.DEFAULT_BATCH_SIZE);
-
-            return result;
         });
     }
 
@@ -489,12 +471,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         final Collection<String> selectPropNames = DaoUtil.includeSourceJoinPropNames(this, sourceColumns, distinctClasses);
 
         // WHY: pin dynamically routed dataSource() across parent query and join loads so all queries read the same database.
-        return JoinTasks.callPinned(this, () -> {
-            final List<T> result = readOps.list(selectPropNames, cond);
-
+        return JoinTasks.readJoined(this, () -> readOps.list(selectPropNames, cond), result -> {
             JoinLoader.loadBatches(this, result, distinctClasses, JdbcUtil.DEFAULT_BATCH_SIZE);
-
-            return result;
         });
     }
 
@@ -540,12 +518,8 @@ sealed interface JoinEntityReadOps<T, TD extends DaoBase<T, TD>> extends JoinEnt
         final Collection<String> selectPropNames = DaoUtil.includeAllSourceJoinPropNames(this, sourceColumns);
 
         // WHY: pin dynamically routed dataSource() across parent query and join loads so all queries read the same database.
-        return JoinTasks.callPinned(this, () -> {
-            final List<T> result = readOps.list(selectPropNames, cond);
-
+        return JoinTasks.readJoined(this, () -> readOps.list(selectPropNames, cond), result -> {
             JoinLoader.loadAllBatches(this, result, JdbcUtil.DEFAULT_BATCH_SIZE);
-
-            return result;
         });
     }
 
