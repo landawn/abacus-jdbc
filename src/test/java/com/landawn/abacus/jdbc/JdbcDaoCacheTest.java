@@ -104,17 +104,27 @@ class JdbcDaoCacheTest extends JdbcTestSupport {
         assertThrows(IllegalStateException.class, cache::clear);
     }
 
+    /** Finds a field of the abacus-common pool, whichever class of its hierarchy declares it. */
+    private static Field poolField(final Object pool, final String name) throws NoSuchFieldException {
+        for (Class<?> type = pool.getClass(); type != null; type = type.getSuperclass()) {
+            for (final Field field : type.getDeclaredFields()) {
+                if (field.getName().equals(name)) {
+                    field.setAccessible(true);
+                    return field;
+                }
+            }
+        }
+        throw new NoSuchFieldException(name);
+    }
+
     @Test
     public void testDefaultDaoCacheClosesBackgroundResourcesInTryWithResources() throws Exception {
         final Jdbc.DefaultDaoCache cache = new Jdbc.DefaultDaoCache(10, 60_000);
         final Field poolField = Jdbc.DefaultDaoCache.class.getDeclaredField("pool");
         poolField.setAccessible(true);
         final Object pool = poolField.get(cache);
-        final Field taskField = pool.getClass().getDeclaredField("scheduleFuture");
-        taskField.setAccessible(true);
-        final ScheduledFuture<?> evictionTask = (ScheduledFuture<?>) taskField.get(pool);
-        final Field hookField = pool.getClass().getSuperclass().getDeclaredField("shutdownHook");
-        hookField.setAccessible(true);
+        final ScheduledFuture<?> evictionTask = (ScheduledFuture<?>) poolField(pool, "scheduleFuture").get(pool);
+        final Field hookField = poolField(pool, "shutdownHook");
 
         try (cache) {
             assertNotNull(hookField.get(pool));
@@ -200,11 +210,8 @@ class JdbcDaoCacheTest extends JdbcTestSupport {
         final Field poolField = Jdbc.DefaultDaoCache.class.getDeclaredField("pool");
         poolField.setAccessible(true);
         final Object pool = poolField.get(cache.delegate);
-        final Field taskField = pool.getClass().getDeclaredField("scheduleFuture");
-        taskField.setAccessible(true);
-        final ScheduledFuture<?> evictionTask = (ScheduledFuture<?>) taskField.get(pool);
-        final Field hookField = pool.getClass().getSuperclass().getDeclaredField("shutdownHook");
-        hookField.setAccessible(true);
+        final ScheduledFuture<?> evictionTask = (ScheduledFuture<?>) poolField(pool, "scheduleFuture").get(pool);
+        final Field hookField = poolField(pool, "shutdownHook");
 
         assertTrue(cache.put("key", "value", null, null, null));
         cache.clear();

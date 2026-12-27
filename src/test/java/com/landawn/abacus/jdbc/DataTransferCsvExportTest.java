@@ -481,8 +481,10 @@ class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
         assertEquals(1, e.getSuppressed().length);
     }
 
-    // Guard (passes before and after the fix): a destination that throws the same unchecked exception instance on every
-    // write makes recycling fail with the primary failure itself; it must be rethrown as is, not turned into the
+    // The recycling tests let the row source fail while the header is still buffered: output that already failed to be
+    // written is not written again.
+
+    // A destination that throws the primary failure itself makes recycling fail with the same exception instance; it must be rethrown as is, not turned into the
     // IllegalArgumentException of a self-suppression.
     @Test
     public void testExportCsv_WriterRethrowingSameRuntimeExceptionWhileRecyclingIsNotSelfSuppressed() throws Exception {
@@ -491,7 +493,7 @@ class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
         when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
         when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("value");
         when(mockResultSet.next()).thenReturn(true, false);
-        when(mockResultSet.getObject(1)).thenReturn("x");
+        when(mockResultSet.getObject(1)).thenThrow(writeFailure);
 
         final Writer writer = new Writer() {
             @Override
@@ -515,7 +517,7 @@ class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
     }
 
     @Test
-    void recyclingRethrowsTheWriteInterruptionWithoutSettingTheFlag() throws Exception {
+    void aFailedWriteIsNotRepeatedAndItsInterruptionDoesNotSetTheFlag() throws Exception {
         when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
         when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("value");
         when(mockResultSet.next()).thenReturn(true, false);
@@ -526,7 +528,8 @@ class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
 
         try {
             assertSame(failure, assertThrows(UncheckedInterruptedException.class, () -> DataTransferUtil.exportCsv(mockResultSet, writer)));
-            verify(writer, Mockito.times(2)).write(Mockito.any(char[].class), anyInt(), anyInt());
+            // Writing the same output again could duplicate the part that the destination already took.
+            verify(writer).write(Mockito.any(char[].class), anyInt(), anyInt());
             assertEquals(0, failure.getSuppressed().length);
             assertFalse(Thread.currentThread().isInterrupted());
         } finally {
@@ -909,7 +912,7 @@ class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
         when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
         when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("col1");
         when(mockResultSet.next()).thenReturn(true, false);
-        when(mockResultSet.getObject(1)).thenReturn("val1");
+        when(mockResultSet.getObject(1)).thenThrow(new com.landawn.abacus.exception.UncheckedIOException(writeFailure));
 
         final UncheckedIOException thrown = assertThrows(UncheckedIOException.class, () -> DataTransferUtil.exportCsv(mockResultSet, alwaysFailingWriter));
 
@@ -921,14 +924,9 @@ class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
     void exportCsv_recycleSameIOExceptionWithAdditionalSuppressedIsPreserved() throws Exception {
         final IOException writeFailure = new IOException("disk full");
         final IllegalStateException extraCleanup = new IllegalStateException("recycle cleanup boom");
-        final AtomicInteger writes = new AtomicInteger();
         final Writer writer = new Writer() {
             @Override
             public void write(final char[] cbuf, final int off, final int len) throws IOException {
-                if (writes.incrementAndGet() == 1) {
-                    throw writeFailure;
-                }
-
                 final com.landawn.abacus.exception.UncheckedIOException recycleWrapper = new com.landawn.abacus.exception.UncheckedIOException(writeFailure);
                 recycleWrapper.addSuppressed(extraCleanup);
                 throw recycleWrapper;
@@ -946,7 +944,7 @@ class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
         when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
         when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("col1");
         when(mockResultSet.next()).thenReturn(true, false);
-        when(mockResultSet.getObject(1)).thenReturn("val1");
+        when(mockResultSet.getObject(1)).thenThrow(new com.landawn.abacus.exception.UncheckedIOException(writeFailure));
 
         final UncheckedIOException thrown = assertThrows(UncheckedIOException.class, () -> DataTransferUtil.exportCsv(mockResultSet, writer));
 
@@ -959,13 +957,12 @@ class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
 
     @Test
     void exportCsv_recycleDistinctIOExceptionAfterPrimaryIOFailureIsAttached() throws Exception {
-        final IOException primaryIoe = new IOException("write failed");
+        final IOException primaryIoe = new IOException("read failed");
         final IOException recycleIoe = new IOException("recycle flush failed");
-        final AtomicInteger writes = new AtomicInteger();
         final Writer writer = new Writer() {
             @Override
             public void write(final char[] cbuf, final int off, final int len) throws IOException {
-                throw writes.incrementAndGet() == 1 ? primaryIoe : recycleIoe;
+                throw recycleIoe;
             }
 
             @Override
@@ -980,7 +977,7 @@ class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
         when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
         when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("col1");
         when(mockResultSet.next()).thenReturn(true, false);
-        when(mockResultSet.getObject(1)).thenReturn("val1");
+        when(mockResultSet.getObject(1)).thenThrow(new com.landawn.abacus.exception.UncheckedIOException(primaryIoe));
 
         final UncheckedIOException thrown = assertThrows(UncheckedIOException.class, () -> DataTransferUtil.exportCsv(mockResultSet, writer));
 
@@ -1062,7 +1059,7 @@ class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
         when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
         when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("col1");
         when(mockResultSet.next()).thenReturn(true, false);
-        when(mockResultSet.getObject(1)).thenReturn("val1");
+        when(mockResultSet.getObject(1)).thenThrow(new com.landawn.abacus.exception.UncheckedIOException(sharedCause));
 
         final UncheckedIOException thrown = assertThrows(UncheckedIOException.class, () -> DataTransferUtil.exportCsv(mockResultSet, writer));
 
@@ -1595,23 +1592,16 @@ class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
 
     @Test
     void exportCsv_nonIoRecycleFailureAfterIoPrimaryFailureIsSuppressed() throws Exception {
-        final IOException primaryIo = new IOException("first write failed");
-        final IllegalStateException recycleRuntime = new IllegalStateException("second flush failed");
-        final AtomicInteger calls = new AtomicInteger();
+        final IOException primaryIo = new IOException("read failed");
+        final IllegalStateException recycleRuntime = new IllegalStateException("write during recycle failed");
         final Writer writer = new Writer() {
             @Override
-            public void write(final char[] cbuf, final int off, final int len) throws IOException {
-                if (calls.getAndIncrement() == 0) {
-                    throw primaryIo;
-                }
+            public void write(final char[] cbuf, final int off, final int len) {
                 throw recycleRuntime;
             }
 
             @Override
-            public void flush() throws IOException {
-                if (calls.getAndIncrement() == 0) {
-                    throw primaryIo;
-                }
+            public void flush() {
                 throw recycleRuntime;
             }
 
@@ -1623,7 +1613,7 @@ class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
         when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
         when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("col");
         when(mockResultSet.next()).thenReturn(true, false);
-        when(mockResultSet.getObject(1)).thenReturn("val");
+        when(mockResultSet.getObject(1)).thenThrow(new com.landawn.abacus.exception.UncheckedIOException(primaryIo));
 
         final UncheckedIOException thrown = assertThrows(UncheckedIOException.class, () -> DataTransferUtil.exportCsv(mockResultSet, writer));
         assertSame(primaryIo, thrown.getCause());

@@ -537,21 +537,22 @@ class DaoCacheRuntimeCompatibilityTest {
                 assertNull(JdbcUtil.createCacheKey("events", "EventDao.list", "1", args, JdbcUtil.logger));
             }
 
-            // Discovering an anonymous argument's enclosing method can load Probe's optional Kryo signatures.
-            // A named bean whose getter fails exercises the JSON serialization failure path when Kryo is absent.
+            // Discovering an anonymous argument's enclosing method can load Probe's optional Kryo signatures. Whether
+            // that happens depends on how abacus-common classifies the class. Either way the call is only not cached.
             final Object anonymous = new Object() {
                 @Override
                 public String toString() {
                     throw new IllegalStateException("argument unavailable");
                 }
             };
+            FailingLogAppender.withLoggerFailingOn("Failed to generate cache key", new AtomicInteger(),
+                    () -> assertNull(JdbcUtil.createCacheKey("events", "EventDao.get", "1", new Object[] { anonymous }, JdbcUtil.logger)));
+
+            // A named bean whose getter fails exercises the JSON serialization failure path when Kryo is absent.
             final AtomicInteger warnings = new AtomicInteger();
-            FailingLogAppender.withLoggerFailingOn("Failed to generate cache key", warnings, () -> {
-                for (final Object argument : List.of(anonymous, new UnprintableArgument())) {
-                    assertNull(JdbcUtil.createCacheKey("events", "EventDao.get", "1", new Object[] { argument }, JdbcUtil.logger));
-                }
-            });
-            assertEquals(2, warnings.get());
+            FailingLogAppender.withLoggerFailingOn("Failed to generate cache key", warnings,
+                    () -> assertNull(JdbcUtil.createCacheKey("events", "EventDao.get", "1", new Object[] { new UnprintableArgument() }, JdbcUtil.logger)));
+            assertEquals(1, warnings.get());
         }
 
         private static <T> Set<T> orderedSet(final List<T> elements, final boolean alternate) {

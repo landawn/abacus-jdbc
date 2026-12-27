@@ -945,21 +945,22 @@ public final class JdbcCodeGenerationUtil {
 
         // A type name must be a TypeIdentifier: the restricted identifiers var/yield/record/sealed/permits are
         // legal variable names but can't name a class ("public class record {" does not compile on JDK 17+).
-        // WHY validate rawClassName first: per JLS 3.8 an identifier cannot start with an identifier-ignorable
-        // character (e.g. "\u200BUser"), matching packageName and fieldName validation.
-        if (!Strings.isValidJavaTypeIdentifier(rawClassName)) {
-            throw new IllegalArgumentException(
-                    "Generated class name '" + rawClassName + "' is not a valid Java type name. Configure EntityCodeConfig.className with a valid name");
-        }
-
         // WHY toJavacName: javac ignores the identifier-ignorable characters of a name (JLS 3.8), so a class name
         // "ja<U+200B>va" or "Da<U+200B>ta" is the class java or Data. Checked as spelled, such a name passed the checks
         // below and the collision checks of generateEntityClass, which emits (and names the file after) the name javac reads.
         final String finalClassName = toJavacName(rawClassName);
 
-        if (finalClassName != rawClassName && !Strings.isValidJavaTypeIdentifier(finalClassName)) { //NOSONAR same instance: no ignorable code points
+        // Checked before the name as spelled, so the message shows the keyword: the characters that hide it are invisible.
+        if (finalClassName != rawClassName && !finalClassName.isEmpty() && !Strings.isValidJavaTypeIdentifier(finalClassName)) { //NOSONAR same instance: no ignorable code points
             throw new IllegalArgumentException(
                     "Generated class name '" + finalClassName + "' is not a valid Java type name. Configure EntityCodeConfig.className with a valid name");
+        }
+
+        // WHY validate rawClassName too: per JLS 3.8 an identifier cannot start with an identifier-ignorable
+        // character (e.g. "\u200BUser"), matching packageName and fieldName validation.
+        if (!Strings.isValidJavaTypeIdentifier(rawClassName)) {
+            throw new IllegalArgumentException(
+                    "Generated class name '" + rawClassName + "' is not a valid Java type name. Configure EntityCodeConfig.className with a valid name");
         }
 
         // JLS 6.4.2: a class named "java" or "lombok" obscures the top-level package of the same name inside its body,
@@ -3716,18 +3717,19 @@ public final class JdbcCodeGenerationUtil {
             // WHY validate fieldName before duplicate tracking / custom type checks / fieldTypeConverter: an invalid
             // or null fieldName must report the identifier error directly rather than colliding on null/invalid keys
             // or invoking user callbacks (fieldTypeConverter) with an invalid name.
-            if (!Strings.isValidJavaIdentifier(fieldName)) {
-                throw new IllegalArgumentException("Generated field name '" + fieldName + "' for column '" + columnName
-                        + "' is not a valid Java identifier. Override EntityCodeConfig.fieldNameConverter or customFieldMappings");
-            }
-
-            // javac ignores identifier-ignorable characters (JLS 3.8); validate and emit the name javac reads.
+            // javac ignores identifier-ignorable characters (JLS 3.8); validate and emit the name javac reads. Checked before
+            // the name as spelled, so the message shows the keyword that those invisible characters hide.
             final String javaFieldName = toJavacName(fieldName);
 
-            if (javaFieldName != fieldName && !Strings.isValidJavaIdentifier(javaFieldName)) { //NOSONAR same instance: the name has no such character
+            if (javaFieldName != fieldName && !javaFieldName.isEmpty() && !Strings.isValidJavaIdentifier(javaFieldName)) { //NOSONAR same instance: the name has no such character
                 throw new IllegalArgumentException("Generated field name for column '" + columnName + "' is read by javac as '" + javaFieldName
                         + "' (its identifier-ignorable characters are ignored), which is not a valid Java identifier. Override "
                         + "EntityCodeConfig.fieldNameConverter or customFieldMappings");
+            }
+
+            if (!Strings.isValidJavaIdentifier(fieldName)) {
+                throw new IllegalArgumentException("Generated field name '" + fieldName + "' for column '" + columnName
+                        + "' is not a valid Java identifier. Override EntityCodeConfig.fieldNameConverter or customFieldMappings");
             }
 
             final String previousColumnName = javaFieldNameToColumnName.putIfAbsent(javaFieldName, columnName);

@@ -616,6 +616,48 @@ public class DaoCacheJsonContainerSerializationTest extends TestBase {
             assertEquals("child", ((Value) ((ImmutableList<?>) cached.link).get(0)).name);
         }
 
+        /** Each of these factories can keep its elements in a private container class of its own. */
+        @ParameterizedTest
+        @ValueSource(ints = { 1, 2, 3 })
+        void wrappersOfEverySizeAndTheirViewsAreCopiedWithTheirElements(final int size) {
+            final List<Value> source = new ArrayList<>();
+            for (int i = 1; i <= size; i++) {
+                source.add(new Value(i, "v" + i));
+            }
+            final Value first = source.getFirst();
+            final Value last = source.getLast();
+            final ImmutableList<Value> list = size == 1 ? ImmutableList.of(first)
+                    : size == 2 ? ImmutableList.of(first, last) : ImmutableList.of(first, source.get(1), last);
+            final ImmutableSet<Value> set = size == 1 ? ImmutableSet.of(first)
+                    : size == 2 ? ImmutableSet.of(first, last) : ImmutableSet.of(first, source.get(1), last);
+            final ImmutableMap<Value, Integer> map = size == 1 ? ImmutableMap.of(first, 1)
+                    : size == 2 ? ImmutableMap.of(first, 1, last, 2) : ImmutableMap.of(first, 1, source.get(1), 2, last, 3);
+            final ImmutableMap<Integer, Value> inverse = size == 1 ? ImmutableMap.of(1, first)
+                    : size == 2 ? ImmutableMap.of(1, first, 2, last) : ImmutableMap.of(1, first, 2, source.get(1), 3, last);
+
+            final List<Collection<Value>> containers = List.of(list, ImmutableList.copyOf(source), list.subList(0, size), list.reversed(), set,
+                    ImmutableSet.copyOf(source), map.keySet(), inverse.values());
+            for (int i = 0; i < containers.size(); i++) {
+                final String key = "sized" + size + "_" + i;
+                values.put(key, containers.get(i));
+                assertSame(containers.get(i), dao.getAnyValue(key));
+            }
+            values.put("sizedMap" + size, inverse);
+            assertSame(inverse, dao.getAnyValue("sizedMap" + size));
+            source.forEach(value -> value.name = "changed");
+
+            for (int i = 0; i < containers.size(); i++) {
+                final Collection<?> copy = (Collection<?>) dao.getAnyValue("sized" + size + "_" + i);
+                assertNotSame(containers.get(i), copy);
+                assertSame(containers.get(i).getClass(), copy.getClass());
+                assertEquals(containers.get(i).stream().map(value -> "v" + value.id).toList(), copy.stream().map(value -> ((Value) value).name).toList());
+                assertThrows(UnsupportedOperationException.class, copy::clear);
+            }
+            final Map<?, ?> mapCopy = (Map<?, ?>) dao.getAnyValue("sizedMap" + size);
+            assertSame(inverse.getClass(), mapCopy.getClass());
+            assertEquals("v" + size, ((Value) mapCopy.get(size)).name);
+        }
+
         @Test
         void explicitApplicationSerializerWinsAfterTheParserPoolIsRebuilt() {
             final java.util.concurrent.atomic.AtomicInteger copies = new java.util.concurrent.atomic.AtomicInteger();

@@ -15520,10 +15520,11 @@ final class DaoImpl {
 
         private static boolean omitsBoundFields(final com.esotericsoftware.kryo.serializers.FieldSerializer<?> fields) {
             // These library types use transient fields only for derived views, modification counts and cached values.
+            // A Seid repeats its single property in transient fields and still writes it with its other values.
             final Class<?> type = fields.getType();
             return fields.getCopyFields().length > fields.getFields().length && type.getPackage() != Condition.class.getPackage() && type != java.io.File.class
                     && type != com.landawn.abacus.util.Fraction.class && type != com.landawn.abacus.util.RowDataset.class
-                    && !(com.landawn.abacus.util.Multimap.class.isAssignableFrom(type)
+                    && type != com.landawn.abacus.util.Seid.class && !(com.landawn.abacus.util.Multimap.class.isAssignableFrom(type)
                             && type.getPackage() == com.landawn.abacus.util.Multimap.class.getPackage());
         }
 
@@ -16002,9 +16003,10 @@ final class DaoImpl {
                     ImmutableSet.class, com.landawn.abacus.util.ImmutableSortedSet.class, com.landawn.abacus.util.ImmutableNavigableSet.class,
                     ImmutableMap.class, com.landawn.abacus.util.ImmutableSortedMap.class, com.landawn.abacus.util.ImmutableNavigableMap.class,
                     com.landawn.abacus.util.ImmutableBiMap.class, com.landawn.abacus.util.BiMap.class, com.landawn.abacus.util.ImmutableEntry.class));
-            final Class<?>[] permittedListTypes = ImmutableList.class.getPermittedSubclasses();
-            if (permittedListTypes != null) {
-                java.util.Collections.addAll(types, permittedListTypes);
+            // The wrappers keep their elements in private containers of their own (such as the list of ImmutableList.of(a, b)
+            // or the set of ImmutableSet.of(a, b)), which have no constructor Kryo can call. They depend on the library version.
+            for (final Class<?> type : List.copyOf(types)) {
+                addNestedContainerTypes(type, types);
             }
 
             // Obtain private JDK implementation classes from public factories instead of naming VM internals.
@@ -16042,6 +16044,15 @@ final class DaoImpl {
             types.add(java.util.Collections.synchronizedCollection(list).getClass()); // also the lists and sets, which extend it
             types.add(java.util.Collections.synchronizedMap(map).getClass());
             return java.util.Collections.unmodifiableSet(types);
+        }
+
+        private static void addNestedContainerTypes(final Class<?> type, final Set<Class<?>> types) {
+            for (final Class<?> nested : type.getDeclaredClasses()) {
+                if (Collection.class.isAssignableFrom(nested) || Map.class.isAssignableFrom(nested)) {
+                    types.add(nested);
+                    addNestedContainerTypes(nested, types); // the views of a map
+                }
+            }
         }
 
         @Override

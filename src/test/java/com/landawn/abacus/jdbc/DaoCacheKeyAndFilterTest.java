@@ -294,6 +294,23 @@ class DaoCacheKeyAndFilterTest extends TestBase {
         return JdbcUtil.createCacheKey("items", "ItemDao.list", "1", new Object[] { arg }, JdbcUtil.logger);
     }
 
+    /** A Seid of one property repeats it in transient fields, which would exclude an ordinary class from every key. */
+    @Test
+    void entityIdsTakePartInKeys() {
+        final var single = com.landawn.abacus.util.EntityId.of("id", 1L);
+        final var composite = com.landawn.abacus.util.EntityId.of("tenant", 1, "id", 2L);
+
+        assertEquals(key(single), key(com.landawn.abacus.util.EntityId.of("id", 1L)));
+        assertEquals(key(composite), key(com.landawn.abacus.util.EntityId.of("tenant", 1, "id", 2L)));
+        assertDistinctKeys(single, com.landawn.abacus.util.EntityId.of("id", 2L));
+        assertDistinctKeys(single, com.landawn.abacus.util.EntityId.of("id", 1));
+        assertDistinctKeys(single, com.landawn.abacus.util.EntityId.of("code", 1L));
+        assertDistinctKeys(composite, com.landawn.abacus.util.EntityId.of("tenant", 2, "id", 2L));
+        assertDistinctKeys(List.of(single), List.of(com.landawn.abacus.util.EntityId.of("id", 2L)));
+        assertDistinctKeys(com.landawn.abacus.util.EntityId.of("at", new Timestamp(5)), com.landawn.abacus.util.EntityId.of("at", new Timestamp(6)));
+        assertNull(key(com.landawn.abacus.util.EntityId.of("id", mock(java.sql.Blob.class))));
+    }
+
     private static void assertDistinctKeys(final Object first, final Object second) {
         final String firstKey = key(first);
         final String secondKey = key(second);

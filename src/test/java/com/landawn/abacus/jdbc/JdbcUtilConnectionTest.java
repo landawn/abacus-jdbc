@@ -21,6 +21,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
+import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
@@ -299,16 +300,29 @@ class JdbcUtilConnectionTest extends JdbcUtilTestSupport {
 
     @Test
     void invisibleDriverIsNeverRegisteredPerCall() throws Exception {
-        final String name = ChildDriver.class.getName();
-        final byte[] bytes;
-        try (var input = ChildDriver.class.getResourceAsStream("/" + name.replace('.', '/') + ".class")) {
-            bytes = input.readAllBytes();
-        }
+        // The loader also defines the enclosing class (and its superclass), as a driver's own loader does: reflection on a nested class
+        // whose package-private enclosing class comes from another loader fails with an IllegalAccessError.
+        final Set<String> childNames = Set.of(ChildDriver.class.getName(), JdbcUtilConnectionTest.class.getName(), JdbcUtilTestSupport.class.getName());
         final Class<? extends Driver> child = new ClassLoader(getClass().getClassLoader()) {
-            Class<?> define() {
-                return defineClass(name, bytes, 0, bytes.length);
+            @Override
+            protected Class<?> loadClass(final String name, final boolean resolve) throws ClassNotFoundException {
+                if (!childNames.contains(name)) {
+                    return super.loadClass(name, resolve);
+                }
+                synchronized (getClassLoadingLock(name)) {
+                    final Class<?> loaded = findLoadedClass(name);
+                    if (loaded != null) {
+                        return loaded;
+                    }
+                    try (var input = getParent().getResourceAsStream(name.replace('.', '/') + ".class")) {
+                        final byte[] bytes = input.readAllBytes();
+                        return defineClass(name, bytes, 0, bytes.length);
+                    } catch (final IOException e) {
+                        throw new ClassNotFoundException(name, e);
+                    }
+                }
             }
-        }.define().asSubclass(Driver.class);
+        }.loadClass(ChildDriver.class.getName()).asSubclass(Driver.class);
         for (int i = 0; i < 2; i++) {
             final UncheckedSQLException failure = assertThrows(UncheckedSQLException.class,
                     () -> JdbcUtil.createConnection(child, "jdbc:unavailable-child-driver:test", null, null));

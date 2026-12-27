@@ -85,6 +85,7 @@ import com.landawn.abacus.type.AbstractType;
 import com.landawn.abacus.type.ObjectType;
 import com.landawn.abacus.type.TypeFactory;
 import com.landawn.abacus.util.EnumType;
+import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Seid;
 import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.Wrapper;
@@ -372,6 +373,8 @@ public class DaoUtilUpsertAndKeyMatchingTest extends TestBase {
     void failedBindingFallsBackToVerifyingAgainstTheDatabase() {
         final PropInfo property = ParserUtil.getBeanInfo(Bindings.class).getPropInfo("unavailable");
         assertNotNull(property);
+        // The enum's own type reads the codes once when it is created. The outage has to start after that.
+        assertNotNull(N.typeOf(Unavailable.class));
         Unavailable.outage.set(true);
         try {
             assertTrue(DaoUtil.mayHaveKeyAliasesFor(property));
@@ -1360,7 +1363,7 @@ public class DaoUtilUpsertAndKeyMatchingTest extends TestBase {
 
     public static class CustomScalarType extends AbstractType<Object> {
         public CustomScalarType() {
-            super(Object.class.getName());
+            super("DaoUtilUpsertCustomScalar"); // a type name must not be that of another type
         }
 
         @Override

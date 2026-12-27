@@ -783,12 +783,7 @@ class JoinInfoBatchAndLifecycleTest extends TestBase {
     }
 
     @Test
-    void constructorGuardsConcreteMapMissingRightDotAndMissingDirectReferencedProps() {
-        // Concrete Map subclass with 0 generic parameters hits paramTypes.size() < 2 -> referencedEntityType == null.
-        final IllegalArgumentException concreteMapEx = assertThrows(IllegalArgumentException.class,
-                () -> new JoinInfo(ExtraGuardOwner.class, "extra_owner", "concreteMap", false));
-        assertTrue(concreteMapEx.getMessage().contains("not an entity type"), concreteMapEx.getMessage());
-
+    void constructorGuardsMissingRightDotAndMissingDirectReferencedProps() {
         // M2M with right[0] missing dot (dotIndexInRight0 < 0).
         final IllegalArgumentException noDotRightEx = assertThrows(IllegalArgumentException.class,
                 () -> new JoinInfo(ExtraGuardOwner.class, "extra_owner", "noDotInRight0", false));
@@ -801,6 +796,34 @@ class JoinInfoBatchAndLifecycleTest extends TestBase {
         final IllegalArgumentException missingExplicit = assertThrows(IllegalArgumentException.class,
                 () -> new JoinInfo(ExtraGuardOwner.class, "extra_owner", "missingRefExplicit", false));
         assertTrue(missingExplicit.getMessage().contains("noSuchRefProp"), missingExplicit.getMessage());
+    }
+
+    @Tag("integration")
+    @Test
+    void joinsLoadIntoContainerClassesThatFixTheirElementType() throws SQLException {
+        final JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:join_info_container_classes;DB_CLOSE_DELAY=-1");
+        try (Connection conn = ds.getConnection();
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE typed_container_owner(id BIGINT PRIMARY KEY)");
+            stmt.execute("CREATE TABLE scalar_child(owner_id BIGINT, label VARCHAR(20))");
+            stmt.execute("INSERT INTO typed_container_owner VALUES(1), (2), (3)");
+            stmt.execute("INSERT INTO scalar_child VALUES(1, 'a'), (2, 'b')");
+
+            final TypedContainerOwnerDao dao = JdbcUtil.createDao(TypedContainerOwnerDao.class, ds);
+            final TypedContainerOwner single = dao.getOrNull(1L, true);
+            assertEquals("a", single.getById().get(1L).getLabel());
+            assertEquals("a", single.getChildren().getFirst().getLabel());
+
+            final List<TypedContainerOwner> batch = dao.batchGet(List.of(1L, 2L, 3L), true);
+            batch.sort(java.util.Comparator.comparing(TypedContainerOwner::getId));
+            assertEquals("a", batch.get(0).getById().get(1L).getLabel());
+            assertEquals("b", batch.get(1).getById().get(2L).getLabel());
+            assertEquals("b", batch.get(1).getChildren().getFirst().getLabel());
+            assertTrue(batch.get(2).getById() == null || batch.get(2).getById().isEmpty());
+
+            stmt.execute("DROP ALL OBJECTS DELETE FILES");
+        }
     }
 
     @Test
@@ -2461,12 +2484,29 @@ class JoinInfoBatchAndLifecycleTest extends TestBase {
         private static final long serialVersionUID = 1L;
     }
 
+    public static class ConcreteScalarList extends ArrayList<ScalarChild> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    @Data
+    @Table("typed_container_owner")
+    public static class TypedContainerOwner {
+        @Id
+        private Long id;
+        @JoinedBy("id = ownerId")
+        private ConcreteScalarMap byId;
+        @JoinedBy("id = ownerId")
+        private ConcreteScalarList children;
+    }
+
+    public interface TypedContainerOwnerDao
+            extends CrudDao<TypedContainerOwner, Long, TypedContainerOwnerDao>, CrudJoinEntityHelper<TypedContainerOwner, Long, TypedContainerOwnerDao> {
+    }
+
     @Data
     public static class ExtraGuardOwner {
         private Long id;
         private Long onlyInOwner;
-        @JoinedBy("id = ownerId")
-        private ConcreteScalarMap concreteMap;
         @JoinedBy("id = JoinInfoBatchAndLifecycleTest$InvalidLink.ownerId, targetId = ownerId")
         private List<ScalarChild> noDotInRight0;
         @JoinedBy("onlyInOwner")
