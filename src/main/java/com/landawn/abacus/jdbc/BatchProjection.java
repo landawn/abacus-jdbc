@@ -311,12 +311,14 @@ public final class BatchProjection implements AutoCloseable {
                 || Clob.class.isAssignableFrom(type) || java.sql.Array.class.isAssignableFrom(type) || SQLXML.class.isAssignableFrom(type);
     }
 
-    private static boolean canHoldHandleOrStream(final Class<?> type) {
+    static boolean canHoldHandleOrStream(final Class<?> type) {
         return canHoldHandle(type) || type.isAssignableFrom(java.io.Reader.class) || java.io.Reader.class.isAssignableFrom(type)
                 || type.isAssignableFrom(java.io.InputStream.class) || java.io.InputStream.class.isAssignableFrom(type);
     }
 
-    record Handle(PropInfo property, Object value, boolean owned, Handle next) {
+    // lent: read by a custom getter or type handler, which keeps it. A handle that is neither owned nor lent was received or
+    // bound before the read that returned it again.
+    record Handle(PropInfo property, Object value, boolean owned, boolean lent, Handle next) {
     }
 
     Handle handlesOf(final Object row) {
@@ -334,7 +336,11 @@ public final class BatchProjection implements AutoCloseable {
     static boolean ownsHandle(final PropInfo property, final Jdbc.ColumnGetter<?> getter, final Object value) {
         // Check before conversion. Closing a stream opened on a borrowed LOB must not free
         // an input or a locator that the caller received in an earlier result.
-        return (getter == null ? ownsHandles(property) : getter instanceof Jdbc.OwnedColumnGetter) && !JdbcUtil.isProtectedHandle(value);
+        return !lendsHandle(property, getter) && !JdbcUtil.isProtectedHandle(value);
+    }
+
+    static boolean lendsHandle(final PropInfo property, final Jdbc.ColumnGetter<?> getter) {
+        return getter == null ? !ownsHandles(property) : !(getter instanceof Jdbc.OwnedColumnGetter);
     }
 
     // Only completed batches that actually read handles need this marker. A cache must not copy or
@@ -980,10 +986,10 @@ public final class BatchProjection implements AutoCloseable {
             return read(column, value, null);
         }
 
-        void handle(final PropInfo property, final Object value, final boolean owned) {
+        void handle(final PropInfo property, final Object value, final boolean owned, final boolean lent) {
             // The same mapper can alternate between direct calls, streams and eager reads.
             // An identity returned by a previous successful read is now caller-owned.
-            handles = new Handle(property, value, owned && (delivered == null || delivered.get(value) == null), handles);
+            handles = new Handle(property, value, owned && (delivered == null || delivered.get(value) == null), lent, handles);
         }
 
         private boolean capturesResult() {
@@ -1001,6 +1007,9 @@ public final class BatchProjection implements AutoCloseable {
             scope.lastBeanHandles = handles;
             for (Handle handle = handles; handle != null; handle = handle.next) {
                 scope.resultCapture.beanHandle(handle.value, handle.owned, delivered);
+                if (handle.lent) {
+                    scope.resultCapture.lend(handle.value);
+                }
             }
         }
 
@@ -1040,7 +1049,7 @@ public final class BatchProjection implements AutoCloseable {
             final PropInfo mapped = properties[column];
             final Object handle = mapped != null && Jdbc.isHolderClass(mapped.clazz) ? Jdbc.unwrapHolders(value) : value;
             if (JdbcUtil.isResultHandle(handle) && mapped != null && mapped.clazz.isInstance(value)) {
-                handle(mapped, handle, ownsHandle(mapped, getter, handle));
+                handle(mapped, handle, ownsHandle(mapped, getter, handle), lendsHandle(mapped, getter));
             }
             if (positions == HANDLE_ONLY) {
                 return value;

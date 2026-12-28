@@ -1556,13 +1556,14 @@ final class DaoImpl {
      * read to its end, to the next one.</p>
      */
     private static final class CachedRowHandles {
-        // Whether a bean class can hold a handle or stream, also through the properties of nested beans, which a column label
-        // such as "address.photo" or a prefix can map. A plain ClassValue is safe, as for jsonConstructibleContainerClasses.
+        // Whether a value of the class can be a handle or stream, or a bean holding one, also through the properties of nested
+        // beans, which a column label such as "address.photo" or a prefix can map. A plain ClassValue is safe, as for
+        // jsonConstructibleContainerClasses.
         // A map kept by the DAO, or one holding the PropInfos, would keep a child loader's row class alive.
         private static final ClassValue<Boolean> canHoldHandle = new ClassValue<>() {
             @Override
             protected Boolean computeValue(final Class<?> type) {
-                return mayHoldHandle(type, new HashSet<>());
+                return admitsHandle(type) || mayHoldHandle(type, new HashSet<>());
             }
         };
 
@@ -1571,11 +1572,11 @@ final class DaoImpl {
 
         static boolean areIn(final Object result, final ResultShape resultKind, final Set<Class<?>> rowTypes, final Class<?> entityClass) {
             for (final Class<?> type : rowTypes) {
-                // An erased row (Object) can be whatever a row mapper returned, a handle included, unless isCacheableResult has
-                // inspected the cells of a generated query. A row declared through another supertype can still be mapped into the
-                // entity class (@MergedById, for example).
-                if (type == Object.class && resultKind == ResultShape.OTHER || canHoldHandle.get(type)
-                        || type.isAssignableFrom(entityClass) && canHoldHandle.get(entityClass)) {
+                // isCacheableResult has inspected the cells of a generated query, but not what a row mapper or a default method
+                // returned as an erased row (Object) or put into a dataset. A row declared through another supertype can still be
+                // mapped into the entity class (@MergedById, for example).
+                final boolean inspected = resultKind != ResultShape.OTHER && (type == Object.class || Dataset.class.isAssignableFrom(type));
+                if (!inspected && canHoldHandle.get(type) || type.isAssignableFrom(entityClass) && canHoldHandle.get(entityClass)) {
                     return new CachedRowHandles().isIn(result);
                 }
             }
@@ -1590,9 +1591,16 @@ final class DaoImpl {
                 return true;
             }
 
+            if (item instanceof final Map<?, ?> map) {
+                return visited.add(item) && (N.anyMatch(map.keySet(), this::isIn) || N.anyMatch(map.values(), this::isIn));
+            } else if (item instanceof final Dataset rows) {
+                return visited.add(item) && N.anyMatch(rows.columnNames(), column -> N.anyMatch(rows.getColumn(column), this::isIn));
+            }
+
             final Collection<?> elements = item instanceof final Tuple<?> tuple ? Arrays.asList(tuple.toArray())
-                    : item instanceof final Map<?, ?> map ? map.values()
-                            : item instanceof final Object[] array ? Arrays.asList(array) : item instanceof final Collection<?> c ? c : null;
+                    : item instanceof final Triple<?, ?, ?> triple ? Arrays.asList(triple.left(), triple.middle(), triple.right())
+                            : item instanceof final Map.Entry<?, ?> entry ? Arrays.asList(entry.getKey(), entry.getValue())
+                                    : item instanceof final Object[] array ? Arrays.asList(array) : item instanceof final Collection<?> c ? c : null;
             if (elements != null) {
                 // Joined beans can refer to each other through their lists.
                 return visited.add(item) && N.anyMatch(elements, this::isIn);
@@ -1617,20 +1625,45 @@ final class DaoImpl {
         private static PropInfo[] handleProperties(final Class<?> type) {
             final BeanInfo info = beanInfo(type);
             return info == null ? new PropInfo[0]
-                    : info.propInfoList.stream()
-                            .filter(it -> BatchProjection.Handles.canRetainHandle(it) || canHoldHandle.get(contentClass(it)))
-                            .toArray(PropInfo[]::new);
+                    : info.propInfoList.stream().filter(it -> anyContentMatch(it.type, canHoldHandle::get)).toArray(PropInfo[]::new);
         }
 
         private static boolean mayHoldHandle(final Class<?> type, final Set<Class<?>> visited) {
             final BeanInfo info = visited.add(type) ? beanInfo(type) : null;
             return info != null
-                    && N.anyMatch(info.propInfoList, it -> BatchProjection.Handles.canRetainHandle(it) || mayHoldHandle(contentClass(it), visited));
+                    && N.anyMatch(info.propInfoList, it -> anyContentMatch(it.type, content -> admitsHandle(content) || mayHoldHandle(content, visited)));
         }
 
-        private static Class<?> contentClass(final PropInfo property) {
-            final com.landawn.abacus.type.Type<?> element = property.type.elementType();
-            return element == null ? property.clazz : element.javaType();
+        /** Whether a variable of the class can refer to a value that {@link #isCacheResource} rejects, or to a dataset of such values. */
+        private static boolean admitsHandle(final Class<?> type) {
+            return BatchProjection.canHoldHandleOrStream(type) || java.sql.Ref.class.isAssignableFrom(type) || Connection.class.isAssignableFrom(type)
+                    || java.sql.Statement.class.isAssignableFrom(type) || Dataset.class.isAssignableFrom(type);
+        }
+
+        /**
+         * Tests the declared class of a property and those of its contents at every level: elements, map keys and values, and
+         * held values, as in {@code Map<String, List<Photo>>}. A container with undeclared contents can hold anything.
+         */
+        private static boolean anyContentMatch(final com.landawn.abacus.type.Type<?> declared, final Predicate<Class<?>> match) {
+            final Class<?> type = declared.javaType();
+            if (match.test(type)) {
+                return true;
+            }
+            final com.landawn.abacus.type.Type<?> element = declared.elementType();
+            if (element != null && element != declared) {
+                if (anyContentMatch(element, match)) {
+                    return true;
+                }
+            } else if (N.isEmpty(declared.parameterTypes())) {
+                return Collection.class.isAssignableFrom(type) || Map.class.isAssignableFrom(type) || Object[].class.isAssignableFrom(type)
+                        || Jdbc.isHolderClass(type);
+            }
+            for (final com.landawn.abacus.type.Type<?> parameter : declared.parameterTypes()) {
+                if (parameter != element && parameter != declared && anyContentMatch(parameter, match)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private static BeanInfo beanInfo(final Class<?> type) {
@@ -4992,11 +5025,12 @@ final class DaoImpl {
                 // PostgreSQL accepts either order, so the limit goes before the locking clause. The builder still spells
                 // it: DB2 and Oracle get FETCH FIRST n ROWS ONLY.
                 final String limit = dsl.renderCondition(Filters.limit(count)).build().query().strip();
-                sql = sql.substring(0, clauses.lockStart()) + " " + limit + sql.substring(clauses.lockStart());
+                final String lock = sql.substring(clauses.lockStart());
+                // "id = (1)FOR UPDATE" needs no space, but MySQL and PostgreSQL 15+ reject the "LIMIT 1FOR UPDATE" it would become.
+                sql = sql.substring(0, clauses.lockStart()) + " " + limit + (Character.isWhitespace(lock.charAt(0)) ? "" : " ") + lock;
                 limited = true;
             }
-            if (clauses.ordered() && (clauses.orderStart() == 0 || (skipLimitWithoutOrderBy && !limited))
-                    && (criteria == null || criteria.orderBy() == null)) {
+            if (clauses.ordered() && (clauses.orderStart() == 0 || (skipLimitWithoutOrderBy && !limited)) && (criteria == null || criteria.orderBy() == null)) {
                 // SQL Server's builder checks the ORDER BY slot before rendering OFFSET/FETCH.
                 // A literal can carry this clause in its predicate, or consist of nothing else.
                 final Criteria.Builder builder = Criteria.builder();
@@ -5657,6 +5691,7 @@ final class DaoImpl {
                     orderStart = -1;
                     orderByEnd = -1;
                     limited = false;
+                    lockStart = -1; // Like an ORDER BY or limit of the first query, its lock does not end the whole statement.
                 } else if ("BY".equalsIgnoreCase(word) && "ORDER".equalsIgnoreCase(previousWord)) {
                     orderStart = previousWordPrecedingEnd;
                     orderByEnd = normalized == null ? i : normalized.length() + (i - copyFrom);
@@ -11676,8 +11711,7 @@ final class DaoImpl {
                             return reader.apply(proxy.prepareNamedQuery(sp.query()).setFetchSizeHint(1).settParameters(id, idParamSetter));
                         };
                     } else if (paramLen == 3 && paramTypes[0].equals(String.class) && !paramTypes[1].equals(Condition.class)
-                            && paramTypes[2].equals(Class.class)
-                            && (methodName.equals("queryForSingleValue") || methodName.equals("queryForSingleNonNull")
+                            && paramTypes[2].equals(Class.class) && (methodName.equals("queryForSingleValue") || methodName.equals("queryForSingleNonNull")
                                     || methodName.equals("queryForUniqueValue") || methodName.equals("queryForUniqueNonNull"))) {
                         // As the overloads taking a Condition.
                         final boolean unique = methodName.startsWith("queryForUnique");

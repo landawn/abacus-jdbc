@@ -1039,10 +1039,10 @@ public class BatchProjectionTest extends TestBase {
             final BatchProjection.Row r1 = BatchProjection.beginRow(info, layout, null);
             assertNotNull(r1);
             r1.read(0, 1L);
-            r1.handle(originalProp, retainedCloseable, true);
-            r1.handle(originalProp, retainedReader, true);
-            r1.handle(originalProp, retainedStream, true);
-            r1.handle(originalProp, retainedOptionalBlob, true);
+            r1.handle(originalProp, retainedCloseable, true, false);
+            r1.handle(originalProp, retainedReader, true, false);
+            r1.handle(originalProp, retainedStream, true, false);
+            r1.handle(originalProp, retainedOptionalBlob, true, false);
             r1.finish(kept);
 
             final BatchProjection.Row r2 = BatchProjection.beginRow(info, layout, null);
@@ -1085,7 +1085,7 @@ public class BatchProjectionTest extends TestBase {
         try (var handles = new BatchProjection.Handles();
              var scope = new BatchProjection(null, longDocBean, new PropInfo[0], handles)) {
             final BatchProjection.Row row = BatchProjection.beginRow(longDocBean, new PropInfo[] { longDocContent }, null);
-            row.handle(longDocContent, locator, true);
+            row.handle(longDocContent, locator, true, false);
             row.finish(doc);
             handles.capture(scope, List.of(doc));
             handles.deliver(delivered, true);
@@ -1244,9 +1244,9 @@ public class BatchProjectionTest extends TestBase {
         try (var handles = new BatchProjection.Handles();
              var scope = new BatchProjection(null, longDocBean, new PropInfo[0], handles)) {
             final BatchProjection.Row row = BatchProjection.beginRow(longDocBean, new PropInfo[] { longDocContent }, null);
-            row.handle(longDocContent, owned, true);
-            row.handle(longDocContent, borrowed, false);
-            row.handle(longDocContent, transferred, true);
+            row.handle(longDocContent, owned, true, false);
+            row.handle(longDocContent, borrowed, false, true);
+            row.handle(longDocContent, transferred, true, false);
             row.untrack(transferred);
             row.abort(null);
             row.abort(null);
@@ -1731,7 +1731,7 @@ public class BatchProjectionTest extends TestBase {
         try (var handles = new BatchProjection.Handles();
              var scope = new BatchProjection(null, longDocBean, new PropInfo[0], handles)) {
             final BatchProjection.Row row = BatchProjection.beginRow(longDocBean, new PropInfo[] { longDocContent }, null);
-            row.handle(longDocContent, borrowed, false);
+            row.handle(longDocContent, borrowed, false, true);
             row.finish(borrowedDoc);
             handles.capture(scope, List.of(borrowedDoc));
             deliveredBorrowed = handles.deliverBatch(List.of(borrowedDoc));

@@ -2376,10 +2376,19 @@ class DaoImplAnnotatedBindingTest extends DaoImplAnnotatedQueryTestSupport {
 
             final ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
             verify(connection, times(3)).prepareStatement(sql.capture());
-            final List<String> tails = sql.getAllValues().stream()
+            final List<String> tails = sql.getAllValues()
+                    .stream()
                     .map(it -> it.replaceAll("\\s+", " ").toUpperCase(Locale.ROOT).split(" ORDER BY ID ")[1].strip())
                     .toList();
             assertEquals(List.of(limit.replace("#", "1") + " FOR UPDATE", "OFFSET 4 ROWS FOR UPDATE", limit.replace("#", "7") + " FOR UPDATE"), tails);
+        }
+
+        @ParameterizedTest
+        @CsvSource({ "IBM DB2, FETCH FIRST 1 ROWS ONLY", "Oracle, FETCH FIRST 1 ROWS ONLY", "MySQL, LIMIT 1", "PostgreSQL, LIMIT 1" })
+        void limitIsSeparatedFromALockingClauseWithoutALeadingSpace(final String product, final String limit) throws SQLException {
+            assertTrue(dialect(product).findFirst(Filters.expr("id = (1)FOR UPDATE")).isEmpty());
+            final String sql = preparedSql();
+            assertTrue(sql.endsWith("(1) " + limit + " FOR UPDATE"), sql);
         }
 
         @Test

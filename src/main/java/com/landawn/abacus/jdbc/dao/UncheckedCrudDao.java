@@ -117,7 +117,8 @@ public non-sealed interface UncheckedCrudDao<T, ID, TD extends UncheckedCrudDao<
     /**
      * Inserts the entity if no row matches the condition. Otherwise merges its non-null non-ID properties into
      * the loaded row and updates by ID, falling back to the condition when the ID is incomplete.
-     * See {@link CrudDao#upsert(Object, Condition)} for transaction behavior.
+     * See {@link CrudDao#upsert(Object, Condition)} for transaction behavior and for entities with JDBC handles,
+     * such as a {@link java.sql.Blob}.
      *
      * @param entity the entity to insert or merge
      * @param cond the condition identifying one row

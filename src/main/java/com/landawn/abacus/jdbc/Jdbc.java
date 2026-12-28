@@ -1436,7 +1436,7 @@ public final class Jdbc {
                 assignBeanProperty(bean, entityInfo, path, property, row == null ? stream : row.read(column, stream, getter));
                 if (row != null && stream != null) {
                     // Even when the locator is borrowed, the mapper opened this stream.
-                    row.handle(property, stream, true);
+                    row.handle(property, stream, true, false);
                 }
             } catch (final Throwable failure) {
                 throw JdbcFailures.rethrow(JdbcFailures.closeAndMerge(stream, failure));
@@ -1457,7 +1457,7 @@ public final class Jdbc {
                 if (row != null && wrapped && content != value) {
                     // Row.read already tracks bare locators and optionals. Do not inspect arbitrary
                     // collection-valued getters or assume the mapper owns their elements.
-                    row.handle(property, value, owned);
+                    row.handle(property, value, owned, BatchProjection.lendsHandle(property, getter));
                 }
                 transferred = wrapped;
             } catch (final Throwable ex) {
@@ -3217,8 +3217,8 @@ public final class Jdbc {
                 final Dataset dataset;
                 // A failed read frees its rows here. Leave a handle that an earlier result of the same query also holds to the query.
                 try (var earlier = capture.protectCaptured()) {
-                    dataset = JdbcUtil.extractResultSetToDataset(rs, 0, Integer.MAX_VALUE, RowFilter.ALWAYS_TRUE,
-                            RowExtractor.forType(targetClass, prefixes), false, cancelled, null);
+                    dataset = JdbcUtil.extractResultSetToDataset(rs, 0, Integer.MAX_VALUE, RowFilter.ALWAYS_TRUE, RowExtractor.forType(targetClass, prefixes),
+                            false, cancelled, null);
                 }
                 Map<Object, Boolean> displaced = null;
                 try {
@@ -3253,7 +3253,11 @@ public final class Jdbc {
                         final boolean freed = released != null && released.containsKey(handle);
                         final boolean kept = JdbcUtil.isProtectedHandle(handle);
                         if (!freed || !kept) { // A displaced handle that stays with its owner is not part of the result.
-                            capture.beanHandle(handle, !freed && !kept && (lent == null || !lent.contains(handle)), null);
+                            final boolean borrowed = lent != null && lent.contains(handle);
+                            capture.beanHandle(handle, !freed && !kept && !borrowed, null);
+                            if (borrowed) {
+                                capture.lend(handle);
+                            }
                         }
                     }
                 }
@@ -6292,7 +6296,7 @@ public final class Jdbc {
                     }
 
                     if (BatchProjection.readsHandles(props)) {
-                        skipDisplacedHandles(props, paths);
+                        skipDisplacedHandles(entityInfo, props, paths);
                         if (delivered == null) {
                             delivered = new WeakIdentityConcurrentMap<>();
                         }
@@ -6306,18 +6310,38 @@ public final class Jdbc {
 
         // The last column of a property wins. A handle or stream read from an earlier one would be reachable from nowhere once
         // the setter ran again (two joined tables with an equally named BLOB column), so do not read that column at all.
-        private static void skipDisplacedHandles(final PropInfo[] properties, final String[] paths) {
+        private static void skipDisplacedHandles(final BeanInfo entityInfo, final PropInfo[] properties, final String[] paths) {
             for (int i = 0; i < properties.length - 1; i++) {
                 if (properties[i] != null && BatchProjection.holdsHandle(properties[i])) {
                     for (int j = i + 1; j < properties.length; j++) {
                         // A self-join can use the same PropInfo below different paths.
-                        if (properties[j] == properties[i] && (paths == null || Objects.equals(paths[i], paths[j]))) {
+                        if (properties[j] == properties[i] && (paths == null || isSamePath(entityInfo, paths[i], paths[j]))) {
                             properties[i] = null;
                             break;
                         }
                     }
                 }
             }
+        }
+
+        // A path keeps the spelling of its column label. "part.photo_data" and "PART.photoData" set the same nested property.
+        private static boolean isSamePath(final BeanInfo entityInfo, final String first, final String second) {
+            if (first == null || second == null || first.equals(second)) {
+                return Objects.equals(first, second);
+            }
+            final String[] names = first.split("\\.");
+            final String[] others = second.split("\\.");
+            BeanInfo owner = entityInfo;
+            for (int i = 0; i < names.length && names.length == others.length; i++) {
+                final PropInfo property = owner.getPropInfo(names[i]);
+                if (property == null || property != owner.getPropInfo(others[i])) {
+                    return false;
+                } else if (i == names.length - 1) {
+                    return true;
+                }
+                owner = ParserUtil.getBeanInfo(property.type.isCollection() ? property.type.elementType().javaType() : property.clazz);
+            }
+            return false;
         }
 
         // Note: a toMap(Predicate<Object> entryFilter) overload was intentionally not provided here because
@@ -7545,7 +7569,7 @@ public final class Jdbc {
                                 }
 
                                 if (BatchProjection.readsHandles(localPropInfos)) {
-                                    skipDisplacedHandles(localPropInfos, null);
+                                    skipDisplacedHandles(entityInfo, localPropInfos, null);
                                     if (delivered == null) {
                                         delivered = new WeakIdentityConcurrentMap<>();
                                     }

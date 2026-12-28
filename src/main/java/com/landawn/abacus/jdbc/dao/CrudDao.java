@@ -136,7 +136,7 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      * <i>{@code null} key values</i> in the {@linkplain CrudDao class documentation}).</p>
      *
      * <p>Inside a transaction, the lookup and the write run in one transaction scope, as {@link #upsert(Object, Condition)}
-     * describes.</p>
+     * describes, also for entities with JDBC handles.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -226,6 +226,12 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      * property is never {@code null}, so its value, including a default such as {@code 0}, replaces the stored one.
      * ID properties are never assigned by this update. A complete ID addresses the loaded row using its declared
      * database types; if an ID component is {@code null}, the update reuses {@code cond}, since nullable IDs need not be unique.
+     *
+     * <p>Except for the ID columns, the update also writes back the loaded values that {@code entity} leaves
+     * unchanged. If one of them is a JDBC handle, such as a {@link java.sql.Blob}, call this method in a transaction,
+     * since a driver can invalidate the handle once the lookup returns its connection. The caller releases the handles
+     * held by the returned entity. This method releases those of the loaded record that it does not hold, also when it
+     * fails. If the write has succeeded, a handle that cannot be released is only logged.</p>
      *
      * <p>Within a transaction on this data source, a nested or participating scope covers both the lookup
      * and the write. A failure in either step marks the transaction rollback-only. Outside a transaction

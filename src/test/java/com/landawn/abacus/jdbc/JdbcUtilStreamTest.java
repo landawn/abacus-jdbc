@@ -10,7 +10,6 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
-import static org.mockito.Mockito.atMost;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -1825,8 +1824,54 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
             verify(echoed, never()).free();
         }
 
-        // The stream cannot tell an echoed handle from one lent by a custom getter, so it may leave it open.
-        verify(echoed, atMost(delivered ? 0 : 1)).free();
+        verify(echoed, times(delivered ? 0 : 1)).free();
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "1, false", "2, false", "3, false", "3, true" })
+    void queryByPage_handleReturnedByEveryCountedBeanPage_isFreedOnce(final int count, final boolean labels) throws SQLException {
+        final java.sql.Blob echoed = mock(java.sql.Blob.class);
+        final java.sql.Blob[] handles = new java.sql.Blob[count];
+        Arrays.fill(handles, echoed);
+        stubBeanPages(handles);
+
+        try (Stream<List<PageDoc>> pages = beanPages(labels, (query, previous) -> verify(echoed, never()).free())) {
+            assertEquals(count, pages.count());
+        }
+
+        verify(echoed).free();
+    }
+
+    @lombok.Data
+    public static class LendingPageDoc {
+        private java.sql.Blob content;
+        private java.sql.Blob shared;
+    }
+
+    // The custom getter can hand out the locator that the driver returned for the page before. It then keeps it.
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void queryByPage_handleOfASkippedPageLentForTheNextPage_isNotFreed(final boolean counted) throws SQLException {
+        final java.sql.Blob lent = mock(java.sql.Blob.class);
+        stubBeanPages(lent, null);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+        when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("shared");
+        final AtomicInteger reads = new AtomicInteger();
+        final Jdbc.BiRowMapper<LendingPageDoc> mapper = Jdbc.BiRowMapper.builder()
+                .get("shared", (rs, column) -> reads.getAndIncrement() == 0 ? null : lent)
+                .to(LendingPageDoc.class);
+
+        try (Stream<List<LendingPageDoc>> pages = JdbcUtil.queryByPage(mockConnection, "SELECT content, shared FROM documents", 10, (query, previous) -> {
+        }, Jdbc.BiResultExtractor.toList(mapper))) {
+            if (counted) {
+                assertEquals(2, pages.count());
+            } else {
+                assertSame(lent, pages.skip(1).first().get().get(0).getShared());
+            }
+        }
+
+        assertEquals(2, reads.get());
+        verify(lent, never()).free();
     }
 
     @lombok.Data

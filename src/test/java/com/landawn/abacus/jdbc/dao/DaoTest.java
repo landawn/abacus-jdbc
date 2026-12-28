@@ -26,6 +26,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.sql.Blob;
@@ -1642,7 +1643,8 @@ public class DaoTest extends TestBase {
             execute("INSERT INTO photo VALUES(1, X'0102', 1)");
             final List<AtomicInteger> frees = new ArrayList<>();
             final DataSource tracked = countingBlobFrees(DataSource.class, ds, frees);
-            final Dao<Photo, ?> dao = crud ? unchecked ? JdbcUtil.createDao(UncheckedPhotoCrudDao.class, tracked) : JdbcUtil.createDao(PhotoCrudDao.class, tracked)
+            final Dao<Photo, ?> dao = crud
+                    ? unchecked ? JdbcUtil.createDao(UncheckedPhotoCrudDao.class, tracked) : JdbcUtil.createDao(PhotoCrudDao.class, tracked)
                     : unchecked ? JdbcUtil.createDao(UncheckedPhotoDao.class, tracked) : JdbcUtil.createDao(PhotoDao.class, tracked);
 
             // The transaction keeps the loaded locator valid for the update, which writes it back.
@@ -1690,6 +1692,54 @@ public class DaoTest extends TestBase {
             final Class<? extends Exception> expected = unchecked ? UncheckedSQLException.class : SQLException.class;
             assertThrows(expected, () -> dao.batchUpsert(List.of(new Photo(1L, replacement, 10), new Photo(2L, null, 10))));
             assertEquals(List.of(1, 1), frees.stream().map(AtomicInteger::get).toList());
+        }
+
+        // A DAO that delegates to another one can report no entity class.
+        @Test
+        void upsertOfADaoWithoutAnEntityClassReleasesTheLoadedHandles() throws SQLException {
+            execute("CREATE TABLE photo(id BIGINT, content BLOB, version INT CHECK (version < 10))");
+            execute("INSERT INTO photo VALUES(1, X'0102', 1)");
+            final List<AtomicInteger> frees = new ArrayList<>();
+            final PhotoDao target = JdbcUtil.createDao(PhotoDao.class, countingBlobFrees(DataSource.class, ds, frees));
+            final PhotoDao dao = (PhotoDao) Proxy.newProxyInstance(DaoTest.class.getClassLoader(), new Class<?>[] { PhotoDao.class }, (proxy, method, args) -> {
+                if ("targetEntityClass".equals(method.getName())) {
+                    return null;
+                } else if ("upsert".equals(method.getName())) {
+                    return InvocationHandler.invokeDefault(proxy, method, args);
+                }
+                method.setAccessible(true);
+                try {
+                    return method.invoke(target, args);
+                } catch (final InvocationTargetException e) {
+                    throw e.getTargetException();
+                }
+            });
+            final Blob replacement = new SerialBlob(new byte[] { 3 });
+
+            assertSame(replacement, dao.upsert(new Photo(1L, replacement, 2), Filters.eq("id", 1L)).content);
+            assertEquals(List.of(1), frees.stream().map(AtomicInteger::get).toList());
+
+            frees.clear();
+            assertThrows(SQLException.class, () -> dao.upsert(new Photo(1L, replacement, 10), Filters.eq("id", 1L)));
+            assertEquals(List.of(1), frees.stream().map(AtomicInteger::get).toList());
+        }
+
+        // The database matches ABC to the stored abc. A second lookup confirms it and reads the row, with its locator, again.
+        @Test
+        void batchUpsertReleasesTheHandlesOfItsVerificationLookups() throws SQLException {
+            execute("CREATE TABLE coded_photo(code VARCHAR_IGNORECASE(10), content BLOB, version INT)");
+            execute("INSERT INTO coded_photo VALUES('abc', X'0102', 1), ('xyz', X'0304', 1)");
+            final List<AtomicInteger> frees = new ArrayList<>();
+            final DataSource tracked = countingBlobFrees(DataSource.class, ds, frees);
+            final CodedPhotoDao dao = JdbcUtil.createDao(CodedPhotoDao.class, tracked);
+
+            try (var tran = JdbcUtil.beginTransaction(tracked)) {
+                final List<CodedPhoto> saved = dao.batchUpsert(List.of(new CodedPhoto("ABC", 2), new CodedPhoto("xyz", 2)));
+
+                assertEquals(List.of(2L, 2L), List.of(saved.get(0).content.length(), saved.get(1).content.length()));
+                assertEquals(List.of(0, 0, 1), frees.stream().map(AtomicInteger::get).toList());
+                tran.commit();
+            }
         }
 
         // The write has been committed, so a locator that cannot be freed afterwards must not make it look failed.
@@ -2056,6 +2106,25 @@ public class DaoTest extends TestBase {
     }
 
     public interface PhotoDao extends Dao<Photo, PhotoDao> {
+    }
+
+    @Table("coded_photo")
+    public static class CodedPhoto {
+        @Id
+        public String code;
+        public Blob content;
+        public Integer version;
+
+        public CodedPhoto() {
+        }
+
+        CodedPhoto(final String code, final Integer version) {
+            this.code = code;
+            this.version = version;
+        }
+    }
+
+    public interface CodedPhotoDao extends CrudDao<CodedPhoto, String, CodedPhotoDao> {
     }
 
     public interface UncheckedPhotoDao extends UncheckedDao<Photo, UncheckedPhotoDao> {

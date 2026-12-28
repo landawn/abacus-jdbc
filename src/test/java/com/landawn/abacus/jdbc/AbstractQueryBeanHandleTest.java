@@ -466,8 +466,8 @@ class AbstractQueryBeanHandleTest {
         when(second.getBlob(2)).thenReturn(b);
         twoResults(statement, second);
 
-        assertThrows(IllegalArgumentException.class, () -> query().query2ResultSets(Jdbc.BiResultExtractor.toList(Doc.class),
-                Jdbc.ResultExtractor.toMergedList(Page.class).toBiResultExtractor()));
+        assertThrows(IllegalArgumentException.class,
+                () -> query().query2ResultSets(Jdbc.BiResultExtractor.toList(Doc.class), Jdbc.ResultExtractor.toMergedList(Page.class).toBiResultExtractor()));
 
         freedOnce(a, b);
     }
@@ -562,6 +562,36 @@ class AbstractQueryBeanHandleTest {
 
         assertSame(b, pair.getLeft().getFirst());
         assertSame(c, pair.getDoc().getFirst());
+        verify(rows, never()).getBlob(1);
+        open(b, c);
+    }
+
+    @lombok.Data
+    public static class Picture {
+        private Blob photoData;
+    }
+
+    @lombok.Data
+    public static class Album {
+        private Picture frontCover;
+        private Picture backCover;
+    }
+
+    /** Two spellings of a label set the same nested property, so only the last handle would be reachable. */
+    @ParameterizedTest
+    @CsvSource({ "front_cover.photo_data,FRONT_COVER.PHOTO_DATA", "front_cover.photo_data,frontCover.photoData",
+            "frontCover.photo_data,front_cover.photoData" })
+    void aRepeatedNestedColumnIsSkippedInAnySpelling(final String first, final String last) throws SQLException {
+        final List<String> labels = List.of(first, "back_cover.photo_data", last);
+        rows = cursor(labels.toArray(new String[0]));
+        when(rows.getBlob(1)).thenReturn(a);
+        when(rows.getBlob(2)).thenReturn(b);
+        when(rows.getBlob(3)).thenReturn(c);
+
+        final Album album = Jdbc.BiRowMapper.to(Album.class).apply(rows, labels);
+
+        assertSame(b, album.getBackCover().getPhotoData());
+        assertSame(c, album.getFrontCover().getPhotoData());
         verify(rows, never()).getBlob(1);
         open(b, c);
     }

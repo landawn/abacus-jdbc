@@ -141,8 +141,8 @@ public class DataTransferCopyIntegrationTest extends TestBase {
             sourceStmt.execute("INSERT INTO source_rows VALUES (1, INTERVAL '1 2:3:4.5' DAY TO SECOND, ROW(1, 'b')), (2, NULL, NULL)");
 
             assertEquals(2, DataTransferUtil.copyTable(source, "source_rows").to(target, "copied_rows"));
-            assertEquals(2, DataTransferUtil.copyFrom(source, "SELECT id + 2, elapsed, pair FROM source_rows")
-                    .to(target, "INSERT INTO copied_rows VALUES (?, ?, ?)"));
+            assertEquals(2,
+                    DataTransferUtil.copyFrom(source, "SELECT id + 2, elapsed, pair FROM source_rows").to(target, "INSERT INTO copied_rows VALUES (?, ?, ?)"));
 
             try (ResultSet rows = targetStmt.executeQuery("SELECT id, elapsed, pair FROM copied_rows ORDER BY id")) {
                 for (int id = 1; id <= 4; id++) {

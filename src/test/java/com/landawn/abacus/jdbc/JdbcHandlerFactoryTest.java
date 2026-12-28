@@ -470,8 +470,8 @@ class JdbcHandlerFactoryTest extends JdbcTestSupport {
             if (kind.startsWith("broken")) {
                 // The type of a bean registered by name only is unknown to the lookup by type.
                 final boolean named = "brokenByName".equals(kind);
-                context.registerBean(named ? qualifier : "broken", named ? (Class) Object.class : UnavailableHandler.class, (java.util.function.Supplier) broken,
-                        definition -> definition.setLazyInit(true));
+                context.registerBean(named ? qualifier : "broken", named ? (Class) Object.class : UnavailableHandler.class,
+                        (java.util.function.Supplier) broken, definition -> definition.setLazyInit(true));
             } else if (kind.startsWith("ambiguous")) {
                 context.registerBean("one", UnavailableHandler.class, UnavailableHandler::new);
                 context.registerBean("ambiguous".equals(kind) ? "two" : qualifier, UnavailableHandler.class, UnavailableHandler::new);

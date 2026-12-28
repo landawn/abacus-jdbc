@@ -11303,6 +11303,7 @@ public final class JdbcUtil {
         private Class<?>[] scalarTypes;
         private IdentityHashMap<Object, Boolean> candidates;
         private IdentityHashMap<Object, Boolean> beanHandles;
+        private IdentityHashMap<Object, Boolean> lentHandles; // of beanHandles: those a custom getter or type handler keeps
         private IdentityHashMap<Object, Boolean> settledBeans; // handle -> whether the collection kept a bean that holds it
         private WeakIdentityConcurrentMap<Boolean> recipient;
         private IdentityHashMap<WeakIdentityConcurrentMap<Boolean>, List<Object>> recipients;
@@ -11441,6 +11442,18 @@ public final class JdbcUtil {
             } else {
                 beanHandles.put(handle, Boolean.FALSE);
             }
+        }
+
+        /** Records that a reported handle belongs to a custom getter or type handler. */
+        void lend(final Object handle) {
+            if (lentHandles == null) {
+                lentHandles = new IdentityHashMap<>(2);
+            }
+            lentHandles.put(handle, Boolean.TRUE);
+        }
+
+        boolean isLent(final Object handle) {
+            return lentHandles != null && lentHandles.containsKey(handle);
         }
 
         /** Whether an earlier result of the same query already reported this handle. */
@@ -11862,13 +11875,17 @@ public final class JdbcUtil {
         }
 
         // Frees the handles of skipped pages now that the query following them has been read. A driver can return one of
-        // them again: it is kept with the next page, and freed only if that page (other than one of beans) is not delivered either.
+        // them again: it is kept with the next page, and freed only if that page is not delivered either.
         private void releaseSkippedHandles(final IdentityHashMap<Object, Boolean> handles, final R next) {
             if (beans != null) {
-                // The capture cannot tell a handle the driver returned again from one lent by a custom getter, which must
-                // never be freed here. Leave both open: the next page can still use either.
                 if (beans.beanHandles != null) {
-                    beans.beanHandles.keySet().forEach(handles::remove);
+                    // The capture does not own a handle that the driver returned again, as an earlier page has reported it. So
+                    // keep it here, or nobody would free it. One lent for this page belongs to its custom getter or type handler.
+                    for (final Object handle : beans.beanHandles.keySet()) {
+                        if (handles.remove(handle) != null && !beans.isLent(handle)) {
+                            keepSkippedHandle(handle);
+                        }
+                    }
                 }
             } else if (next != null) {
                 final ResultCleanup cleanup = new ResultCleanup(null);

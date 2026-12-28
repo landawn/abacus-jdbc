@@ -3242,6 +3242,32 @@ public class DaoImplTest extends TestBase {
         assertSame(limitedAfter, invokeHandleLimit(limitedAfter, 5));
     }
 
+    // No space is needed before such a lock, but MySQL and PostgreSQL 15+ reject a number followed by one: "LIMIT 2FOR UPDATE".
+    @ParameterizedTest
+    @ValueSource(strings = { "id = (1)", "name = 'a'", "\"id\" = \"key\"" })
+    void frameworkLimitIsSeparatedFromALockingClauseWithoutALeadingSpace(final String predicate) throws Exception {
+        for (final String lock : List.of("FOR UPDATE", "for share")) {
+            assertEquals(Filters.expr(predicate + " LIMIT 2 " + lock), invokeHandleLimit(Filters.expr(predicate + lock), 2));
+        }
+    }
+
+    @Test
+    void frameworkLimitPrecedesACommentBeforeALockingClause() throws Exception {
+        assertEquals(Filters.expr("id > 0 LIMIT 2 /* c */FOR UPDATE"), invokeHandleLimit(Filters.expr("id > 0 /* c */FOR UPDATE"), 2));
+        assertEquals(Filters.expr("id > 0 LIMIT 2 /* c */FOR UPDATE"), invokeHandleLimit(Filters.expr("id > 0/* c */FOR UPDATE"), 2));
+    }
+
+    @Test
+    void frameworkLimitFollowsASetOperationAfterALockingClause() throws Exception {
+        for (final String operator : List.of("UNION", "UNION ALL", "INTERSECT", "EXCEPT", "MINUS")) {
+            final SqlExpression expression = Filters.expr("id > 0 FOR UPDATE " + operator + " SELECT id FROM b");
+            assertTrue(invokeHandleLimit(expression, 2) instanceof Criteria criteria && criteria.limit().count() == 2, operator);
+
+            final String lastLocked = "id > 0 FOR UPDATE " + operator + " SELECT id FROM b";
+            assertEquals(Filters.expr(lastLocked + " LIMIT 2 FOR SHARE"), invokeHandleLimit(Filters.expr(lastLocked + " FOR SHARE"), 2));
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = { "LIMIT :rows", "LIMIT ?", "LIMIT $1", "LIMIT #{rows}", "LIMIT ALL", "LIMIT (2 + 3)", "LIMIT -1", "OFFSET (2) ROWS",
             "OFFSET @rows ROWS", "FETCH /* comment */ FIRST ROW ONLY", "LIMIT 3, 6", "LIMIT CAST(1 AS INTEGER)", "LIMIT ABS(1)", "OFFSET ABS(1) ROWS",

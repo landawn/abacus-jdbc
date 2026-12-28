@@ -182,7 +182,8 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * in the {@code Dataset} of a built-in {@code query} method has this effect only if it was read without a property
  * type, or for an entity property that can hold a handle. A bean row with a JDBC handle or a stream in one of its
  * properties, or in those of a nested bean, excludes the result too, and so does a handle or stream that a row mapper
- * passed to a built-in read returned. Rows with {@code null} there are cached.
+ * passed to a built-in read returned, or that a cached {@code default} method returned in a collection, array, map (as a
+ * key or value), tuple or {@code Dataset}. Rows with {@code null} there are cached.
  * Each call receives its own result to consume, close or free. If inspection of a generated row
  * fails, the proxy releases the undelivered JDBC handles it can recover from the row, excluding
  * any handles the caller supplied as inputs.</p>

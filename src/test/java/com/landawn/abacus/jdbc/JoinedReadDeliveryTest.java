@@ -477,8 +477,7 @@ class JoinedReadDeliveryTest extends DaoImplAnnotatedQueryTestSupport {
         when(statement.executeQuery()).thenReturn(rows, entries).thenThrow(failure);
 
         if ("stream".equals(method)) {
-            assertSame(failure,
-                    assertThrows(UncheckedSQLException.class, () -> dao.stream(null, true, Filters.gt("id", 0)).toList()).getCause());
+            assertSame(failure, assertThrows(UncheckedSQLException.class, () -> dao.stream(null, true, Filters.gt("id", 0)).toList()).getCause());
         } else {
             assertSame(failure, assertThrows(SQLException.class, () -> dao.list(null, true, Filters.gt("id", 0))));
         }

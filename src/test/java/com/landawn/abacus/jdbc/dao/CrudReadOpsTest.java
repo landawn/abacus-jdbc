@@ -2140,7 +2140,8 @@ public class CrudReadOpsTest extends TestBase {
                 }
                 final Object result = invokeUnwrapping(delegate, method, args);
                 final Class<?> resultType = method.getReturnType();
-                return resultType == Connection.class || resultType == PreparedStatement.class || resultType == ResultSet.class ? refProxy(resultType, result) : result;
+                return resultType == Connection.class || resultType == PreparedStatement.class || resultType == ResultSet.class ? refProxy(resultType, result)
+                        : result;
             }));
         }
 
@@ -2245,7 +2246,8 @@ public class CrudReadOpsTest extends TestBase {
 
         // A cache that copies nothing handed the next caller a stream read to its end, and the copy for a scope failed.
         @ParameterizedTest
-        @ValueSource(strings = { "get", "getOrNull", "findFirst", "list", "batchGet", "optional", "dataset", "selectedDataset", "mapper", "reader", "readerDataset" })
+        @ValueSource(strings = { "get", "getOrNull", "findFirst", "list", "batchGet", "optional", "dataset", "selectedDataset", "mapper", "reader",
+                "readerDataset" })
         public void readsWithStreams_areNeverServedFromACache(final String read) throws Exception {
             final JdbcDataSource ds = streamSource("X'616263'", "'abc'");
             final CachedStreamDao dao = JdbcUtil.createDao(CachedStreamDao.class, ds);
@@ -2294,6 +2296,23 @@ public class CrudReadOpsTest extends TestBase {
             try (var scope = JdbcUtil.openDaoCacheScope()) {
                 // The copy made for the scope fails on a driver's Ref.
                 assertNotNull(dao.query(cond).getColumn("payload").get(0));
+            }
+        }
+
+        // A default method can return a handle or stream of its own in any container, or in a property of a bean.
+        @ParameterizedTest
+        @ValueSource(strings = { "list", "map", "mapKey", "erasedMapKey", "tuple", "triple", "entry", "array", "nested", "erased", "dataset", "erasedDataset",
+                "blobs", "connection", "statement", "ref", "mapProperty", "mapKeyProperty", "nestedListProperty", "rawListProperty", "datasetProperty" })
+        public void containersOfHandlesFromDefaultMethods_areNeverServedFromACache(final String kind) throws SQLException {
+            final CachedContainerDao dao = JdbcUtil.createDao(CachedContainerDao.class, streamSource("NULL", "NULL"));
+            assertNotSame(dao.read(kind), dao.read(kind));
+        }
+
+        @Test
+        public void containersWithoutHandlesFromDefaultMethods_areStillServedFromTheCache() throws SQLException {
+            final CachedContainerDao dao = JdbcUtil.createDao(CachedContainerDao.class, streamSource("NULL", "NULL"));
+            for (final String kind : List.of("map", "nested", "erased", "dataset", "shelf")) {
+                assertSame(dao.readPlain(kind), dao.readPlain(kind), kind);
             }
         }
 
@@ -4768,6 +4787,187 @@ public class CrudReadOpsTest extends TestBase {
 
     @CacheResult(filter = "list")
     public interface CachedStreamIdDao extends NonUpdateCrudDao<StreamRowId, String, CachedStreamIdDao> {
+    }
+
+    public static class Shelf {
+        public Map<String, Blob> photos;
+        public Map<StreamRow, String> notes;
+        public List<List<StreamRow>> rows;
+        @SuppressWarnings("rawtypes")
+        public List others;
+        public Dataset table;
+    }
+
+    public static class ConnectionHolder {
+        public String id;
+        public Connection connection;
+    }
+
+    public static class StatementHolder {
+        public String id;
+        public PreparedStatement statement;
+    }
+
+    public static class RefHolder {
+        public String id;
+        public java.sql.Ref ref;
+    }
+
+    @Table(name = "stream_row")
+    @CacheResult(filter = "cached")
+    public interface CachedContainerDao extends NonUpdateCrudDao<StreamRowId, String, CachedContainerDao> {
+        // One method per declared type, since only a type that can hold a handle is inspected.
+        default Object read(final String kind) {
+            return switch (kind) {
+                case "list" -> cachedList();
+                case "map" -> cachedMap();
+                case "mapKey" -> cachedMapKey();
+                case "erasedMapKey" -> cachedErasedMapKey();
+                case "tuple" -> cachedTuple();
+                case "triple" -> cachedTriple();
+                case "entry" -> cachedEntry();
+                case "array" -> cachedArray();
+                case "nested" -> cachedNested();
+                case "erased" -> cachedErased(List.of("stream"));
+                case "dataset" -> cachedDataset("stream");
+                case "erasedDataset" -> cachedErased(List.of("dataset"));
+                case "blobs" -> cachedBlobs();
+                case "connection" -> cachedConnection();
+                case "statement" -> cachedStatement();
+                case "ref" -> cachedRef();
+                default -> cachedShelf(kind);
+            };
+        }
+
+        default Object readPlain(final String kind) {
+            return switch (kind) {
+                case "map" -> cachedPlainMap();
+                case "nested" -> cachedPlainNested();
+                case "erased" -> cachedErased(List.of("text"));
+                case "dataset" -> cachedDataset("text");
+                default -> cachedShelf("plain");
+            };
+        }
+
+        private static InputStream stream() {
+            return new java.io.ByteArrayInputStream(new byte[] { 1 });
+        }
+
+        private static Dataset dataset(final Object cell) {
+            return Dataset.rows(List.of("cell"), List.of(List.of(cell)));
+        }
+
+        @CacheResult
+        default List<InputStream> cachedList() {
+            return new ArrayList<>(List.of(stream()));
+        }
+
+        @CacheResult
+        default Map<String, InputStream> cachedMap() {
+            return new HashMap<>(Map.of("a", stream()));
+        }
+
+        @CacheResult
+        default Map<InputStream, String> cachedMapKey() {
+            return new HashMap<>(Map.of(stream(), "a"));
+        }
+
+        @CacheResult
+        default Map<Object, String> cachedErasedMapKey() {
+            return new HashMap<>(Map.of(stream(), "a"));
+        }
+
+        @CacheResult
+        default Tuple2<InputStream, String> cachedTuple() {
+            return Tuple.of(stream(), "a");
+        }
+
+        @CacheResult
+        default com.landawn.abacus.util.Triple<String, InputStream, String> cachedTriple() {
+            return com.landawn.abacus.util.Triple.of("a", stream(), "b");
+        }
+
+        @CacheResult
+        default Map.Entry<String, InputStream> cachedEntry() {
+            return Map.entry("a", stream());
+        }
+
+        @CacheResult
+        default InputStream[] cachedArray() {
+            return new InputStream[] { stream() };
+        }
+
+        @CacheResult
+        default List<Map<String, List<Reader>>> cachedNested() {
+            return new ArrayList<>(List.of(Map.of("a", List.of(new java.io.StringReader("a")))));
+        }
+
+        @CacheResult
+        default Object cachedErased(final List<String> kind) {
+            return switch (kind.getFirst()) {
+                case "stream" -> new ArrayList<>(List.of(stream()));
+                case "dataset" -> dataset(stream());
+                default -> new ArrayList<>(List.of("a"));
+            };
+        }
+
+        @CacheResult
+        default Dataset cachedDataset(final String kind) {
+            return dataset("stream".equals(kind) ? stream() : "a");
+        }
+
+        @CacheResult
+        default List<Blob> cachedBlobs() {
+            return new ArrayList<>(List.of(mock(Blob.class)));
+        }
+
+        @CacheResult
+        default ConnectionHolder cachedConnection() {
+            final ConnectionHolder holder = new ConnectionHolder();
+            holder.connection = mock(Connection.class);
+            return holder;
+        }
+
+        @CacheResult
+        default StatementHolder cachedStatement() {
+            final StatementHolder holder = new StatementHolder();
+            holder.statement = mock(PreparedStatement.class);
+            return holder;
+        }
+
+        @CacheResult
+        default RefHolder cachedRef() {
+            final RefHolder holder = new RefHolder();
+            holder.ref = mock(java.sql.Ref.class);
+            return holder;
+        }
+
+        @CacheResult
+        default Map<String, String> cachedPlainMap() {
+            return new HashMap<>(Map.of("a", "b"));
+        }
+
+        @CacheResult
+        default List<Map<String, List<Reader>>> cachedPlainNested() {
+            return new ArrayList<>(List.of(Map.of("a", List.of())));
+        }
+
+        @CacheResult
+        default Shelf cachedShelf(final String kind) {
+            final Shelf shelf = new Shelf();
+            final StreamRow row = new StreamRow();
+            row.payload = "plain".equals(kind) ? null : stream();
+            switch (kind) {
+                case "mapProperty" -> shelf.photos = Map.of("a", mock(Blob.class));
+                case "mapKeyProperty" -> shelf.notes = Map.of(row, "a");
+                case "nestedListProperty" -> shelf.rows = List.of(List.of(row));
+                case "rawListProperty" -> shelf.others = List.of(stream());
+                case "datasetProperty" -> shelf.table = dataset(stream());
+                case "plain" -> shelf.rows = List.of(List.of(row));
+                default -> throw new IllegalArgumentException(kind);
+            }
+            return shelf;
+        }
     }
 
     @CacheResult(filter = "get")

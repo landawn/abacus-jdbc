@@ -669,8 +669,8 @@ class DaoImplAnnotatedResultTest extends DaoImplAnnotatedQueryTestSupport {
             "single,true,false", "single,true,true", "single,false,false", "unique,true,false", "unique,false,true", "singleNonNull,true,false",
             "singleNonNull,false,false", "uniqueNonNull,true,true", "uniqueNonNull,false,false", "singleMapper,true,false", "singleMapper,false,false",
             "uniqueMapper,true,true", "uniqueMapper,false,false", "first,true,false", "first,false,false", "first,false,true", "firstColumns,false,false",
-            "one,true,true", "one,false,false", "oneByType,false,false", "oneColumns,true,false", "list,true,false", "list,true,true",
-            "list,false,false", "listColumns,false,false", "listFiltered,true,false", "listFiltered,false,false" })
+            "one,true,true", "one,false,false", "oneByType,false,false", "oneColumns,true,false", "list,true,false", "list,true,true", "list,false,false",
+            "listColumns,false,false", "listFiltered,true,false", "listFiltered,false,false" })
     void rejectedBuiltInRead_keepsTheHandleBoundByTheCaller(final String read, final boolean echoed, final boolean cacheScope) throws SQLException {
         final RejectedHandleDao dao = create(RejectedHandleDao.class);
         final Blob input = mock(Blob.class);

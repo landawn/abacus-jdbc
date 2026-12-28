@@ -568,7 +568,9 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
 
         @SuppressWarnings("deprecation")
         final Class<T> target = targetEntityClass();
-        final BeanInfo entityInfo = target != null && Beans.isBeanClass(target) ? ParserUtil.getBeanInfo(target) : null;
+        // A custom or delegating DAO can report no entity class. Its loaded handles must be released, too, as in batchUpsert.
+        final Class<?> type = target != null ? target : entity.getClass();
+        final BeanInfo entityInfo = Beans.isBeanClass(type) ? ParserUtil.getBeanInfo(type) : null;
 
         if (entityInfo == null || !BatchProjection.mayReadHandles(entityInfo)) {
             return DaoUtil.executeUpsert(this, false, () -> insertOrUpdate(entity, cond, null, null));
@@ -584,8 +586,7 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
     }
 
     private T insertOrUpdate(final T entity, final Condition cond, final BeanInfo entityInfo, final BatchProjection.Handles handles) throws SQLException {
-        final T row = handles == null ? findOnlyOne(cond).orElseNull()
-                : N.firstOrNullIfEmpty(handles.load(this, entityInfo, () -> findOnlyOne(cond).toList()));
+        final T row = handles == null ? findOnlyOne(cond).orElseNull() : N.firstOrNullIfEmpty(handles.load(this, entityInfo, () -> findOnlyOne(cond).toList()));
         final CrudDao<T, ?, ?> crud = this instanceof final CrudDao<T, ?, ?> typed ? typed : null;
 
         if (row == null) {

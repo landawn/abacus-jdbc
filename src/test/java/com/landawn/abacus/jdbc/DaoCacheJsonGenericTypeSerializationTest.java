@@ -3062,7 +3062,7 @@ public class DaoCacheJsonGenericTypeSerializationTest extends TestBase {
             ds.setURL("jdbc:h2:mem:dao_cache_json_open_value_type");
 
             try (Connection conn = ds.getConnection();
-                    Statement st = conn.createStatement()) {
+                 Statement st = conn.createStatement()) {
                 st.execute("CREATE TABLE open_value_entity (id BIGINT PRIMARY KEY, tags VARCHAR(100))");
                 st.execute("INSERT INTO open_value_entity (id, tags) VALUES (7, '{\"1\": \"a\"}')");
 
@@ -3086,7 +3086,7 @@ public class DaoCacheJsonGenericTypeSerializationTest extends TestBase {
 
             // Keeps the in-memory database alive for the DAO's own connections.
             try (Connection conn = ds.getConnection();
-                    Statement st = conn.createStatement()) {
+                 Statement st = conn.createStatement()) {
                 st.execute("CREATE TABLE gen_entity (id BIGINT PRIMARY KEY, tags VARCHAR(100))");
                 st.execute("INSERT INTO gen_entity (id, tags) VALUES (7, '[1, 2]')");
 

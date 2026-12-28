@@ -1683,9 +1683,10 @@ class DataTransferCopyTest extends DataTransferUtilTestSupport {
         final List<String> events = new ArrayList<>();
         final PreparedStatement target = handleCopy(events, array);
 
-        assertEquals(1, DataTransferUtil.copyFrom(mockPreparedStatement)
-                .parameterSetter(DataTransferUtil.newResultSetParameterSetter(ResultSet::getObject))
-                .to(target));
+        assertEquals(1,
+                DataTransferUtil.copyFrom(mockPreparedStatement)
+                        .parameterSetter(DataTransferUtil.newResultSetParameterSetter(ResultSet::getObject))
+                        .to(target));
 
         assertEquals(List.of("execute"), events);
     }
