@@ -45,6 +45,10 @@ import com.landawn.abacus.util.u.Optional;
  * Keep mutable ID values stable throughout the call. All requested keys are checked before
  * loading the first batch of associations.</p>
  *
+ * <p>Joined reads transfer JDBC handles from built-in parent and child mappers when the result is delivered.
+ * If loading a join fails, handles in rows that could not be delivered are released. Custom mappers and
+ * type handlers remain responsible for the resources they supply.</p>
+ *
  * <p>When joins are requested, the helper bypasses result caches for the parent lookup and the
  * assembled result. This keeps the in-place changes isolated from a cached parent and lets the
  * next call see changes in the related tables. See {@link JdbcUtil#openDaoCacheScope()}.</p>

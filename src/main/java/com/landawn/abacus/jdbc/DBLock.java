@@ -28,10 +28,14 @@ import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.time.DateTimeException;
+import java.time.Instant;
+import java.time.zone.ZoneOffsetTransition;
 import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.RejectedExecutionException;
@@ -93,7 +97,9 @@ import com.landawn.abacus.util.Strings;
  * lock table's date/time columns ({@code TIMESTAMP}, {@code DATETIME2}, {@code DATETIME(3)}, or {@code DATETIME},
  * selected by database dialect) hold no time zone on most databases. Hosts using the same lock
  * table must keep their clocks synchronized and use the same default time zone; significant skew, or a
- * different zone, can make one host consider another host's actively refreshed lease expired.</p>
+ * different zone, can make one host consider another host's actively refreshed lease expired. When that zone's
+ * clock is set back (the end of daylight saving time), leases being refreshed stay valid, but an abandoned
+ * lease can take longer to become reclaimable, by up to the length of the repeated period.</p>
  *
  * <p>A failed refresh, whether it throws an exception or an {@link Error}, is logged (an {@code Error}
  * at ERROR level) and retried on the next cycle; the background task keeps running.
@@ -339,7 +345,7 @@ public final class DBLock implements AutoCloseable {
         final String removeDeadLockSQL = "DELETE FROM " + sqlTableName + " WHERE host_name = ? AND create_time < ? AND update_time < ?";
 
         final int removedDeadLocks = JdbcUtil.executeUpdate(conn, removeDeadLockSQL, boundHostName(IOUtil.getHostName()),
-                Dates.createTimestamp(ManagementFactory.getRuntimeMXBean().getStartTime()), Dates.createTimestamp(leaseTimeMillis.getAsLong() - MAX_IDLE_TIME));
+                Dates.createTimestamp(ManagementFactory.getRuntimeMXBean().getStartTime()), staleBefore(leaseTimeMillis.getAsLong()));
 
         JdbcUtil.logSafely(() -> logger.info("Initialized DBLock(tableName={}, removedDeadLocks={})", tableName, removedDeadLocks));
         return sqlTableName;
@@ -929,6 +935,41 @@ public final class DBLock implements AutoCloseable {
         return Dates.createTimestamp(liveTime >= MAX_EXPIRY_TIME_MILLIS - nowTime ? Math.max(nowTime, MAX_EXPIRY_TIME_MILLIS) : nowTime + liveTime);
     }
 
+    /** Returns the bound below which an {@code update_time} is stale. A live row was written within {@link #MAX_IDLE_TIME} before {@code now}. */
+    private static Timestamp staleBefore(final long now) {
+        // WHY beyond now: a live row can be refreshed between reading the clock and the DELETE, or by a host whose clock is
+        // slightly ahead. If daylight saving time ends in between, that row already holds a lower wall-clock time.
+        return reclaimBefore(now - MAX_IDLE_TIME, now + MAX_IDLE_TIME);
+    }
+
+    /**
+     * Returns the bound for reclaiming the rows whose time is before {@code threshold}, where a live row holds a time from
+     * {@code threshold} to {@code latest}.
+     *
+     * <p>WHY not simply {@code threshold}: the columns hold the wall clock of the JVM's time zone, which is set back when
+     * daylight saving time ends. A live row's time after that change is then a lower column value than an earlier
+     * {@code threshold}, so another caller could take over a lease that is being renewed. The returned time is the first pass
+     * of the wall-clock time the clock is set back to. No such column value is below it, and as an instant it is not after
+     * {@code threshold}, so it is also safe for a column or driver that stores instants. The price is that some abandoned
+     * rows are reclaimed later.</p>
+     */
+    private static Timestamp reclaimBefore(final long threshold, final long latest) {
+        ZoneOffsetTransition next = null;
+
+        try {
+            next = TimeZone.getDefault().toZoneId().getRules().nextTransition(Instant.ofEpochMilli(threshold));
+        } catch (final DateTimeException e) {
+            // The application installed a TimeZone of its own, whose ID java.time does not know. Locks must still work.
+        }
+
+        if (next == null || !next.isOverlap() || next.getInstant().toEpochMilli() > latest) {
+            return Dates.createTimestamp(threshold);
+        }
+
+        // The duration of an overlap is negative.
+        return Dates.createTimestamp(Math.min(threshold, next.getInstant().plus(next.getDuration()).toEpochMilli()));
+    }
+
     private boolean acquisitionCancelled() {
         return isClosed || Thread.currentThread().isInterrupted();
     }
@@ -1100,9 +1141,9 @@ public final class DBLock implements AutoCloseable {
         try {
             delete.setString(1, target);
             // Include rows that expired while borrowing the connection or preparing the DELETE.
-            final Timestamp now = Dates.createTimestamp(leaseTimeMillis.getAsLong());
-            delete.setTimestamp(2, now);
-            delete.setTimestamp(3, Dates.createTimestamp(now.getTime() - MAX_IDLE_TIME));
+            final long now = leaseTimeMillis.getAsLong();
+            delete.setTimestamp(2, reclaimBefore(now, Long.MAX_VALUE));
+            delete.setTimestamp(3, staleBefore(now));
             if (!acquisitionCancelled() && JdbcUtil.executeUpdateWithCount(delete, count -> {
                 if (count > 0) {
                     // Invalidate both stages atomically with registration. Otherwise the old owner

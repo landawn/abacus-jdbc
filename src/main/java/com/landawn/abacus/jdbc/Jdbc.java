@@ -667,9 +667,6 @@ public final class Jdbc {
     // count must drain the cursor and evaluate its filter without creating those rows.
     @FunctionalInterface
     interface SkippableResultExtractor<R> extends ListReader<R> {
-        default R read(final ResultSet rs, final boolean skip) throws SQLException {
-            return read(rs, skip, JdbcUtil.NOT_CANCELLED);
-        }
     }
 
     @FunctionalInterface
@@ -838,6 +835,16 @@ public final class Jdbc {
         return rs -> collectRows(rs, filter, mapper, limit);
     }
 
+    /**
+     * Reads the rows into a dataset typed by {@code targetClass} and hands it to {@code merger}, as
+     * {@code ResultExtractor.toMergedList} does. The handles that neither the merged entities in the result (a collection, a
+     * map or an optional of them) nor a failed merge deliver are released.
+     */
+    static <R> ResultExtractor<R> mergedResult(final Class<?> targetClass, final Map<String, String> prefixAndPropNameMap,
+            final Function<? super Dataset, ? extends R> merger) {
+        return (BeanResultExtractor<R>) rs -> ResultExtractor.mergeRows(rs, targetClass, prefixAndPropNameMap, merger, JdbcUtil.NOT_CANCELLED);
+    }
+
     // An eager DAO collection owns every mapped row until the whole read succeeds.
     // Use the destination directly. A cursor failure must not strand a partial set.
     static ResultExtractor<Collection<Object>> collectionCollector(final BiRowMapper<?> mapper, final Collection<Object> rows) {
@@ -911,7 +918,9 @@ public final class Jdbc {
         // mapper's actual handle identities, including partial rows, without walking beans or invoking user getters.
         final JdbcUtil.ResultCapture capture = JdbcUtil.ResultCapture.claimBeans();
         try (var projection = BatchProjection.captureHandles(rs, capture)) {
-            return collectMappedRows(rs, labels, filter, mapper, limit, rows, cancelled, projection);
+            final C collected = collectMappedRows(rs, labels, filter, mapper, limit, rows, cancelled, projection);
+            capture.releaseRejectedBeans();
+            return collected;
         } catch (final Throwable failure) { // NOSONAR - also undeclared driver and callback failures
             capture.beansFailed(failure);
             throw failure;
@@ -935,6 +944,8 @@ public final class Jdbc {
             cleanup.capture = capture;
         }
         final BatchProjection.ReadScope batchRead = element == ResultShape.OTHER ? BatchProjection.beginCollection(rs) : null;
+        // A set can decline an equal bean, whose handles then reach nobody. An ArrayList keeps every bean.
+        final boolean settlesBeans = projection != null && rows.getClass() != ArrayList.class;
         T pending = null;
         Throwable failure = null;
         try {
@@ -946,7 +957,11 @@ public final class Jdbc {
                     }
                     // A comparator or custom collection can reject an already mapped row.
                     pending = reader == null ? mapper.apply(rs, labels) : reader.read(rs, labels, cleanup);
-                    if (!rows.add(pending) && (multiColumn || element == ResultShape.COLUMN && JdbcUtil.isResultHandle(unwrapHolders(pending)))) {
+                    final boolean added = rows.add(pending);
+                    if (settlesBeans) {
+                        projection.settleBean(added);
+                    }
+                    if (!added && (multiColumn || element == ResultShape.COLUMN && JdbcUtil.isResultHandle(unwrapHolders(pending)))) {
                         if (cleanup == null) {
                             cleanup = new JdbcUtil.ResultCleanup(null);
                         }
@@ -1061,6 +1076,7 @@ public final class Jdbc {
      * @param value the parameter value, possibly {@code null}
      * @param type the declared {@link Type} for {@code value}
      * @return the unwrapped value and effective binding type
+     * @throws IllegalArgumentException if a {@code Holder} contains itself, directly or through other holders
      */
     @SuppressWarnings("unchecked")
     static UnwrappedParameter unwrapBuiltInHolder(final Object value, final Type<?> type) {
@@ -1126,7 +1142,7 @@ public final class Jdbc {
      * @param index the one-based parameter index
      * @param type the JDBC binding, or {@code null} to fall back to {@code statement.setObject}
      * @param value the parameter value, possibly {@code null}
-     * @throws IllegalArgumentException if a required conversion would overflow
+     * @throws IllegalArgumentException if a required conversion would overflow, or a {@code Holder} value contains itself
      * @throws SQLException if the driver rejects the value
      */
     @Internal
@@ -3155,10 +3171,10 @@ public final class Jdbc {
          * <p>This method assumes the {@code targetClass} has identifiable ID properties (e.g., annotated
          * with {@code @Id}). The ID selection is resolved when the returned extractor is applied, so an
          * {@code IllegalArgumentException} is raised then - not by this method - when no ID property can be
-         * inferred or an inferred ID column is missing from the result set. If merging fails, owned JDBC arrays,
-         * SQLXML and LOB handles are released. After a successful merge, an owned handle that no merged
-         * entity holds, such as one replaced because rows of the same entity hold different values for a
-         * property, is released as well. This includes handles inside {@link java.util.Optional}, Abacus
+         * inferred or an inferred ID column is missing from the result set. If merging fails, or the query cannot
+         * deliver the merged list, owned JDBC arrays, SQLXML and LOB handles are released. After a successful merge,
+         * an owned handle that no merged entity holds, such as one replaced because rows of the same entity hold
+         * different values for a property, is released as well. This includes handles inside {@link java.util.Optional}, Abacus
          * {@code Optional}, {@code Nullable} or {@code Holder}. Cleanup reads only mapped handle properties
          * and their parent paths. Free the owned handles the entities hold after use. Handles lent by custom
          * {@link com.landawn.abacus.type.Type} implementations remain with those types. This also applies to the
@@ -3183,42 +3199,72 @@ public final class Jdbc {
             N.checkArgNotNull(targetClass, cs.targetClass);
             N.checkArgument(Beans.isBeanClass(targetClass), "{} is not a valid entity class with getter/setter methods", targetClass);
 
-            return rs -> mergeRows(rs, targetClass, dataset -> dataset.toMergedEntities(targetClass));
+            return mergedList(targetClass, dataset -> dataset.toMergedEntities(targetClass));
         }
 
-        // The intermediate dataset never leaves this extractor. If merging fails (for example, no id column),
-        // free its owned JDBC arrays, SQLXML and typed LOB handles. A custom Type may lend a handle.
-        private static <T> List<T> mergeRows(final ResultSet rs, final Class<? extends T> targetClass, final Function<Dataset, List<T>> merger)
-                throws SQLException {
-            final Dataset dataset = JdbcUtil.extractData(rs, 0, Integer.MAX_VALUE, RowExtractor.forType(targetClass), false);
+        // For a query this is one more list of beans: it keeps the handles in the entities until it has closed, and counting
+        // the results of a stream only reads the rows.
+        private static <T> ResultExtractor<List<T>> mergedList(final Class<? extends T> targetClass, final Function<Dataset, List<T>> merger) {
+            return (SkippableResultExtractor<List<T>>) (rs, skip, cancelled) -> skip ? drainRows(rs, List.of(), BiRowFilter.ALWAYS_TRUE, cancelled)
+                    : mergeRows(rs, targetClass, null, merger, cancelled);
+        }
 
-            final List<T> merged;
+        private static <R> R mergeRows(final ResultSet rs, final Class<?> targetClass, final Map<String, String> prefixes,
+                final Function<? super Dataset, ? extends R> merger, final BooleanSupplier cancelled) throws SQLException {
+            N.checkArgNotNull(rs, cs.rs);
+            final JdbcUtil.ResultCapture capture = JdbcUtil.ResultCapture.claimBeans();
             try {
-                merged = merger.apply(dataset);
-            } catch (final Throwable failure) { // NOSONAR - also release on undeclared failures, then rethrow precisely
-                releaseMergeHandles(dataset, new JdbcUtil.ResultCleanup(failure), failure);
-                throw failure;
+                final Dataset dataset;
+                // A failed read frees its rows here. Leave a handle that an earlier result of the same query also holds to the query.
+                try (var earlier = capture.protectCaptured()) {
+                    dataset = JdbcUtil.extractResultSetToDataset(rs, 0, Integer.MAX_VALUE, RowFilter.ALWAYS_TRUE,
+                            RowExtractor.forType(targetClass, prefixes), false, cancelled, null);
+                }
+                Map<Object, Boolean> displaced = null;
+                try {
+                    final R merged = merger.apply(dataset);
+                    displaced = displacedHandles(dataset, targetClass, prefixes, merged);
+                    if (displaced != null) {
+                        displaced.keySet().removeIf(capture::holds);
+                        releaseDisplacedHandles(dataset, displaced);
+                        captureHandles(capture, dataset, displaced);
+                    }
+                    return merged;
+                } catch (final Throwable failure) { // NOSONAR - also release on undeclared failures, then rethrow precisely
+                    // The intermediate dataset never leaves this extractor. Report its handles instead of freeing them here:
+                    // another result of the same query can hold one of them.
+                    captureHandles(capture, dataset, displaced);
+                    capture.beansFailed(failure);
+                    throw failure;
+                }
+            } finally {
+                capture.beansCollected();
             }
-
-            releaseUnmergedHandles(dataset, targetClass, merged);
-            return merged;
         }
 
-        private static void releaseMergeHandles(final Dataset dataset, final JdbcUtil.ResultCleanup cleanup, final Throwable failure) {
-            // Protect any borrowed custom-Type handles recorded on the dataset before releasing cells.
-            cleanup.protectResult(dataset, ResultShape.CELLS);
+        // Reports the handles of the dataset. The query must never free one that a custom Type has lent, that the caller has
+        // bound or received before, or that has been released already: a driver can return any of them again for a later page or result.
+        private static void captureHandles(final JdbcUtil.ResultCapture capture, final Dataset dataset, final Map<Object, Boolean> released) {
+            final Collection<Object> lent = JdbcUtil.borrowedHandles(dataset, ResultShape.CELLS);
             for (int i = 0, count = dataset.columnCount(); i < count; i++) {
                 for (final Object cell : dataset.getColumn(i)) {
-                    cleanup.releaseHandle(unwrapHolders(cell));
+                    final Object handle = unwrapHolders(cell);
+                    if (JdbcUtil.isResultHandle(handle)) {
+                        final boolean freed = released != null && released.containsKey(handle);
+                        final boolean kept = JdbcUtil.isProtectedHandle(handle);
+                        if (!freed || !kept) { // A displaced handle that stays with its owner is not part of the result.
+                            capture.beanHandle(handle, !freed && !kept && (lent == null || !lent.contains(handle)), null);
+                        }
+                    }
                 }
             }
-            cleanup.rethrowIfChanged(failure);
         }
 
-        // Repeated ids can leave a handle in the dataset only. Resolve the paths of columns that
-        // actually supplied handles once per merge. Walking every bean property also invoked unrelated
-        // computed getters, whose failures prevented the release of all displaced handles.
-        private static void releaseUnmergedHandles(final Dataset dataset, final Class<?> targetClass, final List<?> merged) {
+        // Repeated ids can leave a handle in the dataset only. Returns those handles, or null if the dataset holds no handle at
+        // all. Resolve the paths of columns that actually supplied handles once per merge. Walking every bean property also
+        // invoked unrelated computed getters, whose failures prevented the release of all displaced handles.
+        private static Map<Object, Boolean> displacedHandles(final Dataset dataset, final Class<?> targetClass, final Map<String, String> prefixes,
+                final Object merged) {
             IdentityHashMap<Object, Boolean> unmerged = null;
             final List<String> labels = dataset.columnNames();
             Map<Class<?>, Set<PropInfo>> paths = null;
@@ -3232,43 +3278,39 @@ public final class Jdbc {
                             paths = new IdentityHashMap<>();
                         }
                         if (!mapped) {
-                            addHandlePath(paths, targetClass, labels.get(i), 0, labels);
+                            addHandlePath(paths, targetClass, prefixes, labels.get(i), 0, labels);
                             mapped = true;
                         }
                         unmerged.put(value, Boolean.TRUE);
                     }
                 }
             }
-            if (unmerged == null) {
-                return;
+            if (unmerged != null) {
+                try {
+                    removeRetainedHandles(merged, paths, unmerged, new IdentityHashMap<>());
+                } catch (final RuntimeException unreadable) { // NOSONAR - a mapped handle property itself is unreadable
+                    // Without a complete walk we cannot safely free a handle the returned entities may still use.
+                    unmerged.clear();
+                }
             }
+            return unmerged;
+        }
 
-            try {
-                removeRetainedHandles(merged, paths, unmerged, new IdentityHashMap<>());
-            } catch (final RuntimeException unreadable) { // NOSONAR - a mapped handle property itself is unreadable
-                // Without a complete walk we cannot safely free a handle the returned entities may still use.
-                return;
-            }
-
+        private static void releaseDisplacedHandles(final Dataset dataset, final Map<Object, Boolean> displaced) {
             final JdbcUtil.ResultCleanup cleanup = new JdbcUtil.ResultCleanup(null);
             // Protect any borrowed custom-Type handles recorded on the dataset before freeing displaced handles.
             cleanup.protectResult(dataset, ResultShape.CELLS);
-            for (final Object handle : unmerged.keySet()) {
+            for (final Object handle : displaced.keySet()) {
                 cleanup.releaseHandle(handle);
             }
-            try {
-                cleanup.rethrowIfChanged(null);
-            } catch (final Throwable failure) { // NOSONAR - failed cleanup prevents delivery of the merged handles too
-                // Reuse the same cleanup so each identity is freed at most once, even across holders.
-                releaseMergeHandles(dataset, cleanup, failure);
-                throw failure;
-            }
+            cleanup.rethrowIfChanged(null);
         }
 
         // Follow the dataset's direct properties and nested join aliases, including table prefixes
-        // and singular labels for plural collections. A nested alias is relative to its parent.
-        private static void addHandlePath(final Map<Class<?>, Set<PropInfo>> paths, final java.lang.reflect.Type type, final String column, final int start,
-                final List<String> labels) {
+        // and singular labels for plural collections. A nested alias is relative to its parent. As in the merge, a configured
+        // prefix applies at each level and wins over a property of that name.
+        private static void addHandlePath(final Map<Class<?>, Set<PropInfo>> paths, final java.lang.reflect.Type type, final Map<String, String> prefixes,
+                final String column, final int start, final List<String> labels) {
             final BeanInfo info = ParserUtil.getBeanInfo(type);
             final String label = column.substring(start);
             PropInfo prop = info.getPropInfo(label);
@@ -3276,7 +3318,11 @@ public final class Jdbc {
             final boolean nested = prop == null && dot > 0 && dot < label.length() - 1;
             if (nested) {
                 final String prefix = label.substring(0, dot);
-                prop = info.getPropInfo(prefix);
+                final String configured = prefixes == null ? null : prefixes.get(prefix);
+                prop = configured == null ? null : info.getPropInfo(configured);
+                if (prop == null) {
+                    prop = info.getPropInfo(prefix);
+                }
                 if (prop == null) {
                     prop = findUniqueTablePrefixProp(info, prefix); // the merge has already rejected an ambiguous prefix
                 }
@@ -3297,7 +3343,7 @@ public final class Jdbc {
                 // Preserve generic type arguments (e.g. Box<Attachment>) so nested properties do not erase to Object.
                 final Type<?> childType = prop.type.isCollection() ? prop.type.elementType() : prop.type;
                 if (childType != null && childType.isBean()) {
-                    addHandlePath(paths, childType.reflectType(), column, start + dot + 1, labels);
+                    addHandlePath(paths, childType.reflectType(), prefixes, column, start + dot + 1, labels);
                 }
             }
         }
@@ -3364,7 +3410,7 @@ public final class Jdbc {
             N.checkArgument(Beans.isBeanClass(targetClass), "{} is not a valid entity class with getter/setter methods", targetClass);
             N.checkArgNotEmpty(idPropNameForMerge, cs.idPropNameForMerge);
 
-            return rs -> mergeRows(rs, targetClass, dataset -> dataset.toMergedEntities(idPropNameForMerge, targetClass));
+            return mergedList(targetClass, dataset -> dataset.toMergedEntities(idPropNameForMerge, targetClass));
         }
 
         /**
@@ -3405,7 +3451,7 @@ public final class Jdbc {
                 configuredIdPropNamesForMerge.add(propName);
             }
 
-            return rs -> mergeRows(rs, targetClass, dataset -> dataset.toMergedEntities(configuredIdPropNamesForMerge, dataset.columnNames(), targetClass));
+            return mergedList(targetClass, dataset -> dataset.toMergedEntities(configuredIdPropNamesForMerge, dataset.columnNames(), targetClass));
         }
 
         /**
@@ -4271,6 +4317,9 @@ public final class Jdbc {
          * Combines two {@code RowMapper} instances into a single mapper that returns a {@code Tuple2}
          * containing the results of both. Both mappers are applied to the same row of the {@code ResultSet}.
          *
+         * <p>Like {@link #andThen(Throwables.Function)}, the combined mapper does not keep the JDBC handle ownership of its
+         * mappers: a handle one of them returned is not released if a later one throws or the query fails before it delivers the row.</p>
+         *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * RowMapper<Integer> idMapper = rs -> rs.getInt("id");
@@ -4297,6 +4346,9 @@ public final class Jdbc {
         /**
          * Combines three {@code RowMapper} instances into a single mapper that returns a {@code Tuple3}
          * containing the results of all three. All mappers are applied to the same row of the {@code ResultSet}.
+         *
+         * <p>Like {@link #andThen(Throwables.Function)}, the combined mapper does not keep the JDBC handle ownership of its
+         * mappers: a handle one of them returned is not released if a later one throws or the query fails before it delivers the row.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -5481,6 +5533,9 @@ public final class Jdbc {
          * Combines two {@code BiRowMapper} instances into a single mapper that returns a {@code Tuple2}
          * containing the results of both. Both mappers are applied to the same row.
          *
+         * <p>Like {@link #andThen(Throwables.Function)}, the combined mapper does not keep the JDBC handle ownership of its
+         * mappers: a handle one of them returned is not released if a later one throws or the query fails before it delivers the row.</p>
+         *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * BiRowMapper<Integer> idMapper = (rs, cols) -> rs.getInt("id");
@@ -5507,6 +5562,9 @@ public final class Jdbc {
         /**
          * Combines three {@code BiRowMapper} instances into a single mapper that returns a {@code Tuple3}
          * containing the results of all three. All mappers are applied to the same row.
+         *
+         * <p>Like {@link #andThen(Throwables.Function)}, the combined mapper does not keep the JDBC handle ownership of its
+         * mappers: a handle one of them returned is not released if a later one throws or the query fails before it delivers the row.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -5555,7 +5613,8 @@ public final class Jdbc {
          *       collection or array. Close a LOB reader or stream stored in a bean: that also releases its owned locator.
          *       The mapper releases the handles of a bean it cannot complete. An eager query also releases those of beans it
          *       cannot return. Reusing the same mapper for direct calls and queries preserves handles from earlier
-         *       successful reads when the driver returns those same objects again.</li>
+         *       successful reads when the driver returns those same objects again. If several columns map to one property, the
+         *       last one wins, and the earlier ones are not read if the property can hold a handle or a stream.</li>
          *   <li>A handle converted to a materialized property value, such as a number, text, {@code byte[]} or the elements of a
          *       JDBC array, is released by the mapper, also when the conversion fails.</li>
          *   <li>Custom getters keep ownership of the handles they return unless marked with
@@ -6232,14 +6291,33 @@ public final class Jdbc {
                         props[i] = nested;
                     }
 
-                    if (delivered == null && BatchProjection.readsHandles(props)) {
-                        delivered = new WeakIdentityConcurrentMap<>();
+                    if (BatchProjection.readsHandles(props)) {
+                        skipDisplacedHandles(props, paths);
+                        if (delivered == null) {
+                            delivered = new WeakIdentityConcurrentMap<>();
+                        }
                     }
                     properties = props;
                     nestedPaths = paths;
                     layout.bind(rs, columnLabelList, original);
                 }
             };
+        }
+
+        // The last column of a property wins. A handle or stream read from an earlier one would be reachable from nowhere once
+        // the setter ran again (two joined tables with an equally named BLOB column), so do not read that column at all.
+        private static void skipDisplacedHandles(final PropInfo[] properties, final String[] paths) {
+            for (int i = 0; i < properties.length - 1; i++) {
+                if (properties[i] != null && BatchProjection.holdsHandle(properties[i])) {
+                    for (int j = i + 1; j < properties.length; j++) {
+                        // A self-join can use the same PropInfo below different paths.
+                        if (properties[j] == properties[i] && (paths == null || Objects.equals(paths[i], paths[j]))) {
+                            properties[i] = null;
+                            break;
+                        }
+                    }
+                }
+            }
         }
 
         // Note: a toMap(Predicate<Object> entryFilter) overload was intentionally not provided here because
@@ -7466,8 +7544,11 @@ public final class Jdbc {
                                     localPropInfos[index++] = property;
                                 }
 
-                                if (delivered == null && BatchProjection.readsHandles(localPropInfos)) {
-                                    delivered = new WeakIdentityConcurrentMap<>();
+                                if (BatchProjection.readsHandles(localPropInfos)) {
+                                    skipDisplacedHandles(localPropInfos, null);
+                                    if (delivered == null) {
+                                        delivered = new WeakIdentityConcurrentMap<>();
+                                    }
                                 }
                                 propInfos = localPropInfos;
                                 rsColumnGetters = columnGetters;
@@ -8726,7 +8807,8 @@ public final class Jdbc {
          * @throws IllegalArgumentException if {@code getter} is {@code null}
          */
         static <V> ColumnGetter<V> owned(final ColumnGetter<V> getter) throws IllegalArgumentException {
-            N.checkArgNotNull(getter, "getter");
+            N.checkArgNotNull(getter, cs.getter);
+
             return getter instanceof OwnedColumnGetter ? getter : (OwnedColumnGetter<V>) getter::get;
         }
 
@@ -10012,6 +10094,9 @@ public final class Jdbc {
          * process-wide registry. An explicitly registered handler takes precedence, including when
          * registration races with the Spring lookup.</p>
          *
+         * <p>A failed Spring lookup counts as "not found". If it failed for any other reason than a missing bean, such as a
+         * bean that cannot be created, a warning with the cause is logged.</p>
+         *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * HandlerFactory.register("myHandler", new MyHandler());
@@ -10028,11 +10113,17 @@ public final class Jdbc {
         public static Handler<?> get(final String qualifier) throws IllegalArgumentException { //NOSONAR
             N.checkArgNotEmpty(qualifier, cs.qualifier);
 
+            return get(qualifier, null);
+        }
+
+        private static Handler<?> get(final String qualifier, final Throwable typeLookupFailure) {
             Handler<?> result = handlerPool.get(qualifier);
 
             if (result != null || springAppContext == null || !((SpringApplicationContext) springAppContext).hasApplicationContext()) {
                 return result;
             }
+
+            Throwable failure = typeLookupFailure;
 
             try {
                 final Object bean = ((SpringApplicationContext) springAppContext).getBean(qualifier);
@@ -10045,12 +10136,25 @@ public final class Jdbc {
             } catch (final Exception | LinkageError e) {
                 JdbcFailures.restoreInterruptIfInterrupted(e);
                 // Spring lookup is optional; the registry is rechecked below in case registration raced with it.
+                if (failure == null && !SpringApplicationContext.isNoSuchBean(e)) {
+                    failure = e;
+                }
             }
 
             // A registration may have won while Spring lookup was in progress, including while a
             // failing lookup was unwinding through the catch block.
             final Handler<?> registeredHandler = handlerPool.get(qualifier);
-            return registeredHandler == null ? result : registeredHandler;
+            if (registeredHandler != null) {
+                return registeredHandler;
+            }
+
+            if (result == null && failure != null) {
+                // The caller now treats the handler as absent. getOrCreate(Class) even registers an instance that Spring
+                // has not injected, so do not hide that a bean definition exists but cannot be used.
+                final Throwable cause = failure;
+                JdbcUtil.logSafely(() -> JdbcUtil.logger.warn(cause, "Failed to look up handler {} in the Spring application context", qualifier));
+            }
+            return result;
         }
 
         /**
@@ -10061,6 +10165,10 @@ public final class Jdbc {
          * <p>Spring-resolved handlers retain their Spring scope and lifecycle and are not stored in the
          * process-wide registry. An explicitly registered handler takes precedence, including when
          * registration races with the Spring lookup.</p>
+         *
+         * <p>A failed lookup by type falls back to the bean named like the class. If neither supplies a handler and a lookup failed
+         * for any other reason than a missing bean, such as several beans of the type or a bean that cannot be created, a
+         * warning with the cause is logged and the handler counts as "not found".</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -10086,16 +10194,19 @@ public final class Jdbc {
                 return result;
             }
 
+            Throwable failure = null;
+
             try {
                 result = ((SpringApplicationContext) springAppContext).getBean(handlerClass);
             } catch (final Exception | LinkageError e) {
                 JdbcFailures.restoreInterruptIfInterrupted(e);
-                // Fall back to lookup by qualifier.
+                // Fall back to lookup by qualifier, which reports this failure if it finds no handler either.
+                failure = SpringApplicationContext.isNoSuchBean(e) ? null : e;
             }
 
             if (result == null) {
                 // Rechecks the registry before and after looking for a bean of that name.
-                return get(qualifier);
+                return get(qualifier, failure);
             }
 
             // Recheck after Spring lookup for the same race covered by get(String).
@@ -10109,6 +10220,9 @@ public final class Jdbc {
          *
          * <p>Spring-resolved handlers retain their configured scope; in particular, a prototype bean can
          * produce a distinct handler on each call without adding it to the registry.</p>
+         *
+         * <p>If Spring has a bean definition for the handler but cannot supply the bean, {@link #get(Class)} logs a warning, and
+         * the new instance created here has none of its injected dependencies.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code

@@ -753,7 +753,8 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
      * on the calling thread. Later edits to the entities do not affect the comparison. A row without such an ID
      * (an omitted ID column, a cyclic ID container or a replacement object) is kept in every matching batch.
      * These batch queries, and nested reads on this DAO or of the same entity class, bypass the result caches. The
-     * completed {@code batchGet} result can still be cached unless the mapper read JDBC handles or LOB streams.</p>
+     * completed {@code batchGet} result can still be cached unless a returned entity holds a JDBC handle, an
+     * {@code InputStream} or a {@code Reader}.</p>
      *
      * <p>The caller must release the JDBC handles and close the LOB streams held by the returned entities. The ones
      * the mapper opened for a discarded duplicate are released unless a returned entity shares them. A custom
@@ -1393,18 +1394,7 @@ sealed interface CrudReadOps<T, ID, TD extends DaoBase<T, TD>> extends ReadOps<T
         final Condition cond = refreshBatchCondition(batch, idPropNameList, entityInfo);
         // Pass a fresh copy per query so a list override or handler cannot mutate selectPropNames or canonicalPropNames.
         final List<String> querySelection = new ArrayList<>(selectPropNames);
-        final BatchProjection projection = trackHandles ? new BatchProjection(this, entityInfo, new PropInfo[0], handles) : null;
-        final List<T> rows;
-        try (projection) {
-            rows = list(querySelection, cond);
-        } catch (final Throwable failure) { // NOSONAR - include direct mapper calls in the failed batch
-            if (projection != null) {
-                projection.captureFailure();
-            }
-            throw failure;
-        }
-
-        handles.capture(projection, rows);
+        final List<T> rows = trackHandles ? handles.load(this, entityInfo, () -> list(querySelection, cond)) : list(querySelection, cond);
 
         if (rows.size() > batch.size()) {
             throw new DuplicateResultException("More records returned (" + rows.size() + ") than distinct IDs (" + batch.size() + ")");

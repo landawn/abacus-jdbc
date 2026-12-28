@@ -2424,7 +2424,7 @@ class AbstractQueryStreamTest extends AbstractQueryTestSupport {
         try (PreparedQuery pq = new PreparedQuery(stmt);
              Stream<Integer> stream = pq.stream(mapper);
              var jdbc = mockStatic(JdbcUtil.class, CALLS_REAL_METHODS)) {
-            jdbc.when(() -> JdbcUtil.iterate(cursor, mapper, null)).thenThrow(setup);
+            jdbc.when(() -> JdbcUtil.iterate(cursor, mapper)).thenThrow(setup);
             final Iterator<Integer> rows = Stream.iteratorWithoutCloseWarning(stream);
             final Throwable expected = fatalClose ? cleanup : setup;
             assertSame(expected, assertThrows(expected.getClass(), rows::hasNext));

@@ -4024,6 +4024,37 @@ class SpringTransactionParticipationTest extends TestBase {
         assertNotNull(afterMark.getId());
     }
 
+    // The same if A runs without synchronization: nothing of B may be undone with A's savepoint.
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void anUnsynchronizedOwnersSavepointCreatedInsideAnotherManagersTransactionLeavesTheInnerIdsAlone(final boolean unreportedBefore) {
+        final Item earlier = item(null, "earlier");
+        final Item kept = item(null, "kept");
+        final Item undone = item(null, "undone");
+
+        unsynchronizedTemplate().executeWithoutResult(a -> {
+            if (unreportedBefore) {
+                a.createSavepoint();
+            }
+            new TransactionTemplate(SpringTestTransactions.manager(dataSourceB)).executeWithoutResult(b -> {
+                assertNotNull(assertDoesNotThrow(() -> itemDaoB.insert(earlier)));
+                final Object ownersMark = a.createSavepoint();
+                assertNotNull(assertDoesNotThrow(() -> itemDaoB.insert(kept)));
+                a.rollbackToSavepoint(ownersMark);
+                assertNotNull(kept.getId(), "B's row stays");
+
+                final Object innerMark = b.createSavepoint();
+                assertNotNull(assertDoesNotThrow(() -> itemDaoB.insert(undone)));
+                b.rollbackToSavepoint(innerMark);
+                assertNull(undone.getId(), "its row is gone");
+            });
+        });
+
+        assertEquals(2, countItems(keeperB));
+        assertNotNull(earlier.getId());
+        assertNotNull(kept.getId());
+    }
+
     // The inner transaction's own savepoint is still its own when the enclosing owner has created savepoints as well. One
     // created in a scope whose synchronization list is empty is not reported to this library.
     @ParameterizedTest

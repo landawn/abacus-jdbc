@@ -349,7 +349,7 @@ public final class DaoUtil {
     public static <T, E extends Throwable> T withJoinDeleteObserver(final DaoBase<?, ?> dao,
             final Throwables.TriConsumer<Collection<String>, Integer, DataSource, SQLException> observer, final Throwables.Supplier<T, E> operation) throws E {
         N.checkArgNotNull(dao, cs.dao);
-        N.checkArgNotNull(observer, "observer");
+        N.checkArgNotNull(observer, cs.observer);
         N.checkArgNotNull(operation, cs.operation);
 
         final JoinDeleteObserver previous = JOIN_DELETE_OBSERVER.get();
@@ -1872,7 +1872,7 @@ public final class DaoUtil {
      * @throws IllegalArgumentException if an element is {@code null}, empty or blank
      */
     public static void checkJoinSelectPropNames(final Collection<String> joinSelectPropNames) throws IllegalArgumentException {
-        checkSelectPropNames(joinSelectPropNames, "joinSelectPropNames");
+        checkSelectPropNames(joinSelectPropNames, cs.joinSelectPropNames);
     }
 
     // Validate the same projection used to add required join keys and fetch the parent. In
@@ -2504,31 +2504,10 @@ public final class DaoUtil {
      * @throws IllegalArgumentException if {@code sourceSelectPropNames} is not empty and the join metadata it needs is invalid or
      *                                  {@code joinEntityClass} is {@code null}
      */
-    @SuppressWarnings("deprecation")
     static Collection<String> includeSourceJoinPropNames(final JoinEntityBase<?, ?> dao, final Collection<String> sourceSelectPropNames,
             final Class<?> joinEntityClass) throws NullPointerException, IllegalArgumentException {
-        if (N.isEmpty(sourceSelectPropNames)) {
-            return sourceSelectPropNames;
-        }
-
-        final Class<?> targetDaoInterface = dao.targetDaoInterface();
-        final Class<?> targetEntityClass = dao.targetEntityClass();
-        final String targetTableName = dao.targetTableName();
-        final List<String> joinPropNames = JoinInfo.getJoinEntityPropNamesByType(targetDaoInterface, targetEntityClass, targetTableName, joinEntityClass);
-
-        if (joinPropNames.isEmpty()) {
-            return sourceSelectPropNames;
-        }
-
-        final Map<String, JoinInfo> entityJoinInfo = getEntityJoinInfo(targetDaoInterface, targetEntityClass, targetTableName);
-        final BeanInfo sourceBeanInfo = targetEntityClass != null && Beans.isBeanClass(targetEntityClass) ? ParserUtil.getBeanInfo(targetEntityClass) : null;
-        List<String> result = null;
-
-        for (final String joinPropName : joinPropNames) {
-            result = appendMissingSourceJoinPropNames(sourceSelectPropNames, result, entityJoinInfo.get(joinPropName), sourceBeanInfo);
-        }
-
-        return result == null ? sourceSelectPropNames : result;
+        // Not List.of: a null class is reported by the metadata lookup, and only when there is a selection to extend.
+        return includeSourceJoinPropNames(dao, sourceSelectPropNames, Collections.singletonList(joinEntityClass));
     }
 
     /**

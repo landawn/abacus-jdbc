@@ -312,7 +312,7 @@ class ResultSetProxyTest extends ResultSetProxyTestSupport {
 
         assertSame(failure, assertThrows(SQLException.class, wrapped::close));
         assertNotSame(callback, callbackField.get(wrapped));
-        for (final String name : new String[] { "columnGetters", "columnGettersByLabel", "metaData" }) {
+        for (final String name : new String[] { "columnIndexesByLabel", "declaredTimestampColumns", "metaData" }) {
             final Field field = ResultSetProxy.class.getDeclaredField(name);
             field.setAccessible(true);
             assertNull(field.get(wrapped));
@@ -462,11 +462,9 @@ class ResultSetProxyTest extends ResultSetProxyTestSupport {
     // -------------------------------------------------------------------------
 
     @Test
-    void sharesCachedColumnGetterBetweenIndexAndLabelAccess() throws SQLException {
+    void indexAndLabelReadsWithoutDatesDoNotNeedMetadata() throws SQLException {
         final ResultSet raw = mock(ResultSet.class);
-        final ResultSetMetaData meta = mock(ResultSetMetaData.class);
-        when(raw.getMetaData()).thenReturn(meta);
-        when(meta.getColumnCount()).thenReturn(1);
+        when(raw.getMetaData()).thenThrow(new SQLException("metadata unavailable"));
         when(raw.findColumn("col")).thenReturn(1);
         when(raw.getObject(1)).thenReturn("row1", "row2");
 
@@ -474,7 +472,7 @@ class ResultSetProxyTest extends ResultSetProxyTestSupport {
         assertEquals("row1", wrapped.getObject(1));
         assertEquals("row2", wrapped.getObject("col"));
 
-        verify(raw, times(1)).getMetaData();
+        verify(raw, never()).getMetaData();
         verify(raw, times(1)).findColumn("col");
     }
 
@@ -493,7 +491,7 @@ class ResultSetProxyTest extends ResultSetProxyTestSupport {
 
         final ResultSetProxy wrapped = ResultSetProxy.wrap(raw);
         assertNull(wrapped.getObject(1));
-        verify(raw, times(1)).getMetaData();
+        verify(raw, never()).getMetaData();
 
         assertSame(ts1, wrapped.getObject("col"));
         verify(raw, times(1)).getMetaData();
@@ -543,8 +541,7 @@ class ResultSetProxyTest extends ResultSetProxyTestSupport {
         verify(raw, times(2)).getMetaData();
         assertNull(metaDataField.get(wrapped), "post-close getMetaData() must not re-cache metaData");
 
-        // One snapshot serves the column count and temporal conversion within the same read.
-        // A later read must still ask the driver again because this wrapper has been closed.
+        // Each later read of a date must ask the driver again because this wrapper has been closed.
         assertSame(ts1, wrapped.getObject(1));
         verify(raw, times(3)).getMetaData();
         assertSame(ts2, wrapped.getObject(2));
@@ -583,15 +580,15 @@ class ResultSetProxyTest extends ResultSetProxyTestSupport {
 
         final ResultSet raw = mock(ResultSet.class);
         final ResultSetMetaData meta = mock(ResultSetMetaData.class);
+        final Date date = Date.valueOf("2026-10-11");
         when(raw.getMetaData()).thenReturn(meta);
-        when(meta.getColumnCount()).thenReturn(1);
-        when(raw.getObject(1)).thenReturn("val");
+        when(raw.getObject(1)).thenReturn(date);
         when(raw.next()).thenReturn(false);
 
         final ResultSetProxy wrapped = useCloseHandler ? ResultSetProxy.wrap(raw, false, () -> {
         }) : ResultSetProxy.wrap(raw, true);
 
-        assertEquals("val", wrapped.getObject(1));
+        assertSame(date, wrapped.getObject(1));
         assertNotNull(metaDataField.get(wrapped));
 
         wrapped.close();
@@ -601,7 +598,7 @@ class ResultSetProxyTest extends ResultSetProxyTestSupport {
         assertSame(meta, wrapped.getMetaData());
         assertNull(metaDataField.get(wrapped), "post-close getMetaData() must not re-cache on wrapper");
 
-        assertEquals("val", wrapped.getObject(1));
+        assertSame(date, wrapped.getObject(1));
         assertNull(metaDataField.get(wrapped), "post-close getObject(1) must not re-cache on wrapper");
         verify(raw, times(3)).getMetaData();
     }
@@ -789,7 +786,7 @@ class ResultSetProxyTest extends ResultSetProxyTestSupport {
         assertEquals("text", wrapped.getObject(1));
         assertNull(wrapped.getObject(1));
         assertSame(date, wrapped.getObject(2));
-        // No getter strategy is cached without a column count: every read goes to the delegate.
+        // Every read goes to the delegate.
         assertSame(date, wrapped.getObject(2));
         verify(raw, times(2)).getObject(1);
         verify(raw, times(2)).getObject(2);
@@ -883,22 +880,6 @@ class ResultSetProxyTest extends ResultSetProxyTestSupport {
     }
 
     @Test
-    void getObjectByIndexUsesMetadataOnceTheDriverReportsIt() throws SQLException {
-        final ResultSet raw = mock(ResultSet.class);
-        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
-        when(raw.getMetaData()).thenReturn(null, metadata);
-        when(metadata.getColumnCount()).thenReturn(1);
-        when(raw.getObject(1)).thenReturn("a", "b", "c");
-
-        final ResultSet wrapped = ResultSetProxy.wrap(raw);
-
-        assertEquals("a", wrapped.getObject(1));
-        assertEquals("b", wrapped.getObject(1));
-        assertEquals("c", wrapped.getObject(1));
-        verify(metadata).getColumnCount();
-    }
-
-    @Test
     void getObject_oracleDateAfterTextWithoutMetadata_preservesTimeByLabel() throws SQLException {
         final Timestamp timestamp = Timestamp.valueOf("2026-10-15 08:09:10");
         final ResultSet raw = mock(ResultSet.class);
@@ -943,7 +924,7 @@ class ResultSetProxyTest extends ResultSetProxyTestSupport {
         assertSame(zoned, byIndex.getObject(2));
         assertSame(zoned, byIndex.getObject(3));
         assertSame(date, byIndex.getObject(4));
-        // Later rows are converted again: no getter is cached without metadata.
+        // Later rows are converted again.
         assertEquals(timestamp, byIndex.getObject(1));
         assertEquals(timestamp, byLabel.getObject("ts"));
     }
@@ -989,11 +970,14 @@ class ResultSetProxyTest extends ResultSetProxyTestSupport {
         assertSame(date, wrapped.getObject(1));
         assertSame(date, wrapped.getObject(1));
         assertSame(timestamp, wrapped.getObject(1));
+        // The declared type is known from now on.
+        assertSame(timestamp, wrapped.getObject(1));
         verify(raw, times(3)).getMetaData();
+        verify(metadata).getColumnClassName(1);
     }
 
     private static void assertCachesReleased(final ResultSetProxy target) throws ReflectiveOperationException {
-        for (final String name : new String[] { "columnGetters", "columnGettersByLabel", "resolvedColumns", "metaData" }) {
+        for (final String name : new String[] { "columnIndexesByLabel", "declaredTimestampColumns", "metaData" }) {
             final Field field = ResultSetProxy.class.getDeclaredField(name);
             field.setAccessible(true);
             assertNull(field.get(target), name);

@@ -179,7 +179,8 @@ class JdbcUtilIdentifierMetadataIntegrationTest extends TestBase {
                 Connection sourceDialect = dialect(source, "Spark SQL", "`", sourceSql);
                 Connection targetDialect = dialect(target, "OtherDB", "\"", targetSql);
                 assertEquals(1, DataTransferUtil.copy(sourceDialect, targetDialect, "t", "t"));
-                assertOnlySourceFetchConfigurationReadsProductMetadata(sourceDialect, targetDialect);
+                // A target that reports lower-case storage can be MySQL, whose setting covers table names only.
+                assertOnlySourceFetchConfigurationReadsProductMetadata(sourceDialect, targetDialect, 1);
                 assertTrue(sourceSql.stream().anyMatch(sql -> sql.startsWith("SELECT ID, NOTE, EXTRA_NOTE")), sourceSql.toString());
                 assertTrue(targetSql.stream().anyMatch(sql -> sql.startsWith("INSERT INTO t(id, note, extra_note)")), targetSql.toString());
                 try (ResultSet rs = dst.executeQuery("select id, note, extra_note from t")) {
@@ -210,7 +211,7 @@ class JdbcUtilIdentifierMetadataIntegrationTest extends TestBase {
                 doThrow(new AssertionError("Quote metadata must not be read when quoting is disabled")).when(sourceMetadata).getIdentifierQuoteString();
 
                 assertEquals(1, DataTransferUtil.copy(sourceDialect, targetDialect, "t", "t", List.of("id", "note")));
-                assertOnlySourceFetchConfigurationReadsProductMetadata(sourceDialect, targetDialect);
+                assertOnlySourceFetchConfigurationReadsProductMetadata(sourceDialect, targetDialect, 0);
                 try (ResultSet rs = dst.executeQuery("select id, note from t")) {
                     assertTrue(rs.next());
                     assertEquals(1, rs.getInt(1));
@@ -219,12 +220,13 @@ class JdbcUtilIdentifierMetadataIntegrationTest extends TestBase {
             }
         }
 
-        private static void assertOnlySourceFetchConfigurationReadsProductMetadata(Connection source, Connection target) throws Exception {
+        private static void assertOnlySourceFetchConfigurationReadsProductMetadata(Connection source, Connection target, int targetProductNameReads)
+                throws Exception {
             // The source product still controls streaming fetch behavior; identifier rendering must add no lookups.
             verify(source.getMetaData(), times(1)).getDatabaseProductName();
             verify(source.getMetaData(), times(1)).getDatabaseProductVersion();
             verify(source.getMetaData(), never()).getIdentifierQuoteString();
-            verify(target.getMetaData(), never()).getDatabaseProductName();
+            verify(target.getMetaData(), times(targetProductNameReads)).getDatabaseProductName();
             verify(target.getMetaData(), never()).getDatabaseProductVersion();
             verify(target.getMetaData(), never()).getIdentifierQuoteString();
         }

@@ -200,9 +200,9 @@ class ResultSetProxyObjectMappingTest extends ResultSetProxyTestSupport {
         when(delegate.getMetaData()).thenReturn(meta);
         when(delegate.findColumn("name")).thenReturn(1);
         when(delegate.getObject(1)).thenReturn("Alice");
-        // First call: populates columnGettersByLabel
+        // First call: caches the column index of the label
         assertEquals("Alice", proxy.getObject("name"));
-        // Second call: hits L547 (getter = columnGettersByLabel.get(columnLabel)) and L602 (return getter.apply(delegate))
+        // Second call: reads the later row through the cached index
         when(delegate.getObject(1)).thenReturn("Bob");
         assertEquals("Bob", proxy.getObject("name"));
     }
@@ -680,8 +680,7 @@ class ResultSetProxyObjectMappingTest extends ResultSetProxyTestSupport {
         when(delegate.findColumn("col1")).thenReturn(1);
         when(delegate.findColumn("col2")).thenReturn(2);
         when(delegate.getObject(1)).thenReturn("init");
-        proxy.getObject("col1"); // initializes columnGettersByLabel
-        // second column: col2 returns java.sql.Date; metadata is null locally → L563
+        proxy.getObject("col1"); // caches a label without reading metadata
         java.sql.Date sqlDate = new java.sql.Date(System.currentTimeMillis());
         java.sql.Timestamp ts = new java.sql.Timestamp(System.currentTimeMillis());
         when(delegate.getObject(2)).thenReturn(sqlDate);
@@ -736,10 +735,8 @@ class ResultSetProxyObjectMappingTest extends ResultSetProxyTestSupport {
         when(meta.getColumnCount()).thenReturn(2);
         when(meta.getColumnClassName(2)).thenReturn("java.sql.Timestamp");
         when(delegate.getMetaData()).thenReturn(meta);
-        // First call with column 1 (String) - initializes columnGetters, sets metadata in L466
         when(delegate.getObject(1)).thenReturn("init");
         assertEquals("init", proxy.getObject(1));
-        // Second call with column 2 (java.sql.Date): columnGetters != null, metadata local var is null → L482
         java.sql.Date sqlDate = new java.sql.Date(System.currentTimeMillis());
         java.sql.Timestamp ts = new java.sql.Timestamp(System.currentTimeMillis());
         when(delegate.getObject(2)).thenReturn(sqlDate);

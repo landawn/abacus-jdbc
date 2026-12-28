@@ -102,7 +102,8 @@ public @interface DaoConfig {
      *
      * <p>On SQL Server the limit renders as {@code OFFSET/FETCH}, whose grammar requires an
      * {@code ORDER BY} clause, so this best-effort limit is only added when the supplied condition
-     * carries one, including in a literal predicate. An existing outer row limit is preserved.</p>
+     * carries one, including in a literal predicate. An existing outer row limit is preserved. On other
+     * databases, the limit is placed before a {@code FOR UPDATE} or {@code FOR SHARE} clause that ends a literal.</p>
      *
      * <p>The check skips quoted text according to the configured or detected dialect, including
      * PostgreSQL escape strings and Oracle alternative quotes such as {@code q'[O'Brien]'}.

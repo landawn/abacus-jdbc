@@ -102,7 +102,7 @@ import lombok.experimental.Accessors;
  *
  * <p>While quoting is disabled, the SQL generators skip identifier-quote lookups. They use column and
  * identifier-case metadata to validate names. They may also check the database product to decide whether a
- * metadata query needs a savepoint. INSERT-to-UPDATE conversion reads the product to select the SQL dialect.</p>
+ * metadata query needs a savepoint and whether its column names are folded. INSERT-to-UPDATE conversion reads the product to select the SQL dialect.</p>
  *
  * <p>SQL generators capture exclusions and update keys before opening a connection or reading metadata.
  * Keep these collections stable during that step. A mismatch between the reported size and the number of
@@ -4365,7 +4365,6 @@ public final class JdbcCodeGenerationUtil {
 
         final File file = new File(dir, finalClassName + ".java");
 
-        // Explicit UTF-8 instead of IOUtil's platform default (Cp1252 on Windows).
         try {
             IOUtil.write(result, Charsets.UTF_8, file);
         } catch (final IllegalArgumentException e) {
@@ -8748,11 +8747,11 @@ public final class JdbcCodeGenerationUtil {
     }
 
     /**
-     * Reports how the database folds the letter case of unquoted identifiers.
+     * Reports how the database folds the letter case of unquoted column names.
      *
      * @param conn the connection whose database metadata is inspected
-     * @return a positive value if unquoted identifiers are stored in upper case, a negative value if they are stored in
-     *         lower case, or {@code 0} if their case is preserved or the database reports neither
+     * @return a positive value if unquoted column names are stored in upper case, a negative value if they are stored in
+     *         lower case, or {@code 0} if their case is preserved (always on MySQL/MariaDB) or the database reports neither
      * @throws SQLException if the database metadata cannot be read
      */
     static int getUnquotedIdentifierCase(final Connection conn) throws SQLException {
@@ -8760,7 +8759,13 @@ public final class JdbcCodeGenerationUtil {
         if (metadata == null) {
             throw new SQLException("Database metadata is not available");
         }
-        return SqlIdentifierUtil.unquotedIdentifierCase(metadata);
+
+        final int identifierCase = SqlIdentifierUtil.unquotedIdentifierCase(metadata);
+
+        // WHY: with lower_case_table_names=1 (the default on Windows) the MySQL and MariaDB drivers report lower-case storage,
+        // but the setting covers table names only. Column names keep their case and are matched ignoring it on every platform,
+        // so a column "userId" is not folded and must not be rejected.
+        return identifierCase < 0 && Strings.containsAnyIgnoreCase(metadata.getDatabaseProductName(), "MySQL", "MariaDB") ? 0 : identifierCase;
     }
 
     // withTableColumns owns a fresh, mutable list of metadata labels. Render only after named
@@ -8878,7 +8883,8 @@ public final class JdbcCodeGenerationUtil {
         String name(final String columnLabel) {
             final String parameterName = Strings.toCamelCase(columnLabel);
 
-            if (!Strings.isValidJavaIdentifier(parameterName) || !isUnicodeIdentifier(parameterName) || containsIdentifierIgnorable(parameterName)) {
+            // A parameter name need not be a Java identifier: ParsedSql reads a Java keyword such as :class like any other name.
+            if (!isUnicodeIdentifier(parameterName) || containsIdentifierIgnorable(parameterName)) {
                 throw new IllegalArgumentException(
                         "Column '" + columnLabel + "' in table '" + tableName + "' does not map to a valid named parameter: " + parameterName);
             }

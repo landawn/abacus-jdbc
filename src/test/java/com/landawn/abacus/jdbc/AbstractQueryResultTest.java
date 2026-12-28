@@ -2609,7 +2609,7 @@ class AbstractQueryResultTest extends AbstractQueryTestSupport {
         when(rsSkip.next()).thenReturn(true, true, false);
         final Jdbc.ResultExtractor<List<SkippableRowBean>> adapted = AbstractQuery.asResultExtractor(biExtractor);
         assertTrue(adapted instanceof Jdbc.SkippableResultExtractor<?>);
-        final List<SkippableRowBean> skipped = ((Jdbc.SkippableResultExtractor<List<SkippableRowBean>>) adapted).read(rsSkip, true);
+        final List<SkippableRowBean> skipped = ((Jdbc.SkippableResultExtractor<List<SkippableRowBean>>) adapted).read(rsSkip, true, JdbcUtil.NOT_CANCELLED);
         assertTrue(skipped.isEmpty());
         verify(rsSkip, times(3)).next();
         verify(rsSkip, never()).getInt(1);

@@ -1221,8 +1221,8 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
     public void testIsDefaultIdPropValue_Bean_NoIdProp() {
         assertFalse(JdbcUtil.isDefaultIdPropValue(new SubAddress()));
         assertFalse(JdbcUtil.isDefaultIdPropValue(new NoIdKey(0L, null)));
-        assertFalse(JdbcUtil.isAllNullIds(List.of(new NoIdKey(1L, "a"), new NoIdKey(2L, "b"))));
-        assertTrue(JdbcUtil.isAllNullIds(Arrays.asList(null, 0L)));
+        assertFalse(JdbcUtil.isAllNullIds(List.of(new NoIdKey(1L, "a"), new NoIdKey(2L, "b")), JdbcUtil.defaultIdTester));
+        assertTrue(JdbcUtil.isAllNullIds(Arrays.asList(null, 0L), JdbcUtil.defaultIdTester));
     }
 
     public record NoIdKey(long seq, String code) {
@@ -3298,16 +3298,16 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
     }
 
     @Test
-    void isAbsoluteNotSupported_classifiesSqlStatesAndFeatureExceptions() {
-        assertTrue(JdbcUtil.isAbsoluteNotSupported(new SQLFeatureNotSupportedException("no")));
-        assertTrue(JdbcUtil.isAbsoluteNotSupported(new SQLException("no", "0A000")));
-        assertTrue(JdbcUtil.isAbsoluteNotSupported(new SQLException("no", "0AK01")));
-        assertTrue(JdbcUtil.isAbsoluteNotSupported(new SQLException("Optional feature not implemented", "HYC00")));
-        assertTrue(JdbcUtil.isAbsoluteNotSupported(new SQLException("Driver not capable", "S1C00")));
-        assertFalse(JdbcUtil.isAbsoluteNotSupported(new SQLException("absolute failed")));
-        assertFalse(JdbcUtil.isAbsoluteNotSupported(new SQLException("Communications link failure", "08S01")));
-        assertFalse(JdbcUtil.isAbsoluteNotSupported(new SQLException("canceled", "57014")));
-        assertFalse(JdbcUtil.isAbsoluteNotSupported(new SQLException("timeout", "HYT00")));
+    void isFeatureNotSupported_classifiesSqlStatesAndFeatureExceptions() {
+        assertTrue(JdbcFailures.isFeatureNotSupported(new SQLFeatureNotSupportedException("no")));
+        assertTrue(JdbcFailures.isFeatureNotSupported(new SQLException("no", "0A000")));
+        assertTrue(JdbcFailures.isFeatureNotSupported(new SQLException("no", "0AK01")));
+        assertTrue(JdbcFailures.isFeatureNotSupported(new SQLException("Optional feature not implemented", "HYC00")));
+        assertTrue(JdbcFailures.isFeatureNotSupported(new SQLException("Driver not capable", "S1C00")));
+        assertFalse(JdbcFailures.isFeatureNotSupported(new SQLException("absolute failed")));
+        assertFalse(JdbcFailures.isFeatureNotSupported(new SQLException("Communications link failure", "08S01")));
+        assertFalse(JdbcFailures.isFeatureNotSupported(new SQLException("canceled", "57014")));
+        assertFalse(JdbcFailures.isFeatureNotSupported(new SQLException("timeout", "HYT00")));
     }
 
     @Test
@@ -5075,7 +5075,7 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
             throw acceptFailure;
         };
         assertSame(acceptFailure, assertThrows(SQLException.class,
-                () -> JdbcUtil.extractResultSetToDataset(rsFail1, 0, Integer.MAX_VALUE, JdbcUtil.INTERNAL_DUMMY_ROW_FILTER, failingInAccept, false)));
+                () -> JdbcUtil.extractData(rsFail1, 0, Integer.MAX_VALUE, JdbcUtil.INTERNAL_DUMMY_ROW_FILTER, failingInAccept, false)));
         // MixedRowExtractor.accept owns releasing partial-row handles when it throws, so outputRow is skipped.
         verify(ownedInRow, never()).free();
 
@@ -5090,7 +5090,7 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
             return cleanup;
         };
         assertSame(nextFailure, assertThrows(SQLException.class,
-                () -> JdbcUtil.extractResultSetToDataset(rsFail2, 0, Integer.MAX_VALUE, JdbcUtil.INTERNAL_DUMMY_ROW_FILTER, succeedThenFail, false)));
+                () -> JdbcUtil.extractData(rsFail2, 0, Integer.MAX_VALUE, JdbcUtil.INTERNAL_DUMMY_ROW_FILTER, succeedThenFail, false)));
         verify(row1Handle, times(1)).free();
 
         // OwnedRowExtractor (non-mixed) throwing inside accept (extracted == false, mixedExtractor == null).
@@ -5103,7 +5103,7 @@ class JdbcUtilResultMappingTest extends JdbcUtilTestSupport {
             throw acceptFailure;
         };
         assertSame(acceptFailure, assertThrows(SQLException.class,
-                () -> JdbcUtil.extractResultSetToDataset(rsFail3, 0, Integer.MAX_VALUE, JdbcUtil.INTERNAL_DUMMY_ROW_FILTER, ownedFailing, false)));
+                () -> JdbcUtil.extractData(rsFail3, 0, Integer.MAX_VALUE, JdbcUtil.INTERNAL_DUMMY_ROW_FILTER, ownedFailing, false)));
         verify(ownedPartial, times(1)).free();
     }
 

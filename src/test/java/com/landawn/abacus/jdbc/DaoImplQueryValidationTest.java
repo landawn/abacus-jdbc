@@ -287,6 +287,7 @@ public class DaoImplQueryValidationTest extends TestBase {
                 Arguments.of(EmptyBracesDao.class, UnsupportedOperationException.class, "Empty placeholder name in @BindList"),
                 Arguments.of(BlankBracesDao.class, UnsupportedOperationException.class, "Empty placeholder name in @SqlFragmentList"),
                 Arguments.of(NullScriptDao.class, IllegalArgumentException.class, "Field annotated with @SqlScript must not be null"),
+                Arguments.of(BlankScriptDao.class, IllegalArgumentException.class, "BlankScriptDao.lookup in Dao class"),
                 Arguments.of(NonStringScriptDao.class, IllegalArgumentException.class, "Field annotated with @SqlScript must be static"),
                 Arguments.of(InstanceScriptDao.class, IllegalArgumentException.class, "Field annotated with @SqlScript must be static"),
                 Arguments.of(MutableScriptDao.class, IllegalArgumentException.class, "Field annotated with @SqlScript must be static"),
@@ -1453,6 +1454,11 @@ public class DaoImplQueryValidationTest extends TestBase {
     interface NullScriptDao extends CrudDao<Record, Long, NullScriptDao> {
         @SqlScript
         String lookup = null;
+    }
+
+    interface BlankScriptDao extends CrudDao<Record, Long, BlankScriptDao> {
+        @SqlScript
+        String lookup = " ";
     }
 
     interface NonStringScriptDao extends CrudDao<Record, Long, NonStringScriptDao> {

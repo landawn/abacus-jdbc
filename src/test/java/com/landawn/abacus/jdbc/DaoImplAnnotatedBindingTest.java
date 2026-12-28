@@ -73,6 +73,7 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
@@ -2361,6 +2362,26 @@ class DaoImplAnnotatedBindingTest extends DaoImplAnnotatedQueryTestSupport {
             assertTrue(sql.endsWith("WHERE ID // 2 > 1 ORDER BY ID LIMIT 1"), sql);
         }
 
+        // The builder's own spelling of the limit is kept; only its position changes.
+        @ParameterizedTest
+        @CsvSource({ "IBM DB2, FETCH FIRST # ROWS ONLY", "Oracle, FETCH FIRST # ROWS ONLY", "MySQL, LIMIT #", "Apache Derby, LIMIT #" })
+        void limitBeforeALockingClauseKeepsTheSpellingOfTheProduct(final String product, final String limit) throws SQLException {
+            final LimitDao dao = dialect(product);
+            assertTrue(dao.findFirst(Filters.expr("id > 0 ORDER BY id FOR UPDATE")).isEmpty());
+            assertTrue(dao.findFirst(Filters.expr("id > 0 ORDER BY id OFFSET 4 ROWS FOR UPDATE")).isEmpty());
+            try (var pages = dao.paginate(Filters.expr("id > 0 ORDER BY id FOR UPDATE"), 7, (query, previous) -> {
+            })) {
+                pages.first();
+            }
+
+            final ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+            verify(connection, times(3)).prepareStatement(sql.capture());
+            final List<String> tails = sql.getAllValues().stream()
+                    .map(it -> it.replaceAll("\\s+", " ").toUpperCase(Locale.ROOT).split(" ORDER BY ID ")[1].strip())
+                    .toList();
+            assertEquals(List.of(limit.replace("#", "1") + " FOR UPDATE", "OFFSET 4 ROWS FOR UPDATE", limit.replace("#", "7") + " FOR UPDATE"), tails);
+        }
+
         @Test
         void count_mySqlMinusFollowedByNegationRemainsArithmetic() throws SQLException {
             final LimitDao dao = dialect("MySQL");
@@ -2536,6 +2557,23 @@ class DaoImplAnnotatedBindingTest extends DaoImplAnnotatedQueryTestSupport {
 
                 final Criteria grouped = ordered.toBuilder().groupBy("id").having("id < 3").limit(1).build();
                 assertEquals(2L, dao.findOnlyOne(grouped).get().getId());
+            }
+        }
+
+        @Test
+        void limitsPrecedeALockingClauseInTheLiteral() throws SQLException {
+            final JdbcDataSource ds = new JdbcDataSource();
+            ds.setURL("jdbc:h2:mem:" + UUID.randomUUID());
+            try (Connection conn = ds.getConnection();
+                 Statement stmt = conn.createStatement()) {
+                createRows(stmt);
+                final WrappedLimitDao dao = JdbcUtil.createDao(WrappedLimitDao.class, ds);
+                // H2, like MySQL, rejects a LIMIT after FOR UPDATE.
+                assertEquals(3L, dao.findFirst(Filters.expr("id > 0 ORDER BY id DESC FOR UPDATE")).get().getId());
+                assertEquals(3L, dao.findFirst(Filters.expr("ORDER BY id DESC FOR UPDATE")).get().getId());
+                assertEquals(2L, dao.findOnlyOne(wrapped("id = 2 for update", true)).get().getId());
+                assertThrows(com.landawn.abacus.exception.DuplicateResultException.class, () -> dao.findOnlyOne(wrapped("id > 0 FOR UPDATE", false)));
+                assertEquals(List.of(1L, 2L), firstPage(dao, Filters.expr("id > 0 ORDER BY id FOR UPDATE")));
             }
         }
 
@@ -3351,9 +3389,9 @@ class DaoImplAnnotatedBindingTest extends DaoImplAnnotatedQueryTestSupport {
         final com.landawn.abacus.query.condition.SqlExpression h2Ambiguous = com.landawn.abacus.query.Filters.expr("id > 0 // ORDER BY id");
         assertEquals(h2Ambiguous, strip.invoke(null, h2Ambiguous));
 
-        final Constructor<?> rowClausesCtor = rowClausesClass.getDeclaredConstructor(int.class, int.class, boolean.class, int.class, String.class);
+        final Constructor<?> rowClausesCtor = rowClausesClass.getDeclaredConstructor(int.class, int.class, boolean.class, int.class, int.class, String.class);
         rowClausesCtor.setAccessible(true);
-        final Object preScannedLimited = rowClausesCtor.newInstance(10, 18, true, 10, null);
+        final Object preScannedLimited = rowClausesCtor.newInstance(10, 18, true, -1, 10, null);
         final Method handleLimit = DaoImpl.class.getDeclaredMethod("handleLimit", Condition.class, int.class, boolean.class, rowClausesClass);
         handleLimit.setAccessible(true);
 

@@ -71,6 +71,7 @@ public final class BatchProjection implements AutoCloseable {
     private final ResultSet captureCursor;
     private final JdbcUtil.ResultCapture resultCapture;
     private boolean awaitingBean;
+    private Handle lastBeanHandles; // of the bean this capture recorded last
     private boolean deferToEnclosing;
     private ReadScope activeRead;
     private List<Handle> directRows;
@@ -118,6 +119,15 @@ public final class BatchProjection implements AutoCloseable {
     // invoked for the accepted element hands its handles to this read.
     void expectBean() {
         awaitingBean = true;
+        lastBeanHandles = null;
+    }
+
+    // Tells the capture whether the destination kept the bean mapped last. A set can decline an equal one.
+    void settleBean(final boolean accepted) {
+        for (Handle handle = lastBeanHandles; handle != null; handle = handle.next) {
+            resultCapture.settleBean(handle.value, accepted);
+        }
+        lastBeanHandles = null;
     }
 
     // Only the innermost projection of an entity observes the mapper. A single-batch batchGet or a refresh called by
@@ -434,6 +444,30 @@ public final class BatchProjection implements AutoCloseable {
         }
 
         /**
+         * Runs a lookup whose rows this operation consumes, for example by merging them into other entities, and
+         * registers the handles mapped into them. If it fails, the handles it has already read are registered.
+         *
+         * @param <T> the row type
+         * @param dao the DAO performing the lookup
+         * @param bean the target entity metadata
+         * @param lookup the lookup to run on this thread
+         * @return the result of {@code lookup}
+         * @throws SQLException if {@code lookup} throws it
+         */
+        public <T> List<T> load(final DaoBase<?, ?> dao, final BeanInfo bean, final Throwables.Supplier<List<T>, SQLException> lookup) throws SQLException {
+            final BatchProjection projection = new BatchProjection(dao, bean, NO_IDS, this);
+            final List<T> rows;
+            try (projection) {
+                rows = lookup.get();
+            } catch (final Throwable failure) { // NOSONAR - also handles of a row a handler refused to deliver
+                projection.captureFailure();
+                throw failure;
+            }
+            capture(projection, rows);
+            return rows;
+        }
+
+        /**
          * Registers handles mapped into the returned rows, including locators wrapped by a
          * property conversion. Unrelated reads by the override do not participate.
          *
@@ -569,7 +603,17 @@ public final class BatchProjection implements AutoCloseable {
                 }
                 return;
             }
-            // Inspect possible direct destinations without traversing unrelated bean properties.
+            if (!retainHandlesOf(rows, pending)) {
+                return;
+            }
+            if (batch != null) {
+                pending.forEachOwnedHandle(true, batch::remember);
+            }
+            pending.finishRead(List.of(), null, Jdbc.ResultShape.CELLS, null);
+        }
+
+        // Inspect possible direct destinations without traversing unrelated bean properties.
+        private boolean retainHandlesOf(final List<?> rows, final JdbcUtil.ResultCleanup pending) {
             try {
                 final Consumer<Object> retain = pending::retainIfDiscarded;
                 for (final Object row : rows) {
@@ -579,13 +623,32 @@ public final class BatchProjection implements AutoCloseable {
                         }
                     }
                 }
+                return true;
             } catch (final RuntimeException unreadable) { // NOSONAR - ownership cannot be established safely
+                return false;
+            }
+        }
+
+        /**
+         * Completes a write that merged looked-up rows into {@code rows}. Releases the handles of the looked-up rows that
+         * {@code rows} do not hold. Unlike after a read, a handle that cannot be released is only logged: the write has
+         * succeeded and may be committed, so reporting it as failed would be wrong.
+         *
+         * @param rows the written rows being returned to the caller
+         */
+        public void deliverWritten(final List<?> rows) {
+            final JdbcUtil.ResultCleanup pending = cleanup;
+            cleanup = null;
+            if (pending == null || !retainHandlesOf(rows, pending)) {
                 return;
             }
-            if (batch != null) {
-                pending.forEachOwnedHandle(true, batch::remember);
+            final Throwable failure = pending.freeUnretained();
+            if (failure instanceof final Error error) {
+                throw error;
+            } else if (failure != null) {
+                JdbcFailures.restoreInterruptIfInterrupted(failure);
+                JdbcUtil.logSafely(() -> JdbcUtil.logger.warn(failure, "Failed to release a JDBC handle that an upsert has replaced"));
             }
-            pending.finishRead(List.of(), null, Jdbc.ResultShape.CELLS, null);
         }
 
         /** Releases pending handles if the operation failed before delivery. */
@@ -687,7 +750,7 @@ public final class BatchProjection implements AutoCloseable {
         return false;
     }
 
-    private static boolean holdsHandle(final PropInfo property) {
+    static boolean holdsHandle(final PropInfo property) {
         return mayReadHandle(property) || canHoldHandleOrStream(Jdbc.holderElementType(property.type).javaType());
     }
 
@@ -935,6 +998,7 @@ public final class BatchProjection implements AutoCloseable {
         // The entire result can be lost, even after successful mapping. Record the identities
         // on both completion and abort, without retaining each mapped bean.
         private void captureResultHandles() {
+            scope.lastBeanHandles = handles;
             for (Handle handle = handles; handle != null; handle = handle.next) {
                 scope.resultCapture.beanHandle(handle.value, handle.owned, delivered);
             }

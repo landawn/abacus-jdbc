@@ -26,6 +26,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.sql.Blob;
 import java.sql.CallableStatement;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
@@ -40,9 +43,11 @@ import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import javax.sql.DataSource;
+import javax.sql.rowset.serial.SerialBlob;
 
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.AfterEach;
@@ -1629,6 +1634,130 @@ public class DaoTest extends TestBase {
             assertTrue(failure.getMessage().contains("ID properties [id]"), failure.getMessage());
         }
 
+        // The merge drops the loaded locator, or a failed write drops the whole loaded row: only upsert can release it.
+        @ParameterizedTest
+        @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+        void upsertReleasesOnlyTheLoadedHandlesItDoesNotReturn(final boolean unchecked, final boolean crud) throws SQLException {
+            execute("CREATE TABLE photo(id BIGINT, content BLOB, version INT CHECK (version < 10))");
+            execute("INSERT INTO photo VALUES(1, X'0102', 1)");
+            final List<AtomicInteger> frees = new ArrayList<>();
+            final DataSource tracked = countingBlobFrees(DataSource.class, ds, frees);
+            final Dao<Photo, ?> dao = crud ? unchecked ? JdbcUtil.createDao(UncheckedPhotoCrudDao.class, tracked) : JdbcUtil.createDao(PhotoCrudDao.class, tracked)
+                    : unchecked ? JdbcUtil.createDao(UncheckedPhotoDao.class, tracked) : JdbcUtil.createDao(PhotoDao.class, tracked);
+
+            // The transaction keeps the loaded locator valid for the update, which writes it back.
+            try (var tran = JdbcUtil.beginTransaction(tracked)) {
+                final Photo saved = dao.upsert(new Photo(1L, null, 2), List.of("id"));
+                assertEquals(List.of(0), frees.stream().map(AtomicInteger::get).toList());
+                assertEquals(2, saved.content.length());
+                tran.commit();
+            }
+
+            frees.clear();
+            final Blob replacement = new SerialBlob(new byte[] { 3 });
+            assertSame(replacement, dao.upsert(new Photo(1L, replacement, 3), List.of("id")).content);
+            assertEquals(List.of(1), frees.stream().map(AtomicInteger::get).toList());
+
+            frees.clear();
+            final Class<? extends Exception> expected = unchecked ? UncheckedSQLException.class : SQLException.class;
+            assertThrows(expected, () -> dao.upsert(new Photo(1L, replacement, 10), Filters.eq("id", 1L)));
+            assertEquals(List.of(1), frees.stream().map(AtomicInteger::get).toList());
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = { false, true })
+        void batchUpsertReleasesOnlyTheLoadedHandlesItDoesNotReturn(final boolean unchecked) throws SQLException {
+            execute("CREATE TABLE photo(id BIGINT, content BLOB, version INT CHECK (version < 10))");
+            execute("INSERT INTO photo VALUES(1, X'0102', 1), (2, X'0304', 1)");
+            final List<AtomicInteger> frees = new ArrayList<>();
+            final DataSource tracked = countingBlobFrees(DataSource.class, ds, frees);
+            final CrudDao<Photo, Long, ?> dao = unchecked ? JdbcUtil.createDao(UncheckedPhotoCrudDao.class, tracked)
+                    : JdbcUtil.createDao(PhotoCrudDao.class, tracked);
+            final Blob replacement = new SerialBlob(new byte[] { 3 });
+            final Blob inserted = new SerialBlob(new byte[] { 4 });
+
+            // The first loaded locator is replaced, the second one belongs to the returned entity.
+            try (var tran = JdbcUtil.beginTransaction(tracked)) {
+                final List<Photo> saved = dao.batchUpsert(List.of(new Photo(1L, replacement, 2), new Photo(2L, null, 2), new Photo(3L, inserted, 2)));
+                assertEquals(List.of(1, 0), frees.stream().map(AtomicInteger::get).toList());
+                assertSame(replacement, saved.get(0).content);
+                assertEquals(2, saved.get(1).content.length());
+                assertSame(inserted, saved.get(2).content);
+                tran.commit();
+            }
+
+            frees.clear();
+            final Class<? extends Exception> expected = unchecked ? UncheckedSQLException.class : SQLException.class;
+            assertThrows(expected, () -> dao.batchUpsert(List.of(new Photo(1L, replacement, 10), new Photo(2L, null, 10))));
+            assertEquals(List.of(1, 1), frees.stream().map(AtomicInteger::get).toList());
+        }
+
+        // The write has been committed, so a locator that cannot be freed afterwards must not make it look failed.
+        @ParameterizedTest
+        @CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+        void upsertSucceedsIfAReplacedHandleCannotBeReleased(final boolean unchecked, final boolean batch) throws SQLException {
+            execute("CREATE TABLE photo(id BIGINT, content BLOB, version INT CHECK (version < 10))");
+            execute("INSERT INTO photo VALUES(1, X'0102', 1), (2, X'0304', 1)");
+            final List<AtomicInteger> frees = new ArrayList<>();
+            final DataSource tracked = countingBlobFrees(DataSource.class, ds, frees, new SQLException("connection closed"));
+            final CrudDao<Photo, Long, ?> dao = unchecked ? JdbcUtil.createDao(UncheckedPhotoCrudDao.class, tracked)
+                    : JdbcUtil.createDao(PhotoCrudDao.class, tracked);
+            final Blob replacement = new SerialBlob(new byte[] { 3 });
+
+            if (batch) {
+                try (var tran = JdbcUtil.beginTransaction(tracked)) {
+                    final List<Photo> saved = dao.batchUpsert(List.of(new Photo(1L, replacement, 2), new Photo(2L, null, 2)));
+                    assertEquals(List.of(1, 0), frees.stream().map(AtomicInteger::get).toList());
+                    assertEquals(2, saved.get(1).content.length());
+                    tran.commit();
+                }
+            } else {
+                assertSame(replacement, dao.upsert(new Photo(1L, replacement, 2)).content);
+                assertEquals(List.of(1), frees.stream().map(AtomicInteger::get).toList());
+            }
+
+            assertEquals(2, dao.queryForInt("version", 1L).getAsInt());
+        }
+
+        private <T> T countingBlobFrees(final Class<T> type, final Object target, final List<AtomicInteger> frees) {
+            return countingBlobFrees(type, target, frees, null);
+        }
+
+        // Wraps the JDBC objects reached from the data source, and counts free() per Blob read from a result set.
+        private <T> T countingBlobFrees(final Class<T> type, final Object target, final List<AtomicInteger> frees, final SQLException freeFailure) {
+            final AtomicInteger count = new AtomicInteger();
+
+            if (type == Blob.class) {
+                frees.add(count);
+            }
+
+            return type.cast(Proxy.newProxyInstance(DaoTest.class.getClassLoader(), new Class<?>[] { type }, (proxy, method, args) -> {
+                if ("free".equals(method.getName())) {
+                    count.incrementAndGet();
+
+                    if (freeFailure != null) {
+                        throw freeFailure;
+                    }
+                }
+
+                final Object result;
+
+                try {
+                    result = method.invoke(target, args);
+                } catch (final InvocationTargetException e) {
+                    throw e.getTargetException();
+                }
+
+                for (final Class<?> wrapped : List.of(Connection.class, PreparedStatement.class, ResultSet.class, Blob.class)) {
+                    if (wrapped.isInstance(result)) {
+                        return countingBlobFrees(wrapped, result, frees, freeFailure);
+                    }
+                }
+
+                return result;
+            }));
+        }
+
         private CrudDao<UpsertItem, Long, ?> crudDao(final boolean unchecked) {
             return unchecked ? JdbcUtil.createDao(UncheckedUpsertItemCrudDao.class, ds) : JdbcUtil.createDao(UpsertItemCrudDao.class, ds);
         }
@@ -1907,6 +2036,35 @@ public class DaoTest extends TestBase {
     }
 
     private static final class Parent {
+    }
+
+    @Table("photo")
+    public static class Photo {
+        @Id
+        public Long id;
+        public Blob content;
+        public Integer version;
+
+        public Photo() {
+        }
+
+        Photo(final Long id, final Blob content, final Integer version) {
+            this.id = id;
+            this.content = content;
+            this.version = version;
+        }
+    }
+
+    public interface PhotoDao extends Dao<Photo, PhotoDao> {
+    }
+
+    public interface UncheckedPhotoDao extends UncheckedDao<Photo, UncheckedPhotoDao> {
+    }
+
+    public interface PhotoCrudDao extends CrudDao<Photo, Long, PhotoCrudDao> {
+    }
+
+    public interface UncheckedPhotoCrudDao extends UncheckedCrudDao<Photo, Long, UncheckedPhotoCrudDao> {
     }
 
     @Table("log_line")

@@ -223,6 +223,10 @@ final class SpringTransactionOwners {
             }
         }
 
+        // The savepoints the transaction's connection holder had created when JdbcUtil.SpringRollbackActions last counted them.
+        // Used on the transaction's thread only.
+        int savepointCount;
+
         void participantRegistered(final SqlTransaction.CreatedBy registry) {
             participantRegistry = registry;
         }

@@ -1007,20 +1007,19 @@ public class DaoImplTest extends TestBase {
     }
 
     @Test
+    @Tag("integration")
     void testMergedByIdReturnsAbacusOptional() throws Exception {
         Method daoMethod = MergedDao.class.getMethod("findMerged");
         Method factory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, Map.class, String.class, List.class,
                 Map.class, boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
         factory.setAccessible(true);
 
-        Dataset dataset = new RowDataset(ImmutableList.of("id", "name"), ImmutableList.of(ImmutableList.of(1L), ImmutableList.of("name")));
-
         @SuppressWarnings("unchecked")
         Throwables.BiFunction<AbstractQuery, Object[], Object, SQLException> func = (Throwables.BiFunction<AbstractQuery, Object[], Object, SQLException>) factory
                 .invoke(null, TestEntity.class, daoMethod, Map.of(), null, List.of("id"), null, true, false, false, QueryOperation.DEFAULT, false,
                         "MergedDao.findMerged");
 
-        Object result = func.apply(new StubQuery(dataset), new Object[0]);
+        Object result = applyToRows(func, "SELECT 1 AS \"id\", 'name' AS \"name\"");
 
         assertTrue(result instanceof Optional);
 
@@ -1031,23 +1030,28 @@ public class DaoImplTest extends TestBase {
     }
 
     @Test
+    @Tag("integration")
     public void testMergedByIdReturnsEmptyOptionalForEmptyDataset() throws Exception {
         Method daoMethod = MergedDao.class.getMethod("findMerged");
         Method factory = DaoImpl.class.getDeclaredMethod("createQueryFunctionByMethod", Class.class, Method.class, Map.class, String.class, List.class,
                 Map.class, boolean.class, boolean.class, boolean.class, QueryOperation.class, boolean.class, String.class);
         factory.setAccessible(true);
 
-        Dataset dataset = new RowDataset(List.of("id", "name"), List.of(List.of(), List.of()));
-
         @SuppressWarnings("unchecked")
         Throwables.BiFunction<AbstractQuery, Object[], Object, SQLException> func = (Throwables.BiFunction<AbstractQuery, Object[], Object, SQLException>) factory
                 .invoke(null, TestEntity.class, daoMethod, Map.of(), null, List.of("id"), null, true, false, false, QueryOperation.DEFAULT, false,
                         "MergedDao.findMergedEmpty");
 
-        Object result = func.apply(new StubQuery(dataset), new Object[0]);
+        Object result = applyToRows(func, "SELECT 1 AS \"id\", 'name' AS \"name\" WHERE FALSE");
 
         assertTrue(result instanceof Optional);
         assertTrue(((Optional<?>) result).isEmpty());
+    }
+
+    private static Object applyToRows(final Throwables.BiFunction<AbstractQuery, Object[], Object, SQLException> func, final String sql) throws SQLException {
+        try (Connection conn = java.sql.DriverManager.getConnection("jdbc:h2:mem:")) {
+            return func.apply(JdbcUtil.prepareQuery(conn, sql), new Object[0]);
+        }
     }
 
     interface RowMapperImmutableReturnDao {
@@ -3221,6 +3225,21 @@ public class DaoImplTest extends TestBase {
     void sortExpressionsStillReceiveThePageSize(final String sort) throws Exception {
         final Condition limited = invokeHandleLimit(Filters.expr("id > 0 ORDER BY " + sort), 2);
         assertTrue(limited instanceof Criteria criteria && criteria.limit() != null && criteria.limit().count() == 2, sort);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "FOR UPDATE", "for update SKIP LOCKED", "FOR /* c */ SHARE", "FOR NO KEY UPDATE", "FOR UPDATE OF a FOR SHARE OF b" })
+    void frameworkLimitPrecedesALockingClause(final String lock) throws Exception {
+        final SqlExpression limited = Filters.expr("id > 0 ORDER BY id LIMIT 2 " + lock);
+        final SqlExpression expression = Filters.expr("id > 0 ORDER BY id " + lock);
+        assertEquals(limited, invokeHandleLimit(expression, 2));
+        assertEquals(Filters.where(limited), invokeHandleLimit(Filters.where(expression), 2));
+        assertEquals(Criteria.builder().where(limited).build(), invokeHandleLimit(Criteria.builder().where(expression).build(), 2));
+
+        // The caller's own limit is kept, on either side of the lock.
+        assertSame(limited, invokeHandleLimit(limited, 5));
+        final SqlExpression limitedAfter = Filters.expr("id > 0 " + lock + " LIMIT 3");
+        assertSame(limitedAfter, invokeHandleLimit(limitedAfter, 5));
     }
 
     @ParameterizedTest

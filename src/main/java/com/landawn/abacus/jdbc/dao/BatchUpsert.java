@@ -31,6 +31,7 @@ import java.util.Set;
 import java.util.function.Predicate;
 
 import com.landawn.abacus.exception.DuplicateResultException;
+import com.landawn.abacus.jdbc.BatchProjection;
 import com.landawn.abacus.jdbc.JdbcUtil;
 import com.landawn.abacus.jdbc.cs;
 import com.landawn.abacus.parser.ParserUtil;
@@ -42,6 +43,7 @@ import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.Beans;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Strings;
+import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.function.Function;
 
 /**
@@ -57,6 +59,7 @@ final class BatchUpsert<T> {
     private final List<String> matchNames;
     private final List<String> idNames;
     private final List<PropInfo> idProperties;
+    private BatchProjection.Handles handles; // of the loaded rows, or null if the entity class can hold none
 
     private BatchUpsert(final CrudDao<T, ?, ?> dao, final int batchSize, final Class<?> type, final Collection<String> matchPropNames) {
         this.dao = dao;
@@ -292,7 +295,26 @@ final class BatchUpsert<T> {
         }
 
         final BatchUpsert<T> operation = new BatchUpsert<>(dao, batchSize, target != null ? target : first.getClass(), names);
-        return DaoUtil.executeUpsert(dao, input.size() > 1, () -> operation.write(input, operation.match(input), shared));
+        if (!BatchProjection.mayReadHandles(operation.entityInfo)) {
+            return operation.run(input, shared);
+        }
+
+        // As in Dao.upsert, nobody else can reach a JDBC handle (e.g. a Blob) of a loaded row that the merge replaced, that
+        // belongs to a repeated lookup of the row, or whose write or commit failed.
+        return BatchProjection.Handles.use(handles -> {
+            operation.handles = handles;
+            final List<T> saved = operation.run(input, shared);
+            handles.deliverWritten(saved);
+            return saved;
+        });
+    }
+
+    private List<T> run(final List<T> input, final boolean shared) throws SQLException {
+        return DaoUtil.executeUpsert(dao, input.size() > 1, () -> write(input, match(input), shared));
+    }
+
+    private List<T> load(final Throwables.Supplier<List<T>, SQLException> lookup) throws SQLException {
+        return handles == null ? lookup.get() : handles.load(dao, entityInfo, lookup);
     }
 
     // Count actual stored rows before verification adds alternate lookup keys for the same row.
@@ -361,7 +383,7 @@ final class BatchUpsert<T> {
         for (int from = 0, end; from < keys.size(); from = end) {
             end = from + Math.min(batchSize, keys.size() - from);
             final List<Object> batch = keys.subList(from, end);
-            final List<T> rows = dao.list(lookupCondition(batch));
+            final List<T> rows = load(() -> dao.list(lookupCondition(batch)));
             // By pigeonhole principle, unique match keys can never return more rows than queried keys.
             final boolean oversized = rows.size() > batch.size();
             anyOversizedBatch |= oversized;
@@ -458,7 +480,7 @@ final class BatchUpsert<T> {
             final LoadedRow<T> row = entry.getValue();
             if (!likelyMatches.add(DaoUtil.normalizedMatchKey(key, matchNames, hint)) || row.ambiguousBatch
                     || (storedRows > 1 && !row.soleResult && hasNullId(row.entity))) {
-                dao.findOnlyOne(matchCondition(key, parts));
+                load(() -> dao.findOnlyOne(matchCondition(key, parts)).toList());
             }
         }
 
@@ -531,7 +553,7 @@ final class BatchUpsert<T> {
     private void verifyOne(final Object key, final Condition[] parts, final Map<Object, LoadedRow<T>> index, final Set<Object> remaining) throws SQLException {
         // Bind the values captured before the first SELECT. A computed getter or callback
         // could otherwise redirect this write to a different row.
-        final T row = dao.findOnlyOne(matchCondition(key, parts)).orElseNull();
+        final T row = N.firstOrNullIfEmpty(load(() -> dao.findOnlyOne(matchCondition(key, parts)).toList()));
         if (row != null) {
             final Object rowKey = DaoUtil.matchKey(row, matchProperties);
             // A row committed since the batch lookup can first appear here. All aliases must merge into the same entity.

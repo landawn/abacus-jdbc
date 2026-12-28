@@ -450,6 +450,11 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      * queries to identify the rows. Match columns must uniquely identify a stored row under
      * the database's comparison rules.</p>
      *
+     * <p>Except for the ID columns, a by-ID update also writes back the loaded values that the inputs leave unchanged. If one
+     * of them is a JDBC handle, such as a {@link java.sql.Blob}, call this method in a transaction. The caller releases the
+     * handles held by the returned entities. This method releases those of the loaded rows that they do not hold, also when
+     * it fails. If the write has succeeded, a handle that cannot be released is only logged.</p>
+     *
      * <p>For multiple inputs or within an existing transaction, one scope covers all lookups and writes.
      * A failure marks an enclosing transaction rollback-only. For a single input outside a transaction, the
      * lookup and write run independently. The write can still open its own scope under the rules of
@@ -459,7 +464,7 @@ public non-sealed interface CrudDao<T, ID, TD extends CrudDao<T, ID, TD>>
      * be detected only after the database has committed the update. Generated IDs follow the rollback rules of {@link CrudDao},
      * including the owning Spring transaction when tracking and synchronization are enabled.</p>
      *
-     * <p><b>Usage examples</b></p>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * List<User> largeUserList = importUsers();   // 25000 users from external system
      * // Upsert based on email uniqueness in batches of 2000

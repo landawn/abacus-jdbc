@@ -1391,7 +1391,7 @@ public final class SqlTransaction implements AutoCloseable {
                 if (!resolved) {
                     // Check both the direct Spring key (catches InfrastructureProxy / equal wrappers bound to a
                     // proxy's own holder) and the unwrapped target key (catches TransactionAwareDataSourceProxy chains).
-                    directBound = getDirectSpringResource(ds);
+                    directBound = JdbcUtil.getDirectSpringResource(ds);
                     unwrappedBound = JdbcUtil.boundSpringResource(ds);
                     if (directBound == null && unwrappedBound == null) {
                         return false;
@@ -1403,18 +1403,6 @@ public final class SqlTransaction implements AutoCloseable {
                 }
             }
             return false;
-        }
-
-        private static Object getDirectSpringResource(final javax.sql.DataSource ds) {
-            if (!JdbcUtil.isInSpring) {
-                return null;
-            }
-
-            try {
-                return org.springframework.transaction.support.TransactionSynchronizationManager.getResource(ds);
-            } catch (final LinkageError e) {
-                return null;
-            }
         }
 
         /**

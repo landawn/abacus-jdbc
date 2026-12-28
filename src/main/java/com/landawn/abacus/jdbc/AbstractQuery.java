@@ -464,16 +464,6 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     }
 
     /**
-     * Returns whether the underlying statement is closed automatically after each execution.
-     *
-     * @return {@code true} if the statement is closed after execution (the default), {@code false} otherwise
-     * @see #closeAfterExecution(boolean)
-     */
-    boolean isCloseAfterExecution() {
-        return isCloseAfterExecution;
-    }
-
-    /**
      * Registers a callback to be executed when this query is closed.
      * Multiple handlers can be registered and will be executed in reverse order of registration.
      *
@@ -6325,8 +6315,21 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
     }
 
     private <R> R readExtractedResult(final ResultExtractor<? extends R> extractor) throws SQLException {
+        return readExtractedResult(extractor, JdbcUtil.ResultCapture.forBeans(extractor));
+    }
+
+    /**
+     * Reads one page of a paging stream. The stream keeps {@code beans}, the receiver of a bean collector or {@code null},
+     * because it can still lose the page after this query has closed.
+     */
+    final <R> R queryPage(final ResultExtractor<? extends R> extractor, final JdbcUtil.ResultCapture beans) throws IllegalStateException, SQLException {
+        assertNotClosed();
+
+        return readExtractedResult(extractor, beans);
+    }
+
+    private <R> R readExtractedResult(final ResultExtractor<? extends R> extractor, final JdbcUtil.ResultCapture beans) throws SQLException {
         final ResultShape shape = ResultShape.forExtractor(extractor, false);
-        final JdbcUtil.ResultCapture beans = JdbcUtil.ResultCapture.forBeans(extractor);
         BatchProjection.ReadScope batchRead = null;
         R result = null;
         Throwable primaryFailure = null;
@@ -8930,7 +8933,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         final Jdbc.MixedRead mixed = rowMapper instanceof Jdbc.MixedColumns ? new Jdbc.MixedRead() : null;
         final Jdbc.RowMapper<? extends T> reader = mixed == null ? rowMapper : rs -> mixed.read(rs, rowMapper);
-        return streamRows(rs -> JdbcUtil.iterate(rs, reader, null), columnShape(rowMapper), mixed);
+        return streamRows(rs -> JdbcUtil.iterate(rs, reader), columnShape(rowMapper), mixed);
     }
 
     /**
@@ -8976,7 +8979,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         final Jdbc.MixedRead mixed = rowMapper instanceof Jdbc.MixedColumns ? new Jdbc.MixedRead() : null;
         final Jdbc.BiRowMapper<? extends T> reader = mixed == null ? rowMapper : (rs, labels) -> mixed.read(rs, labels, rowMapper);
-        return streamRows(rs -> JdbcUtil.iterate(rs, reader, null), ResultShape.forMapper(rowMapper), mixed);
+        return streamRows(rs -> JdbcUtil.iterate(rs, reader), ResultShape.forMapper(rowMapper), mixed);
     }
 
     /**
@@ -9021,7 +9024,7 @@ public abstract class AbstractQuery<Stmt extends PreparedStatement, This extends
 
         final Jdbc.MixedRead mixed = rowMapper instanceof Jdbc.MixedColumns ? new Jdbc.MixedRead() : null;
         final Jdbc.RowMapper<? extends T> reader = mixed == null ? rowMapper : rs -> mixed.read(rs, rowMapper);
-        return streamRows(rs -> JdbcUtil.iterate(rs, rowFilter, reader, null), columnShape(rowMapper), mixed);
+        return streamRows(rs -> JdbcUtil.iterate(rs, rowFilter, reader), columnShape(rowMapper), mixed);
     }
 
     /**

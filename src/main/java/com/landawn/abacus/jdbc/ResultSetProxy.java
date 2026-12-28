@@ -48,14 +48,14 @@ import com.landawn.abacus.util.Throwables;
  * with intelligent type handling and caching.
  *
  * <p>Each {@code getObject} call reads the current value from the driver. Labels that resolve to the
- * same column share its date conversion rule with index-based reads. The value in one row does not
- * determine the JDBC getter used for later rows.</p>
+ * same column share the lookup of its declared date type with index-based reads. The value in one row does
+ * not determine the JDBC getter used for later rows.</p>
  *
  * <p>Key features:</p>
  * <ul>
  *   <li>Automatic detection and conversion of Oracle SQL types (including {@code TIMESTAMPTZ}/{@code TIMESTAMPLTZ}) to standard Java types</li>
  *   <li>Inline materialization of {@link Blob} values to {@code byte[]} and {@link Clob} values to {@code String}</li>
- *   <li>Caching of column indexes and temporal metadata</li>
+ *   <li>Caching of column indexes by label and of the declared type of date columns</li>
  *   <li>Transparent delegation of all {@link ResultSet} operations</li>
  *   <li>Special handling for DATE/TIMESTAMP type disambiguation</li>
  * </ul>
@@ -98,50 +98,26 @@ import com.landawn.abacus.util.Throwables;
 final class ResultSetProxy implements ResultSet {
 
     /**
-     * Lazily initialized cache of date conversion rules for each column index,
-     * used by {@link #getObject(int)}. Sized to the column count plus one so it can be indexed
-     * directly by the 1-based JDBC column index. An entry stays {@code null} until a date
-     * needs to be interpreted using the declared column type.
+     * Lazily initialized cache of the column index each label resolves to, also for columns that contain only nulls.
      */
-    private DateConversion[] columnGetters;
+    private Map<String, Integer> columnIndexesByLabel;
 
     /**
-     * Lazily-initialized cache of resolved indexes and date conversion rules for column labels.
-     * Indexes are cached even when a column contains only nulls. Only dates require a conversion rule.
+     * Lazily initialized cache of the columns that returned a date, by index: whether the driver declares the column as a
+     * timestamp. The declared type tells how to interpret a date, never what the next row contains.
      */
-    private Map<String, LabelGetter> columnGettersByLabel;
-
-    // Before the first indexed read, labels may alias the same column but we don't yet know the
-    // column count. Share their state without forcing a metadata lookup for ordinary label reads.
-    private Map<Integer, LabelGetter> resolvedColumns;
+    private Map<Integer, Boolean> declaredTimestampColumns;
 
     /**
-     * Lazily cached {@link ResultSetMetaData} reused across index and label {@code getObject} lookups
-     * so multiple columns do not re-fetch metadata from the driver. Cleared on {@link #close()}.
+     * Lazily cached {@link ResultSetMetaData}, so the dates of several columns do not re-fetch metadata from the driver.
+     * Cleared on {@link #close()}.
      */
     private ResultSetMetaData metaData;
-
-    /**
-     * The resolved column index of one label and its date conversion rule, if known.
-     */
-    private static final class LabelGetter {
-        final int columnIndex;
-        DateConversion getter;
-
-        LabelGetter(final int columnIndex) {
-            this.columnIndex = columnIndex;
-        }
-    }
 
     /**
      * The non-null wrapped {@link ResultSet} to which every operation is delegated.
      */
     private final ResultSet delegate;
-
-    // A driver's declared date class tells us how to interpret dates, never what the next row contains.
-    private enum DateConversion {
-        AS_DATE, AS_TIMESTAMP
-    }
 
     /**
      * Whether {@link #close()} reads the remaining rows and leaves the delegate open; see {@link #wrap(ResultSet, boolean)}.
@@ -334,8 +310,8 @@ final class ResultSetProxy implements ResultSet {
     }
 
     /**
-     * Releases cached metadata, column indexes and date conversion rules. If the underlying result set
-     * remains readable, subsequent {@code getObject} calls perform conversions without caching them.
+     * Releases cached metadata, column indexes and declared date types. If the underlying result set
+     * remains readable, subsequent {@code getObject} calls still convert values, without caching any of these.
      *
      * <p>Closing delegates to the underlying result set except for a MySQL streaming multiple-result wrapper
      * (see {@link #wrap(ResultSet, boolean)}), which reads the unread rows and leaves releasing the delegate to its statement,
@@ -347,9 +323,8 @@ final class ResultSetProxy implements ResultSet {
     @Override
     public void close() throws SQLException {
         closeCalled = true;
-        columnGetters = null;
-        columnGettersByLabel = null;
-        resolvedColumns = null;
+        columnIndexesByLabel = null;
+        declaredTimestampColumns = null;
         metaData = null;
 
         if (closeHandler != null) {
@@ -942,7 +917,7 @@ final class ResultSetProxy implements ResultSet {
     @Override
     public ResultSetMetaData getMetaData() throws SQLException {
         // WHY: Always delegate to delegate.getMetaData() to preserve driver side effects, closed-state errors, and
-        // per-call semantics, while opportunistically priming metaData so later getObject(...) calls skip a redundant
+        // per-call semantics, while opportunistically priming metaData so a later date read by getObject(...) skips a redundant
         // metadata round-trip. Guard with !closeCalled (which covers plain, readToEndOnClose, and closeHandler
         // wrappers alike) so post-close calls never re-cache a closed ResultSetMetaData.
         final ResultSetMetaData result = delegate.getMetaData();
@@ -952,77 +927,37 @@ final class ResultSetProxy implements ResultSet {
         return result;
     }
 
-    private ResultSetMetaData cachedMetaData() throws SQLException {
-        return metaData == null ? getMetaData() : metaData;
-    }
-
     /**
      * Retrieves the value of the designated column in the current row as an Object.
      *
      * <p>This method provides optimized retrieval with intelligent type handling:</p>
      * <ul>
-     *   <li>Caches the metadata used to interpret date values</li>
+     *   <li>Reads metadata only to interpret a date value, and caches the column's declared type</li>
      *   <li>Automatically converts Oracle-specific types ({@code oracle.sql.TIMESTAMP}, {@code oracle.sql.DATE}) to standard Java SQL types</li>
      *   <li>Handles Oracle {@code TIMESTAMPTZ}/{@code TIMESTAMPLTZ} columns via the driver's timezone-aware conversion</li>
      *   <li>Disambiguates between {@code DATE} and {@code TIMESTAMP} types using metadata when necessary</li>
      *   <li>Materializes {@link Blob} values to {@code byte[]} and {@link Clob} values to {@code String}</li>
      * </ul>
      *
-     * <p>Out-of-range indexes are passed to the driver. A SQL NULL returns {@code null} without
-     * establishing a date conversion rule. For other values, this method shares the column's date
-     * conversion rule with label-based reads and still reads each row with {@code getObject}.</p>
+     * <p>Every row is read with {@code getObject}, and out-of-range indexes are passed to the driver. The declared type
+     * of a column is looked up once, for its first date value, and shared with label-based reads.</p>
      *
-     * <p>If the driver returns {@code null} metadata, no date conversion rule is cached. A {@link Blob}
+     * <p>If the driver returns {@code null} metadata, it is asked again for the next date value. A {@link Blob}
      * or {@link Clob} is still materialized, and Oracle {@code TIMESTAMP}, {@code TIMESTAMPTZ},
      * {@code TIMESTAMPLTZ} and {@code DATE} values are converted to {@link Timestamp} because an Oracle
      * {@code DATE} carries a time of day. Other values are returned as read.</p>
      *
      * @param columnIndex the first column is 1, the second is 2, ...
      * @return the column value; if the value is SQL NULL, the value returned is {@code null}
-     * @throws SQLException if the {@code columnIndex} is not valid; if reading this result set's metadata fails; if converting an Oracle
+     * @throws SQLException if the {@code columnIndex} is not valid; if reading the metadata for a date value fails; if converting an Oracle
      *         date/timestamp value or materializing a returned {@link Blob} or {@link Clob} fails, including when the LOB is longer than {@link
      *         Integer#MAX_VALUE}; if the driver fails while executing {@code getObject} on the wrapped result set or this method is called on a
      *         closed result set
      */
     @Override
     public Object getObject(int columnIndex) throws SQLException {
-        if (columnGetters == null) {
-            final ResultSetMetaData metadata = cachedMetaData();
-
-            if (metadata == null) {
-                // Some drivers violate JDBC by returning null metadata. Without a column count the index cache is unavailable,
-                // but LOB and Oracle values are still converted as in the label form.
-                return readValue(columnIndex, null, null, null, true);
-            }
-
-            final int columnCount = metadata.getColumnCount();
-            if (columnCount < 0 || columnCount == Integer.MAX_VALUE) {
-                // Defective or legacy drivers may report negative or overflow column counts; skip index-array caching
-                // so neither new DateConversion[columnCount + 1] nor N.newHashMap(columnGetters.length - 1) fails.
-                return columnIndex <= 0 ? delegate.getObject(columnIndex) : readValue(columnIndex, null, metadata, null);
-            }
-            if (closeCalled) {
-                // A close handler can leave the cursor usable. Preserve the driver's read and conversion
-                // behavior without rebuilding caches that may never get another close() to clear them.
-                return columnIndex <= 0 || columnIndex > columnCount ? delegate.getObject(columnIndex) : readValue(columnIndex, null, metadata, null);
-            }
-            columnGetters = new DateConversion[columnCount + 1];
-            if (resolvedColumns != null) {
-                // Reuse temporal metadata already resolved by a label or one of its aliases.
-                for (final LabelGetter column : resolvedColumns.values()) {
-                    if (column.columnIndex > 0 && column.columnIndex <= columnCount) {
-                        columnGetters[column.columnIndex] = column.getter;
-                    }
-                }
-                resolvedColumns = null;
-            }
-        }
-
-        if (columnIndex <= 0 || columnIndex >= columnGetters.length) {
-            return delegate.getObject(columnIndex);
-        }
-
-        return readValue(columnIndex, null, metaData, columnGetters[columnIndex]);
+        // JDBC indexes start at 1: the driver rejects any other index, or its value for a driver-specific one is kept as is.
+        return columnIndex < 1 ? delegate.getObject(columnIndex) : readValue(columnIndex);
     }
 
     /**
@@ -1030,7 +965,8 @@ final class ResultSetProxy implements ResultSet {
      *
      * <p>This method provides optimized retrieval with intelligent type handling:</p>
      * <ul>
-     *   <li>Caches resolved column indexes and the metadata used to interpret date values</li>
+     *   <li>Caches resolved column indexes</li>
+     *   <li>Reads metadata only to interpret a date value, and caches the column's declared type</li>
      *   <li>Automatically converts Oracle-specific types ({@code oracle.sql.TIMESTAMP}, {@code oracle.sql.DATE}) to standard Java SQL types</li>
      *   <li>Handles Oracle {@code TIMESTAMPTZ}/{@code TIMESTAMPLTZ} columns via the driver's timezone-aware conversion</li>
      *   <li>Disambiguates between {@code DATE} and {@code TIMESTAMP} types using metadata when necessary</li>
@@ -1041,10 +977,8 @@ final class ResultSetProxy implements ResultSet {
      * {@link ResultSet#findColumn(String)} and caches that index, even when the value read is SQL NULL;
      * a failed resolution is not cached, so the next call resolves the label again. The cache is keyed
      * by the exact label string, so labels that differ only in case are resolved and cached separately.
-     * Labels resolving to the same column share its date conversion rule with each other and, once a valid
-     * column count is available, with {@link #getObject(int)}. If the driver returns {@code null}
-     * metadata, the label can still be resolved and cached. Values are converted as described in
-     * {@link #getObject(int)} without caching a date conversion rule.</p>
+     * Values are converted as described in {@link #getObject(int)}; labels resolving to the same column share
+     * its declared date type with each other and with that method.</p>
      *
      * <p>A {@code null} {@code columnLabel} is not rejected here: the label cache tolerates a
      * {@code null} key and the label is handed to {@link ResultSet#findColumn(String)}, so the
@@ -1054,53 +988,31 @@ final class ResultSetProxy implements ResultSet {
      *
      * @param columnLabel the label for the column specified with the SQL AS clause. If the SQL AS clause was not specified, then the label is the name of the column
      * @return the column value; if the value is SQL NULL, the value returned is {@code null}
-     * @throws SQLException if the {@code columnLabel} is not valid; if reading this result set's metadata fails; if
+     * @throws SQLException if the {@code columnLabel} is not valid; if reading the metadata for a date value fails; if
      *         converting an Oracle date/timestamp value or materializing a returned {@link Blob} or {@link Clob} fails, including when the LOB
      *         is longer than {@link Integer#MAX_VALUE}; if the driver fails while executing {@code getObject} on the wrapped result set or this
      *         method is called on a closed result set
      */
     @Override
     public Object getObject(String columnLabel) throws SQLException {
-        LabelGetter label = columnGettersByLabel == null ? null : columnGettersByLabel.get(columnLabel);
+        Integer columnIndex = columnIndexesByLabel == null ? null : columnIndexesByLabel.get(columnLabel);
 
-        if (label == null) {
-            final int index = delegate.findColumn(columnLabel);
-            // A driver callback can close the wrapper while resolving the label.
-            if (closeCalled) {
-                return readValue(index, null, null, null);
-            }
-            if (columnGettersByLabel == null) {
-                columnGettersByLabel = columnGetters != null && columnGetters.length > 1 ? N.newHashMap(columnGetters.length - 1) : new HashMap<>();
-            }
-            if (columnGetters == null) {
-                if (resolvedColumns == null) {
-                    resolvedColumns = new HashMap<>();
+        if (columnIndex == null) {
+            columnIndex = delegate.findColumn(columnLabel);
+
+            // Also covers a driver callback that closes the wrapper while resolving the label.
+            if (!closeCalled) {
+                if (columnIndexesByLabel == null) {
+                    columnIndexesByLabel = new HashMap<>();
                 }
-                label = resolvedColumns.computeIfAbsent(index, LabelGetter::new);
-            } else {
-                label = new LabelGetter(index);
+                columnIndexesByLabel.put(columnLabel, columnIndex);
             }
-            columnGettersByLabel.put(columnLabel, label);
         }
 
-        final int columnIndex = label.columnIndex;
-
-        if (columnGetters != null && columnIndex > 0 && columnIndex < columnGetters.length) {
-            label.getter = columnGetters[columnIndex];
-        }
-
-        return readValue(columnIndex, label, metaData, label.getter);
+        return readValue(columnIndex);
     }
 
-    private Object readValue(final int columnIndex, final LabelGetter label, final ResultSetMetaData knownMetadata, final DateConversion cachedGetter)
-            throws SQLException {
-        return readValue(columnIndex, label, knownMetadata, cachedGetter, false);
-    }
-
-    // noMetadata: the driver has just returned null metadata for this read. Asking again for a date would double the driver calls,
-    // and a failure of the second one would lose a value that was already read.
-    private Object readValue(final int columnIndex, final LabelGetter label, final ResultSetMetaData knownMetadata, final DateConversion cachedGetter,
-            final boolean noMetadata) throws SQLException {
+    private Object readValue(final int columnIndex) throws SQLException {
         // Even a declared DATE or TIMESTAMP column can return text, a LOB or another type on later rows.
         final Object value = delegate.getObject(columnIndex);
         if (value == null || value instanceof String || value instanceof Number || value instanceof Timestamp || value instanceof Boolean) {
@@ -1126,30 +1038,28 @@ final class ResultSetProxy implements ResultSet {
         }
 
         final boolean oracleDate = conversion == JdbcUtil.ColumnConversion.ORACLE_DATE;
-        if (cachedGetter == DateConversion.AS_DATE) {
-            return oracleDate ? delegate.getDate(columnIndex) : value;
+        Boolean declaredTimestamp = declaredTimestampColumns == null ? null : declaredTimestampColumns.get(columnIndex);
+        if (declaredTimestamp == null) {
+            final ResultSetMetaData metadata = metaData == null ? getMetaData() : metaData;
+            if (metadata == null) {
+                // Oracle DATE carries a time of day. Preserve it when no declaration is available.
+                return oracleDate ? delegate.getTimestamp(columnIndex) : value;
+            }
+
+            declaredTimestamp = JdbcUtil.isTimestampColumnClassName(JdbcUtil.declaredColumnClassName(metadata, columnIndex));
+            // A close handler can leave the cursor usable. Do not rebuild a cache that no other close() would clear.
+            if (!closeCalled) {
+                if (declaredTimestampColumns == null) {
+                    declaredTimestampColumns = new HashMap<>();
+                }
+                declaredTimestampColumns.put(columnIndex, declaredTimestamp);
+            }
         }
-        if (cachedGetter == DateConversion.AS_TIMESTAMP) {
+
+        if (declaredTimestamp) {
             return delegate.getTimestamp(columnIndex);
         }
-
-        // The index lookup may already have metadata that a closed wrapper cannot retain.
-        final ResultSetMetaData metadata = knownMetadata != null || noMetadata ? knownMetadata : cachedMetaData();
-        if (metadata == null) {
-            // Oracle DATE carries a time of day. Preserve it when no declaration is available.
-            return oracleDate ? delegate.getTimestamp(columnIndex) : value;
-        }
-
-        final boolean timestamp = JdbcUtil.isTimestampColumnClassName(JdbcUtil.declaredColumnClassName(metadata, columnIndex));
-        final Object result = timestamp ? delegate.getTimestamp(columnIndex) : oracleDate ? delegate.getDate(columnIndex) : value;
-        final DateConversion getter = timestamp ? DateConversion.AS_TIMESTAMP : DateConversion.AS_DATE;
-        if (label != null) {
-            label.getter = getter;
-        }
-        if (columnGetters != null && columnIndex > 0 && columnIndex < columnGetters.length) {
-            columnGetters[columnIndex] = getter;
-        }
-        return result;
+        return oracleDate ? delegate.getDate(columnIndex) : value;
     }
 
     /**

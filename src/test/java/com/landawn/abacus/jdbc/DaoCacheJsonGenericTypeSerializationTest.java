@@ -35,6 +35,7 @@ import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestInstance.Lifecycle;
@@ -3010,6 +3011,94 @@ public class DaoCacheJsonGenericTypeSerializationTest extends TestBase {
                 assertEquals(LinkedList.class, dao.listObjectLists("objectList").getFirst().getClass());
             } finally {
                 GEN_RESULTS.remove();
+            }
+        }
+
+        public interface OpenKeyTypeDao extends UncheckedNonUpdateCrudDao<GenEntity, Long, OpenKeyTypeDao> {
+            @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+            @com.landawn.abacus.jdbc.annotation.MappedByKey("tags")
+            @com.landawn.abacus.jdbc.annotation.Query("SELECT id, tags FROM gen_entity")
+            Map<List<?>, GenEntity> byWildcardList();
+
+            @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+            @com.landawn.abacus.jdbc.annotation.MappedByKey("tags")
+            @com.landawn.abacus.jdbc.annotation.Query("SELECT id, tags FROM gen_entity")
+            Map<List<? extends Number>, GenEntity> byBoundedWildcardList();
+
+            @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+            @com.landawn.abacus.jdbc.annotation.MappedByKey("tags")
+            @com.landawn.abacus.jdbc.annotation.Query("SELECT id, tags FROM gen_entity")
+            Map<List<Object>, GenEntity> byObjectList();
+        }
+
+        @lombok.Data
+        public static class OpenValueEntity {
+            @Id
+            private long id;
+            private Map<Long, Object> tags;
+        }
+
+        public interface OpenValueTypeDao extends UncheckedNonUpdateCrudDao<OpenValueEntity, Long, OpenValueTypeDao> {
+            @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+            @com.landawn.abacus.jdbc.annotation.MappedByKey("tags")
+            @com.landawn.abacus.jdbc.annotation.Query("SELECT id, tags FROM open_value_entity")
+            Map<Map<Long, Object>, OpenValueEntity> byDeclaredMap();
+
+            @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+            @com.landawn.abacus.jdbc.annotation.MappedByKey("tags")
+            @com.landawn.abacus.jdbc.annotation.Query("SELECT id, tags FROM open_value_entity")
+            Map<Map<?, ?>, OpenValueEntity> byWildcardMap();
+
+            @CacheResult(enabled = true, serialization = CacheSerialization.JSON)
+            @com.landawn.abacus.jdbc.annotation.MappedByKey("tags")
+            @com.landawn.abacus.jdbc.annotation.Query("SELECT id, tags FROM open_value_entity")
+            Map<Object, OpenValueEntity> byObject();
+        }
+
+        // Only the value type of the property is open: the Long keys must not come back as Strings, as a raw Map returns them.
+        @Test
+        void mappedByKey_openPropertyValueType_keepsItsKeyTypeOnCacheHit() throws SQLException {
+            final org.h2.jdbcx.JdbcDataSource ds = new org.h2.jdbcx.JdbcDataSource();
+            ds.setURL("jdbc:h2:mem:dao_cache_json_open_value_type");
+
+            try (Connection conn = ds.getConnection();
+                    Statement st = conn.createStatement()) {
+                st.execute("CREATE TABLE open_value_entity (id BIGINT PRIMARY KEY, tags VARCHAR(100))");
+                st.execute("INSERT INTO open_value_entity (id, tags) VALUES (7, '{\"1\": \"a\"}')");
+
+                final OpenValueTypeDao dao = JdbcUtil.createDao(OpenValueTypeDao.class, ds);
+                final Set<Map<Long, String>> keys = Set.of(Map.of(1L, "a"));
+
+                for (int call = 0; call < 2; call++) {
+                    assertEquals(keys, dao.byDeclaredMap().keySet());
+                    assertEquals(keys, dao.byWildcardMap().keySet());
+                    assertEquals(keys, dao.byObject().keySet());
+                }
+            }
+        }
+
+        // The Long elements of the keys came back as Integers on a cache hit, so the key of the first result was not found.
+        @Test
+        @Tag("integration")
+        void mappedByKey_openDeclaredElementType_keepsPropertyElementTypeOnCacheHit() throws SQLException {
+            final org.h2.jdbcx.JdbcDataSource ds = new org.h2.jdbcx.JdbcDataSource();
+            ds.setURL("jdbc:h2:mem:dao_cache_json_open_key_type");
+
+            // Keeps the in-memory database alive for the DAO's own connections.
+            try (Connection conn = ds.getConnection();
+                    Statement st = conn.createStatement()) {
+                st.execute("CREATE TABLE gen_entity (id BIGINT PRIMARY KEY, tags VARCHAR(100))");
+                st.execute("INSERT INTO gen_entity (id, tags) VALUES (7, '[1, 2]')");
+
+                final OpenKeyTypeDao dao = JdbcUtil.createDao(OpenKeyTypeDao.class, ds);
+                final List<Long> key = List.of(1L, 2L);
+
+                for (int call = 0; call < 2; call++) {
+                    assertEquals(Set.of(key), dao.byWildcardList().keySet());
+                    assertEquals(Set.of(key), dao.byBoundedWildcardList().keySet());
+                    assertEquals(Set.of(key), dao.byObjectList().keySet());
+                    assertEquals(7, dao.byWildcardList().get(key).getId());
+                }
             }
         }
 

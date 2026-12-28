@@ -1130,7 +1130,7 @@ class JdbcUtilResourceCleanupTest extends JdbcUtilTestSupport {
             final AssertionError failure = new AssertionError("fatal cleanup");
             doThrow(failure).when(stmt).clearParameters();
 
-            assertSame(failure, assertThrows(AssertionError.class, () -> JdbcUtil.clearParameters(stmt)));
+            assertSame(failure, assertThrows(AssertionError.class, () -> JdbcUtil.clearParameters(stmt, null)));
         }
 
         @Test
@@ -1166,7 +1166,7 @@ class JdbcUtilResourceCleanupTest extends JdbcUtilTestSupport {
             final ResultSet driverResult = mock(ResultSet.class);
             when(stmt.executeQuery()).thenReturn(driverResult);
 
-            JdbcUtil.clearParameters(null);
+            JdbcUtil.clearParameters(null, null);
             try (ResultSet result = JdbcUtil.executeQuery(stmt)) {
                 JdbcUtil.executeUpdate(stmt);
                 JdbcUtil.executeLargeUpdate(stmt);

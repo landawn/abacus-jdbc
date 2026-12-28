@@ -817,9 +817,11 @@ public final class JoinInfo {
         for (final PropInfo prop : srcPropInfos) {
             names.add(prop.name);
             normalize = normalize || prop.clazz.isArray() || BigDecimal.class.isAssignableFrom(prop.clazz) || DaoUtil.hasIdentityKeyType(prop.clazz);
-            // Decimal scales are already handled by comparisonKey without an additional SQL lookup.
-            verifyAliases = verifyAliases || (!BigDecimal.class.equals(prop.clazz) && DaoUtil.mayHaveKeyAliasesFor(prop));
-            checkUnmatched = checkUnmatched || DaoUtil.mayMatchOutsideHintFor(prop);
+            final boolean outsideHint = DaoUtil.mayMatchOutsideHintFor(prop);
+            // Decimal scales are already handled by comparisonKey without an additional SQL lookup. A decimal with
+            // a custom @Type is not exempt: its binding can round, so different values can match the same row.
+            verifyAliases = verifyAliases || outsideHint || (!BigDecimal.class.equals(prop.clazz) && DaoUtil.mayHaveKeyAliasesFor(prop));
+            checkUnmatched = checkUnmatched || outsideHint;
         }
         sourcePropNames = Collections.unmodifiableList(names);
         normalizeJoinKeys = normalize;

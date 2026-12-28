@@ -33,6 +33,7 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
@@ -57,6 +58,7 @@ import com.landawn.abacus.jdbc.dao.ReadOnlyCrudJoinEntityHelper;
 import com.landawn.abacus.jdbc.dao.UncheckedReadOnlyCrudDao;
 import com.landawn.abacus.jdbc.dao.UncheckedReadOnlyCrudJoinEntityHelper;
 import com.landawn.abacus.query.Filters;
+import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.stream.Stream;
 
 @Tag("2025")
@@ -445,6 +447,112 @@ class JoinedReadDeliveryTest extends DaoImplAnnotatedQueryTestSupport {
         when(rows.next()).thenReturn(true).thenThrow(new SQLException("next row"));
         assertThrows(UncheckedSQLException.class, () -> dao.stream(null, Entry.class, Filters.gt("id", 0)).toList());
         verify(parent).free();
+    }
+
+    /** Loads the associations of a joined read on other threads, one after the other. */
+    public interface WorkerFolders extends ReadOnlyCrudDao<Folder, Long, WorkerFolders>, ReadOnlyCrudJoinEntityHelper<Folder, Long, WorkerFolders> {
+        @Override
+        default void loadAllJoinEntities(final Collection<Folder> entities) throws SQLException {
+            loadAllJoinEntities(entities, command -> {
+                final Thread worker = new Thread(command);
+                worker.start();
+                try {
+                    worker.join();
+                } catch (final InterruptedException e) {
+                    throw new IllegalStateException(e);
+                }
+            });
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "list", "stream" })
+    void aFailedJoinedReadReleasesChildrenLoadedOnAWorker(final String method) throws SQLException {
+        final WorkerFolders dao = create(WorkerFolders.class);
+        final Blob parent = mock(Blob.class);
+        final Blob child = mock(Blob.class);
+        parents(parent, null);
+        final ResultSet entries = children(child, parent);
+        final SQLException failure = new SQLException("notes");
+        when(statement.executeQuery()).thenReturn(rows, entries).thenThrow(failure);
+
+        if ("stream".equals(method)) {
+            assertSame(failure,
+                    assertThrows(UncheckedSQLException.class, () -> dao.stream(null, true, Filters.gt("id", 0)).toList()).getCause());
+        } else {
+            assertSame(failure, assertThrows(SQLException.class, () -> dao.list(null, true, Filters.gt("id", 0))));
+        }
+
+        verify(parent).free();
+        verify(child).free();
+    }
+
+    @Test
+    void aSuccessfulJoinedReadKeepsChildrenLoadedOnAWorker() throws SQLException {
+        final WorkerFolders dao = create(WorkerFolders.class);
+        final Blob parent = mock(Blob.class);
+        final Blob shared = mock(Blob.class);
+        final Blob unmatched = mock(Blob.class);
+        parents(parent, null);
+        final ResultSet entries = children(shared, unmatched);
+        final ResultSet notes = children(shared, parent);
+        when(entries.getLong(1)).thenReturn(8L, 9L);
+        when(notes.getLong(1)).thenReturn(1L, 9L);
+        when(rows.next()).thenReturn(true, true, false);
+        when(rows.getBlob(2)).thenReturn(parent, (Blob) null);
+        when(statement.executeQuery()).thenReturn(rows, entries, notes);
+
+        final List<Folder> folders = dao.list(null, true, Filters.gt("id", 0));
+
+        assertSame(shared, folders.getFirst().getNotes().getFirst().getContent());
+        verify(parent, never()).free();
+        verify(shared, never()).free();
+        verify(unmatched).free();
+    }
+
+    @Test
+    void aPartialStreamReleasesUndeliveredChildrenLoadedOnAWorker() throws SQLException {
+        final WorkerFolders dao = create(WorkerFolders.class);
+        final Blob first = mock(Blob.class);
+        final Blob second = mock(Blob.class);
+        parents(null, mock(Blob.class));
+        final ResultSet entries = children(first, second);
+        final ResultSet notes = children(null, null);
+        when(statement.executeQuery()).thenReturn(rows, entries, notes);
+
+        try (Stream<Folder> stream = dao.stream(null, true, Filters.gt("id", 0))) {
+            assertSame(first, stream.first().get().getEntries().getFirst().getContent());
+        }
+
+        verify(first, never()).free();
+        verify(second).free();
+    }
+
+    public interface ParallelFolders extends ReadOnlyCrudDao<Folder, Long, ParallelFolders>, ReadOnlyCrudJoinEntityHelper<Folder, Long, ParallelFolders> {
+        @Override
+        default Stream<Folder> stream(final Collection<String> selectPropNames, final Condition cond) {
+            return stream(cond).parallel(4);
+        }
+    }
+
+    @Test
+    void aStreamOverrideCanReturnAParallelStream() throws SQLException {
+        final ParallelFolders dao = create(ParallelFolders.class);
+        final int count = 5 * JdbcUtil.DEFAULT_BATCH_SIZE;
+        final Blob shared = mock(Blob.class);
+        final AtomicInteger position = new AtomicInteger();
+        parents(shared, null);
+        when(rows.next()).thenAnswer(ignored -> position.incrementAndGet() <= count);
+        when(rows.getLong(1)).thenAnswer(ignored -> (long) position.get());
+        when(rows.getBlob(2)).thenReturn(shared);
+        final ResultSet none = mock(ResultSet.class);
+        final ResultSetMetaData childColumns = children(null, null).getMetaData();
+        when(none.getMetaData()).thenReturn(childColumns);
+        final AtomicInteger queries = new AtomicInteger();
+        when(statement.executeQuery()).thenAnswer(ignored -> queries.getAndIncrement() == 0 ? rows : none);
+
+        assertEquals(count, dao.stream(null, Entry.class, Filters.gt("id", 0)).toList().size());
+        verify(shared, never()).free();
     }
 
     @Test

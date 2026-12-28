@@ -115,6 +115,26 @@ class CallableQueryTest extends CallableQueryTestSupport {
         }
     }
 
+    // Whether a procedure returns a result set must not decide if an extractor may set its fetch hints.
+    @Test
+    void emptyResultSet_acceptsFetchHintsOfAnExtractor() throws SQLException {
+        final CallableStatement statement = mock(CallableStatement.class);
+        when(statement.getUpdateCount()).thenReturn(-1);
+        try (CallableQuery query = new CallableQuery(statement)) {
+            final Boolean hasRows = query.query(rs -> {
+                rs.setFetchSize(500);
+                rs.setFetchDirection(ResultSet.FETCH_FORWARD);
+                assertThrows(SQLException.class, () -> rs.setFetchSize(-1));
+                assertThrows(SQLException.class, () -> rs.setFetchDirection(ResultSet.FETCH_REVERSE));
+                final boolean hasRow = rs.next();
+                rs.close();
+                assertThrows(SQLException.class, () -> rs.setFetchSize(500));
+                return hasRow;
+            });
+            assertFalse(hasRows);
+        }
+    }
+
     @Test
     void emptyResultSet_unwrapAndIsWrapperFor_handleNullAndValidClassesPerJdbcContract() throws Exception {
         final CallableStatement statement = mock(CallableStatement.class);

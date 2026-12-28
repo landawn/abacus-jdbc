@@ -34,6 +34,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.MockedStatic;
 import org.springframework.beans.factory.config.ConfigurableBeanFactory;
 import org.springframework.context.ApplicationContext;
@@ -454,6 +456,42 @@ class JdbcHandlerFactoryTest extends JdbcTestSupport {
         }
     }
 
+    /** getOrCreate then returns an instance without injected dependencies. Only the log can tell that there was a bean. */
+    @ParameterizedTest
+    @CsvSource({ "brokenByType, 1", "brokenByName, 1", "ambiguous, 1", "ambiguousButNamed, 0", "missing, 0" })
+    void aSpringBeanThatCannotBeSuppliedIsReportedOnce(final String kind, final int warnings) {
+        final String qualifier = UnavailableHandler.class.getCanonicalName();
+        final java.util.function.Supplier<UnavailableHandler> broken = () -> {
+            throw new IllegalStateException("cannot create the bean");
+        };
+        final AtomicInteger logged = new AtomicInteger();
+        try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext()) {
+            context.registerBean(SpringApplicationContext.class);
+            if (kind.startsWith("broken")) {
+                // The type of a bean registered by name only is unknown to the lookup by type.
+                final boolean named = "brokenByName".equals(kind);
+                context.registerBean(named ? qualifier : "broken", named ? (Class) Object.class : UnavailableHandler.class, (java.util.function.Supplier) broken,
+                        definition -> definition.setLazyInit(true));
+            } else if (kind.startsWith("ambiguous")) {
+                context.registerBean("one", UnavailableHandler.class, UnavailableHandler::new);
+                context.registerBean("ambiguous".equals(kind) ? "two" : qualifier, UnavailableHandler.class, UnavailableHandler::new);
+            }
+            context.refresh();
+
+            FailingLogAppender.withAppender(JdbcUtil.class, "Failed to look up handler " + qualifier, logged, () -> {
+            }, () -> {
+                final Handler<?> handler = HandlerFactory.getOrCreate(UnavailableHandler.class);
+                if ("ambiguousButNamed".equals(kind)) {
+                    assertSame(context.getBean(qualifier), handler);
+                }
+                assertSame(handler, HandlerFactory.getOrCreate(UnavailableHandler.class));
+            });
+        } finally {
+            HandlerFactory.unregister(qualifier);
+        }
+        assertEquals(warnings, logged.get());
+    }
+
     @Test
     void beanOfAnotherTypeUnderTheClassNameIsIgnored() {
         try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext()) {
@@ -792,6 +830,9 @@ class JdbcHandlerFactoryTest extends JdbcTestSupport {
     }
 
     public record ExplicitHandler(int id) implements Jdbc.Handler<Object> {
+    }
+
+    public static final class UnavailableHandler implements Jdbc.Handler<Object> {
     }
 
     public static final class ContendedHandler implements Jdbc.Handler<Object> {

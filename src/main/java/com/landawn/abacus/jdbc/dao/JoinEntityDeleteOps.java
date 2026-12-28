@@ -51,6 +51,11 @@ import com.landawn.abacus.util.Throwables;
  * An empty property selection at the time of the copy returns zero after argument validation
  * and does not start a transaction. Keep the join key values on the owners stable until deletion finishes.</p>
  *
+ * <p>The sequential overloads delete several properties in the given order. {@code deleteAllJoinEntities} uses the order in
+ * which the entity class declares them. A many-to-many property finds its rows through the junction table, so it must come
+ * before a property that maps the junction table itself: once the junction rows are deleted, it matches nothing and the
+ * referenced rows stay. Outside a transaction, the parallel overloads guarantee no order.</p>
+ *
  * <p>Within a {@link com.landawn.abacus.jdbc.JdbcUtil#openDaoCacheScope() cache scope}, a join
  * delete invalidates entries for the source and referenced tables, including any junction tables
  * mapped to that target by the source DAO. The database handles any cascading deletes.</p>

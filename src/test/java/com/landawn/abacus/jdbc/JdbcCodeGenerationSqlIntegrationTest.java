@@ -109,6 +109,29 @@ class JdbcCodeGenerationSqlIntegrationTest extends JdbcCodeGenerationUtilTestSup
         }
     }
 
+    // A Java keyword is an ordinary parameter name for ParsedSql, so a column of that name does not prevent named SQL.
+    @Test
+    void namedSqlSupportsColumnsNamedLikeJavaKeywords() throws SQLException {
+        try (Connection conn = java.sql.DriverManager.getConnection("jdbc:h2:mem:keyword_parameter_columns", "sa", "");
+             Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE ticket (id INT PRIMARY KEY, class VARCHAR(10), package INT)");
+
+            final String insertSql = JdbcCodeGenerationUtil.generateNamedInsertSql(conn, "ticket");
+            assertEquals("INSERT INTO ticket(ID, CLASS, PACKAGE) VALUES (:id, :class, :package)", insertSql);
+            assertEquals(1, JdbcUtil.prepareNamedQuery(conn, insertSql).setParameters(java.util.Map.of("id", 1, "class", "first", "package", 7)).update());
+
+            final String updateSql = JdbcCodeGenerationUtil.generateNamedUpdateSql(conn, "ticket", "id");
+            assertEquals("UPDATE ticket SET CLASS = :class, PACKAGE = :package WHERE ID = :id", updateSql);
+            assertEquals(1, JdbcUtil.prepareNamedQuery(conn, updateSql).setParameters(java.util.Map.of("id", 1, "class", "second", "package", 8)).update());
+
+            try (java.sql.ResultSet rs = stmt.executeQuery("SELECT class, package FROM ticket")) {
+                assertTrue(rs.next());
+                assertEquals("second", rs.getString(1));
+                assertEquals(8, rs.getInt(2));
+            }
+        }
+    }
+
     // Pins the multi-key generateUpdateSql/generateNamedUpdateSql Javadoc examples: only the key columns (and the excluded
     // columns) are dropped from SET; a column referenced only by the additional where clause, such as version, is still set.
     @Test

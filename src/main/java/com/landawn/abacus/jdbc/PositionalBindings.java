@@ -52,6 +52,7 @@ final class PositionalBindings {
         this(statement, null);
     }
 
+    /** Binds as {@link #PositionalBindings(PreparedStatement)} does, reporting each value to {@code inputs} unless it is {@code null}. */
     PositionalBindings(final PreparedStatement statement, final JdbcUtil.HandleProtection inputs) {
         query = null;
         this.inputs = inputs;

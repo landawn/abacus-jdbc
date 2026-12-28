@@ -23,8 +23,6 @@ import java.util.concurrent.RejectedExecutionException;
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.exception.UncheckedSQLException;
-import com.landawn.abacus.jdbc.cs;
-import com.landawn.abacus.util.N;
 
 /**
  * Delete-side view of {@link UncheckedJoinEntityHelper}: the join-entity <i>delete</i> operations
@@ -45,6 +43,11 @@ import com.landawn.abacus.util.N;
  * validated names and owners even if a routing or executor callback changes the supplied collections.
  * An empty property selection at the time of the copy returns zero after argument validation
  * and does not start a transaction. Keep the join key values on the owners stable until deletion finishes.</p>
+ *
+ * <p>The sequential overloads delete several properties in the given order. {@code deleteAllJoinEntities} uses the order in
+ * which the entity class declares them. A many-to-many property finds its rows through the junction table, so it must come
+ * before a property that maps the junction table itself: once the junction rows are deleted, it matches nothing and the
+ * referenced rows stay. Outside a transaction, the parallel overloads guarantee no order.</p>
  *
  * <p>Within a {@link com.landawn.abacus.jdbc.JdbcUtil#openDaoCacheScope() cache scope}, a join
  * delete invalidates entries for the source and referenced tables, including any junction tables
@@ -541,11 +544,10 @@ sealed interface UncheckedJoinEntityDeleteOps<T, TD extends UncheckedDao<T, TD>>
     @Override
     default int deleteAllJoinEntities(final T entity, final boolean inParallel) throws IllegalArgumentException, IllegalStateException,
             RejectedExecutionException, UncheckedInterruptedException, UncheckedSQLException, ArithmeticException {
-        if (inParallel) {
-            N.checkArgNotNull(entity, cs.entity);
-            return deleteAllJoinEntities(entity, executor());
-        } else {
-            return deleteAllJoinEntities(entity);
+        try {
+            return JoinEntityDeleteOps.super.deleteAllJoinEntities(entity, inParallel);
+        } catch (final SQLException e) {
+            throw new UncheckedSQLException(e);
         }
     }
 

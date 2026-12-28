@@ -1614,7 +1614,7 @@ public class JdbcUtilIntegrationTest extends TestBase {
         try (Connection conn = ds.getConnection();
              Statement stmt = conn.createStatement();
              ResultSet rs = stmt.executeQuery("SELECT qty FROM widget WHERE name = 'adv' ORDER BY qty")) {
-            final ObjIteratorEx<Integer> iter = JdbcUtil.iterate(rs, (Jdbc.RowMapper<Integer>) r -> r.getInt(1), null);
+            final ObjIteratorEx<Integer> iter = JdbcUtil.iterate(rs, (Jdbc.RowMapper<Integer>) r -> r.getInt(1));
 
             iter.advance(2);
             assertEquals(3, iter.next());
@@ -1628,7 +1628,7 @@ public class JdbcUtilIntegrationTest extends TestBase {
         try (Connection conn = ds.getConnection();
              Statement stmt = conn.createStatement();
              ResultSet rs = stmt.executeQuery("SELECT qty FROM widget WHERE name = 'adv' ORDER BY qty")) {
-            final ObjIteratorEx<Integer> iter = JdbcUtil.iterate(rs, (Jdbc.BiRowMapper<Integer>) (r, labels) -> r.getInt(1), null);
+            final ObjIteratorEx<Integer> iter = JdbcUtil.iterate(rs, (Jdbc.BiRowMapper<Integer>) (r, labels) -> r.getInt(1));
 
             assertTrue(iter.hasNext());
             iter.advance(3); // the fetched row plus two more

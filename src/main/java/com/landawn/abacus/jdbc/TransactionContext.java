@@ -25,6 +25,7 @@ import java.sql.SQLException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -321,18 +322,11 @@ final class TransactionContext {
      * {@link VirtualMachineError}, which is returned with {@code primaryFailure} suppressed: suppressed under it, an
      * {@code OutOfMemoryError} of the appender was reported as an ordinary failure.
      *
+     * @param primaryFailure the failure already propagating, must not be {@code null}
      * @return the failure to propagate: {@code primaryFailure}, or an appender {@code VirtualMachineError}
      */
     private Throwable warnWithPrimaryFailure(final Throwable failure, final String template, final Throwable primaryFailure) {
-        try {
-            logSafely(() -> logger.warn(failure, template, _timedId));
-        } catch (final Throwable logError) { //NOSONAR - appender Error must not replace primaryFailure or skip cleanup
-            if (primaryFailure != null || logError instanceof VirtualMachineError) {
-                return mergePreservingVmError(primaryFailure, logError);
-            }
-        }
-
-        return primaryFailure;
+        return logCapturingError(() -> logger.warn(failure, template, _timedId), primaryFailure);
     }
 
     /**
@@ -432,7 +426,7 @@ final class TransactionContext {
      * before. Any thread passes, so such a stream must not be handed to another thread that consumes it while the owner thread
      * goes on using the connection.
      *
-     * @throws IllegalStateException if a transaction of its own has completed, or, for a transaction participating in a
+     * @throws IllegalStateException if a transaction of its own is completing or has completed, or, for a transaction participating in a
      *         Spring-managed transaction, that Spring transaction is known to have completed or to run its completion
      *         callbacks (see {@link #hasParticipatedTransactionCompleted()}); the scope's own completion does not stop a query
      *         from running on Spring's connection
@@ -1041,9 +1035,10 @@ final class TransactionContext {
         // No check that the status is ACTIVE here: while a scope is open, the transaction is ACTIVE or MARKED_ROLLBACK (every
         // completion exits the scopes before it changes the status), and the check, made after this scope had been exited,
         // would have left the connection unreleased.
+        // logFailure is null here: only the exit of a leaked or nested scope logs, and both cases have returned or thrown.
 
         if (_springParticipating) {
-            completeParticipation(logFailure);
+            completeParticipation();
         } else {
             commitConnection();
         }
@@ -1052,10 +1047,8 @@ final class TransactionContext {
     /**
      * Completes the outermost commit of a participating transaction, whose work the Spring-managed transaction commits or
      * rolls back when it completes.
-     *
-     * @param earlierLogFailure the appender failures collected so far, or {@code null}
      */
-    private void completeParticipation(final Throwable earlierLogFailure) {
+    private void completeParticipation() {
         if (hasParticipatedTransactionCompleted()) {
             // WHY: a scope left open past the Spring transaction it participates in (no commit() before that transaction
             // completed, or before its completion callbacks, where Spring still binds its connection) reported COMMITTED,
@@ -1073,7 +1066,7 @@ final class TransactionContext {
 
         // Recorded here only when Spring's transaction synchronization was not active: its outcome can't be observed.
         Throwable logFailure = discardLocalRollbackActions(
-                "Spring transaction synchronization is not active, so they can't run if the Spring-managed transaction is rolled back", earlierLogFailure);
+                "Spring transaction synchronization is not active, so they can't run if the Spring-managed transaction is rolled back", null);
         logFailure = logCapturingError(
                 () -> logger.info("Completed transaction(id={}); the Spring-managed transaction it participates in decides its outcome", _timedId), logFailure);
         logFailure = completeAfter(null, logFailure);
@@ -1779,37 +1772,23 @@ final class TransactionContext {
 
     private boolean sharesIntermediateLocalSpringResource(final Object directBound, final Object unwrappedBound) {
         try {
+            // A proxy can be retargeted after the capture, also into a cycle.
+            final Map<javax.sql.DataSource, Boolean> visited = new IdentityHashMap<>(4);
             javax.sql.DataSource current = _ds;
-            java.util.IdentityHashMap<javax.sql.DataSource, Boolean> visited = null;
-            while (true) {
-                final javax.sql.DataSource next;
-                if (current instanceof final org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy proxy) {
-                    next = proxy.getTargetDataSource();
-                } else if (current instanceof final org.springframework.core.InfrastructureProxy alias
-                        && alias.getWrappedObject() instanceof final org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy proxy) {
-                    next = proxy.getTargetDataSource();
-                } else {
-                    return false;
-                }
-                if (next == null || next == _ds) {
-                    return false;
-                }
-                if (visited == null) {
-                    visited = new java.util.IdentityHashMap<>(4);
-                    visited.put(_ds, Boolean.TRUE);
-                }
-                if (visited.put(next, Boolean.TRUE) != null) {
-                    return false;
-                }
-                final Object held = _localSpringBinding.resourceFor(next);
+
+            while (current != null && visited.put(current, Boolean.TRUE) == null) {
+                current = JdbcUtil.springTransactionAwareTarget(current);
+                final Object held = current == null || current == _ds ? null : _localSpringBinding.resourceFor(current);
+
                 if (held != null && (held == directBound || held == unwrappedBound)) {
                     return true;
                 }
-                current = next;
             }
         } catch (final LinkageError e) {
-            return false;
+            // The proxy class cannot be loaded: no further layer can be read.
         }
+
+        return false;
     }
 
     /**

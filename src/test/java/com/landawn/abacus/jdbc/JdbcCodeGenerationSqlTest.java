@@ -605,6 +605,22 @@ class JdbcCodeGenerationSqlTest extends JdbcCodeGenerationUtilTestSupport {
         Mockito.verify(databaseMetaData, Mockito.never()).getIdentifierQuoteString();
     }
 
+    // With lower_case_table_names=1 the drivers report lower-case storage, which applies to table names only.
+    @ParameterizedTest
+    @ValueSource(strings = { "MySQL", "MariaDB" })
+    void mixedCaseColumnsAreAcceptedWhenMySqlStoresTableNamesInLowerCase(final String product) throws SQLException {
+        when(databaseMetaData.getDatabaseProductName()).thenReturn(product);
+        when(databaseMetaData.storesLowerCaseIdentifiers()).thenReturn(true);
+        when(resultSetMetaData.getColumnLabel(2)).thenReturn("createdAt");
+        when(resultSetMetaData.getColumnLabel(3)).thenReturn("STATUS");
+
+        assertEquals("SELECT id, createdAt, STATUS FROM order_history", JdbcCodeGenerationUtil.generateSelectSql(connection, "order_history"));
+        assertEquals("INSERT INTO order_history(id, createdAt, STATUS) VALUES (?, ?, ?)",
+                JdbcCodeGenerationUtil.generateInsertSql(connection, "order_history"));
+        assertEquals("UPDATE order_history SET id = :id, STATUS = :status WHERE createdAt = :createdAt",
+                JdbcCodeGenerationUtil.generateNamedUpdateSql(connection, "order_history", "createdAt"));
+    }
+
     @Test
     public void testGenerateNamedInsertSql_AllColumnsExcluded_Throws() {
         assertThrows(IllegalArgumentException.class,

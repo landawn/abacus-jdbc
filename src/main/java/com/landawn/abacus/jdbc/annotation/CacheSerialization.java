@@ -106,6 +106,9 @@ public enum CacheSerialization {
      *
      * <p>A JDBC {@link java.sql.Timestamp} retains its nanoseconds in both keys and copies. The DAO adapts
      * Kryo's stock date serializer only in its own parsers, preserving application-provided serializers.
+     * A driver's subclass of {@code Timestamp}, {@link java.sql.Date} or {@link java.sql.Time}, such as pgjdbc's
+     * {@code PGTimestamp}, is copied by its {@code clone()}, and a call with an argument that is or holds one is not cached,
+     * because the state it adds (a time zone) is unknown to the key.
      * A {@link java.util.UUID}, for which Kryo installs no serializer, is adapted the same way, so that it needs no
      * {@code --add-opens java.base/java.util=ALL-UNNAMED}.</p>
      *

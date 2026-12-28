@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -68,6 +69,7 @@ import com.landawn.abacus.jdbc.annotation.MappedByKey;
 import com.landawn.abacus.jdbc.annotation.MergedById;
 import com.landawn.abacus.jdbc.annotation.PrefixFieldMapping;
 import com.landawn.abacus.jdbc.annotation.Query;
+import com.landawn.abacus.jdbc.annotation.RefreshCache;
 import com.landawn.abacus.jdbc.annotation.Transactional;
 import com.landawn.abacus.jdbc.dao.CrudDao;
 import com.landawn.abacus.jdbc.dao.Dao;
@@ -666,13 +668,16 @@ class DaoImplAnnotatedResultTest extends DaoImplAnnotatedQueryTestSupport {
     @CsvSource({ "query,true,false", "query,true,true", "query,false,false", "queryColumns,true,false", "queryColumns,true,true", "queryColumns,false,true",
             "single,true,false", "single,true,true", "single,false,false", "unique,true,false", "unique,false,true", "singleNonNull,true,false",
             "singleNonNull,false,false", "uniqueNonNull,true,true", "uniqueNonNull,false,false", "singleMapper,true,false", "singleMapper,false,false",
-            "uniqueMapper,true,true", "uniqueMapper,false,false" })
+            "uniqueMapper,true,true", "uniqueMapper,false,false", "first,true,false", "first,false,false", "first,false,true", "firstColumns,false,false",
+            "one,true,true", "one,false,false", "oneByType,false,false", "oneColumns,true,false", "list,true,false", "list,true,true",
+            "list,false,false", "listColumns,false,false", "listFiltered,true,false", "listFiltered,false,false" })
     void rejectedBuiltInRead_keepsTheHandleBoundByTheCaller(final String read, final boolean echoed, final boolean cacheScope) throws SQLException {
         final RejectedHandleDao dao = create(RejectedHandleDao.class);
         final Blob input = mock(Blob.class);
         final Blob returned = echoed ? input : mock(Blob.class);
         final Condition cond = Filters.eq("payload", input);
         final Jdbc.RowMapper<Blob> mapper = Jdbc.Columns.ColumnOne.GET_BLOB;
+        final Jdbc.BiRowMapper<Blob> biMapper = mapper.toBiRowMapper();
         when(columns.getColumnLabel(1)).thenReturn("payload");
         when(rows.next()).thenReturn(true, false);
         when(rows.getBlob(1)).thenReturn(returned);
@@ -688,6 +693,14 @@ class DaoImplAnnotatedResultTest extends DaoImplAnnotatedQueryTestSupport {
                     case "uniqueNonNull" -> dao.queryForUniqueNonNull("payload", cond, Blob.class);
                     case "singleMapper" -> dao.queryForSingleNonNull("payload", cond, mapper);
                     case "uniqueMapper" -> dao.queryForUniqueNonNull("payload", cond, mapper);
+                    case "first" -> dao.findFirst(cond, mapper);
+                    case "firstColumns" -> dao.findFirst(List.of("payload"), cond, biMapper);
+                    case "one" -> dao.findOnlyOne(cond, biMapper);
+                    case "oneByType" -> dao.findOnlyOne(cond, Jdbc.BiRowMapper.to(Blob.class));
+                    case "oneColumns" -> dao.findOnlyOne(List.of("payload"), cond, mapper);
+                    case "list" -> dao.list(cond, mapper);
+                    case "listColumns" -> dao.list(List.of("payload"), cond, biMapper);
+                    case "listFiltered" -> dao.list(List.of("payload"), cond, rs -> true, mapper);
                     default -> throw new AssertionError(read);
                 }
             });
@@ -699,6 +712,63 @@ class DaoImplAnnotatedResultTest extends DaoImplAnnotatedQueryTestSupport {
         if (!echoed) {
             verify(returned).free();
         }
+    }
+
+    // A callback lends its handle to the caller's own code, so a rejected read leaves it open.
+    @ParameterizedTest
+    @ValueSource(strings = { "first", "one", "list" })
+    void rejectedBuiltInRead_keepsTheHandleReadByACallback(final String read) throws SQLException {
+        final RejectedHandleDao dao = create(RejectedHandleDao.class);
+        final Blob lent = mock(Blob.class);
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getBlob(1)).thenReturn(lent);
+
+        assertThrows(IllegalStateException.class, () -> {
+            switch (read) {
+                case "first" -> dao.findFirst(ALL_HANDLES, rs -> rs.getBlob(1));
+                case "one" -> dao.findOnlyOne(ALL_HANDLES, (rs, labels) -> rs.getBlob(1));
+                case "list" -> dao.list(ALL_HANDLES, rs -> rs.getBlob(1));
+                default -> throw new AssertionError(read);
+            }
+        });
+        verify(rows).getBlob(1);
+        verify(lent, never()).free();
+    }
+
+    public interface RefreshingHandleDao extends ReadOnlyDao<HandleRow, RefreshingHandleDao> {
+        @CacheResult
+        @Query("SELECT COUNT(*) FROM handle_row")
+        int total() throws SQLException;
+
+        @Override
+        @RefreshCache
+        <V> u.Optional<V> queryForSingleNonNull(String singleSelectPropName, Condition cond, Jdbc.RowMapper<? extends V> rowMapper) throws SQLException;
+
+        @Override
+        @RefreshCache
+        <R> List<R> list(Condition cond, Jdbc.RowMapper<? extends R> rowMapper) throws SQLException;
+    }
+
+    // The read succeeded, but the invalidation that follows it fails, so nobody receives the Blob.
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void failedCacheRefresh_freesTheUndeliveredHandleOfAnOwnedMapper(final boolean list) throws SQLException {
+        final IllegalStateException failure = new IllegalStateException("refresh failed");
+        final Jdbc.DaoCache cache = mock(Jdbc.DaoCache.class);
+        doThrow(failure).when(cache).update(any(), any(), any(), any(), any());
+        final RefreshingHandleDao dao = JdbcUtil.createDao(RefreshingHandleDao.class, source, JdbcUtil.DaoCreationOptions.builder().cache(cache).build());
+        final Blob blob = mock(Blob.class);
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getBlob(1)).thenReturn(blob);
+
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> {
+            if (list) {
+                dao.list(ALL_HANDLES, Jdbc.Columns.ColumnOne.GET_BLOB);
+            } else {
+                dao.queryForSingleNonNull("payload", ALL_HANDLES, Jdbc.Columns.ColumnOne.GET_BLOB);
+            }
+        }));
+        verify(blob).free();
     }
 
     // The same when the read runs with a rewritten copy of the condition: here without the line comment of the literal.
@@ -811,6 +881,14 @@ class DaoImplAnnotatedResultTest extends DaoImplAnnotatedQueryTestSupport {
         @Override
         @Transactional
         <V> u.Optional<V> queryForUniqueNonNull(String singleSelectPropName, Condition cond, Jdbc.RowMapper<? extends V> rowMapper) throws SQLException;
+
+        @Override
+        @Transactional
+        <R> u.Optional<R> findFirst(Condition cond, Jdbc.RowMapper<? extends R> rowMapper) throws SQLException;
+
+        @Override
+        @Transactional
+        <R> List<R> list(Condition cond, Jdbc.RowMapper<? extends R> rowMapper) throws SQLException;
     }
 
     public static class Document {
@@ -904,6 +982,24 @@ class DaoImplAnnotatedResultTest extends DaoImplAnnotatedQueryTestSupport {
 
             assertThrows(UncheckedSQLException.class,
                     () -> (unique ? txDao.queryForUniqueNonNull("content", cond, mapper) : txDao.queryForSingleNonNull("content", cond, mapper)).isPresent());
+            verify(blob).free();
+        }
+
+        @ParameterizedTest(name = "list = {0}")
+        @ValueSource(booleans = { false, true })
+        void failedCommit_freesTheUndeliveredHandlesOfARowRead(final boolean list) throws SQLException {
+            final TransactionalDocumentDao txDao = JdbcUtil.createDao(TransactionalDocumentDao.class, ds);
+            final Jdbc.RowMapper<Blob> mapper = Jdbc.Columns.ColumnOne.GET_BLOB;
+            when(docRows.next()).thenReturn(true, false);
+            doThrow(new SQLException("commit failed")).when(conn).commit();
+
+            assertThrows(UncheckedSQLException.class, () -> {
+                if (list) {
+                    txDao.list(Filters.eq("id", DOC_ID), mapper);
+                } else {
+                    txDao.findFirst(Filters.eq("id", DOC_ID), mapper);
+                }
+            });
             verify(blob).free();
         }
 

@@ -18,6 +18,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -65,6 +66,7 @@ import com.landawn.abacus.jdbc.dao.UncheckedCrudJoinEntityHelper;
 import com.landawn.abacus.query.Dsl;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.condition.Criteria;
+import com.landawn.abacus.type.AbstractType;
 import com.landawn.abacus.util.EnumType;
 import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.Tuple.Tuple2;
@@ -505,6 +507,34 @@ class JoinInfoKeyMatchingTest extends TestBase {
             dao.loadJoinEntities(List.of(owner, other), "linkedItems");
             assertEquals(single, owner.getLinkedItems());
             assertEquals(other.getItems(), other.getLinkedItems());
+        }
+    }
+
+    @Tag("integration")
+    @Test
+    void decimalBatchWithCustomBindingMatchesTheSameRowsAsSingleOwner() throws SQLException {
+        final JdbcDataSource ds = new JdbcDataSource();
+        ds.setURL("jdbc:h2:mem:decimal_cents_join_" + System.nanoTime());
+
+        try (Connection connection = ds.getConnection();
+             Statement statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE cents_item (id BIGINT PRIMARY KEY, price BIGINT)");
+            statement.execute("INSERT INTO cents_item VALUES (11, 1250), (12, 1300)");
+            final CentsOwnerDao dao = JdbcUtil.createDao(CentsOwnerDao.class, ds);
+            JdbcUtil.createDao(CentsItemDao.class, ds);
+            final CentsOwner rounded = new CentsOwner();
+            rounded.setPrice(new BigDecimal("12.504")); // Bound as 1250 and read back as 12.50.
+            final CentsOwner exact = new CentsOwner();
+            exact.setPrice(new BigDecimal("13"));
+
+            dao.loadJoinEntities(rounded, "items");
+            final List<CentsItem> single = rounded.getItems();
+            assertEquals(11L, single.getFirst().getId());
+            rounded.setItems(null);
+
+            dao.loadJoinEntities(List.of(rounded, exact), "items");
+            assertEquals(single, rounded.getItems());
+            assertEquals(12L, exact.getItems().getFirst().getId());
         }
     }
 
@@ -1505,6 +1535,64 @@ class JoinInfoKeyMatchingTest extends TestBase {
         private Long id;
         private BigDecimal ownerCode;
         private Integer category;
+    }
+
+    public interface CentsOwnerDao extends CrudDao<CentsOwner, Long, CentsOwnerDao>, CrudJoinEntityHelper<CentsOwner, Long, CentsOwnerDao> {
+    }
+
+    public interface CentsItemDao extends CrudDao<CentsItem, Long, CentsItemDao> {
+    }
+
+    @Data
+    @Table("cents_owner")
+    public static class CentsOwner {
+        @Id
+        private Long id;
+        @Type(clazz = CentsType.class)
+        private BigDecimal price;
+        @JoinedBy("price")
+        private List<CentsItem> items;
+    }
+
+    @Data
+    @Table("cents_item")
+    public static class CentsItem {
+        @Id
+        private Long id;
+        @Type(clazz = CentsType.class)
+        private BigDecimal price;
+    }
+
+    /** Persists an amount as a whole number of cents. */
+    public static final class CentsType extends AbstractType<BigDecimal> {
+        public CentsType() {
+            super("JoinInfoKeyMatchingCents");
+        }
+
+        @Override
+        public Class<BigDecimal> javaType() {
+            return BigDecimal.class;
+        }
+
+        @Override
+        public BigDecimal get(final ResultSet rs, final int columnIndex) throws SQLException {
+            return BigDecimal.valueOf(rs.getLong(columnIndex), 2);
+        }
+
+        @Override
+        public void set(final PreparedStatement stmt, final int columnIndex, final BigDecimal value) throws SQLException {
+            stmt.setLong(columnIndex, value.movePointRight(2).setScale(0, RoundingMode.HALF_UP).longValueExact());
+        }
+
+        @Override
+        public String stringOf(final BigDecimal value) {
+            return value == null ? null : value.toPlainString();
+        }
+
+        @Override
+        public BigDecimal valueOf(final String value) {
+            return value == null ? null : new BigDecimal(value);
+        }
     }
 
     @Data

@@ -44,6 +44,7 @@ public final class JoinDelivery implements AutoCloseable {
     private static final ThreadLocal<JoinDelivery> LOADING = new ThreadLocal<>();
     private static final PropInfo[] NO_IDS = new PropInfo[0];
 
+    // In ascending order of precedence when the outcomes of several threads are merged.
     private enum State {
         PENDING, ATTACHED, BORROWED
     }
@@ -213,16 +214,32 @@ public final class JoinDelivery implements AutoCloseable {
 
     /**
      * The child handles of one explicit load. Its associations can load on several threads. Each thread tracks its own
-     * reads and adds the outcome here when it is done.
+     * reads and adds the outcome here when it is done. If a joined read started the load, that read receives the outcome.
      */
     @Internal
     public static final class SharedLoad implements AutoCloseable {
         private final Object parents;
-        private final JoinDelivery total = new JoinDelivery(Delivery.IN_PLACE);
+        private final JoinDelivery enclosing;
+        private final JoinDelivery total;
         private boolean closed;
 
         private SharedLoad(final Object parents) {
             this.parents = parents;
+            // A loader override can use an executor inside a joined read. The workers cannot see that read, so
+            // remember it here. It must still release their handles if it fails before delivering the parents.
+            final JoinDelivery current = LOADING.get();
+            enclosing = current != null && ownsParents(current) ? current : null;
+            total = newPart();
+        }
+
+        private boolean ownsParents(final JoinDelivery delivery) {
+            return delivery.ownsParent(parents instanceof final List<?> list ? list.getFirst() : parents);
+        }
+
+        private JoinDelivery newPart() {
+            final JoinDelivery part = new JoinDelivery(enclosing == null ? Delivery.IN_PLACE : enclosing.delivery);
+            part.previous = enclosing == null ? null : enclosing.previous;
+            return part;
         }
 
         /**
@@ -232,13 +249,13 @@ public final class JoinDelivery implements AutoCloseable {
          * @throws SQLException if the load fails
          */
         public void run(final Throwables.Runnable<SQLException> action) throws SQLException {
-            final JoinDelivery enclosing = LOADING.get();
-            if (enclosing != null && enclosing.ownsParent(parents instanceof final List<?> list ? list.getFirst() : parents)) {
+            final JoinDelivery current = LOADING.get();
+            if (current != null && ownsParents(current)) {
                 action.run(); // A joined read, or an outer explicit load, already decides for these parents.
                 return;
             }
             @SuppressWarnings("resource")
-            final JoinDelivery part = new JoinDelivery(Delivery.IN_PLACE);
+            final JoinDelivery part = newPart();
             final AutoCloseable merge = () -> add(part);
             JdbcFailures.useAndClose(merge, ignored -> {
                 part.load(parents, null, none -> action.run());
@@ -247,28 +264,38 @@ public final class JoinDelivery implements AutoCloseable {
         }
 
         private synchronized void add(final JoinDelivery part) {
-            if (part.handles == null) {
-                return;
-            }
             if (closed) {
                 part.finish(false);
-                return;
+            } else {
+                total.takeOver(part);
             }
-            part.handles.forEach((handle, state) -> {
-                if (state == State.PENDING) {
-                    total.identities().putIfAbsent(handle, state);
-                } else {
-                    total.identities().put(handle, state);
-                }
-            });
         }
 
-        /** Releases the child handles that no association has attached. */
+        /** Releases the child handles that no association has attached, or leaves the decision to the enclosing read. */
         @Override
         public synchronized void close() {
             closed = true;
-            total.finish(false);
+            if (enclosing == null) {
+                total.finish(false);
+            } else {
+                enclosing.takeOver(total);
+            }
         }
+    }
+
+    private void takeOver(final JoinDelivery part) {
+        if (part.handles == null) {
+            return;
+        }
+        part.handles.forEach((handle, state) -> identities().merge(handle, state, (old, added) -> old.compareTo(added) >= 0 ? old : added));
+        if (part.byParent != null) {
+            if (byParent == null) {
+                byParent = new IdentityHashMap<>();
+            }
+            part.byParent.forEach((parent, values) -> byParent.computeIfAbsent(parent, key -> new ArrayList<>(values.size())).addAll(values));
+        }
+        part.handles = null;
+        part.byParent = null;
     }
 
     private void mapChildren(final BeanInfo bean, final Throwables.Consumer<BatchProjection, SQLException> loader) throws SQLException {
@@ -391,8 +418,9 @@ public final class JoinDelivery implements AutoCloseable {
             this.dao = dao;
             route = DaoUtil.pinnedDataSource(dao);
             bean = trackedBean(dao);
-            // Track rows before split so a later read failure cannot strand handles in a partial batch.
-            final Stream<T> observed = bean == null ? source : source.onEach(row -> delivery.observe(projection.handlesOf(row), row));
+            // Track rows before split so a later read failure cannot strand handles in a partial batch. A parallel
+            // stream from an override would run this step ahead on its workers, even between batches when no projection is open.
+            final Stream<T> observed = bean == null ? source : source.sequential().onEach(row -> delivery.observe(projection.handlesOf(row), row));
             this.source = observed.split(JdbcUtil.DEFAULT_BATCH_SIZE);
             iterator = Stream.iteratorWithoutCloseWarning(this.source);
             this.loader = loader;

@@ -28,6 +28,7 @@ import javax.sql.DataSource;
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.exception.DuplicateResultException;
 import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.jdbc.BatchProjection;
 import com.landawn.abacus.jdbc.CallableQuery;
 import com.landawn.abacus.jdbc.IsolationLevel;
 import com.landawn.abacus.jdbc.JdbcUtil;
@@ -517,6 +518,12 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
      * transient), no UPDATE statement runs: the row is left unchanged, and the loaded record is returned holding the values
      * copied from {@code entity}.</p>
      *
+     * <p>Except for the ID columns, the update also writes back the loaded values that {@code entity} leaves
+     * unchanged. If one of them is a JDBC handle, such as a {@link java.sql.Blob}, call this method in a transaction,
+     * since a driver can invalidate the handle once the lookup returns its connection. The caller releases the handles
+     * held by the returned entity. This method releases those of the loaded record that it does not hold, also when it
+     * fails. If the write has succeeded, a handle that cannot be released is only logged.</p>
+     *
      * <p>Within a transaction on this data source, a nested or participating scope covers both the lookup
      * and the write. A failure in either step marks the transaction rollback-only. Outside a transaction
      * the statements run independently, including on externally managed connections, as they do on a DAO whose
@@ -559,21 +566,41 @@ public non-sealed interface Dao<T, TD extends Dao<T, TD>> extends ReadOps<T, TD>
         N.checkArgNotNull(entity, cs.entity);
         N.checkArgNotNull(cond, cs.cond);
 
-        return DaoUtil.executeUpsert(this, false, () -> {
-            final T row = findOnlyOne(cond).orElseNull();
-            final CrudDao<T, ?, ?> crud = this instanceof final CrudDao<T, ?, ?> typed ? typed : null;
-            if (row == null) {
-                if (crud == null) {
-                    save(entity);
-                } else {
-                    crud.insert(entity);
-                }
+        @SuppressWarnings("deprecation")
+        final Class<T> target = targetEntityClass();
+        final BeanInfo entityInfo = target != null && Beans.isBeanClass(target) ? ParserUtil.getBeanInfo(target) : null;
+
+        if (entityInfo == null || !BatchProjection.mayReadHandles(entityInfo)) {
+            return DaoUtil.executeUpsert(this, false, () -> insertOrUpdate(entity, cond, null, null));
+        }
+
+        // WHY: the merge replaces a JDBC handle (e.g. a Blob) of the loaded row with the entity's, and a failed write or commit
+        // discards the row. Nobody else can reach these handles, so release them, as CrudReadOps.refresh does.
+        return BatchProjection.Handles.use(handles -> {
+            final T saved = DaoUtil.executeUpsert(this, false, () -> insertOrUpdate(entity, cond, entityInfo, handles));
+            handles.deliverWritten(List.of(saved));
+            return saved;
+        });
+    }
+
+    private T insertOrUpdate(final T entity, final Condition cond, final BeanInfo entityInfo, final BatchProjection.Handles handles) throws SQLException {
+        final T row = handles == null ? findOnlyOne(cond).orElseNull()
+                : N.firstOrNullIfEmpty(handles.load(this, entityInfo, () -> findOnlyOne(cond).toList()));
+        final CrudDao<T, ?, ?> crud = this instanceof final CrudDao<T, ?, ?> typed ? typed : null;
+
+        if (row == null) {
+            if (crud == null) {
+                save(entity);
             } else {
-                mergeAndUpdate(entity, row, cond, crud, DaoUtil.upsertMatchPropNames(this, cond));
+                crud.insert(entity);
             }
 
-            return row == null ? entity : row;
-        });
+            return entity;
+        }
+
+        mergeAndUpdate(entity, row, cond, crud, DaoUtil.upsertMatchPropNames(this, cond));
+
+        return row;
     }
 
     @SuppressWarnings("deprecation")

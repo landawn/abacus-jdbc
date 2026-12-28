@@ -590,7 +590,8 @@ sealed interface UncheckedCrudReadOps<T, ID, TD extends UncheckedDaoBase<T, TD>>
      * on the calling thread. Later edits to the entities do not affect the comparison. A row without such an ID
      * (an omitted ID column, a cyclic ID container or a replacement object) is kept in every matching batch.
      * These batch queries, and nested reads on this DAO or of the same entity class, bypass the result caches. The
-     * completed {@code batchGet} result can still be cached unless the mapper read JDBC handles or LOB streams.</p>
+     * completed {@code batchGet} result can still be cached unless a returned entity holds a JDBC handle, an
+     * {@code InputStream} or a {@code Reader}.</p>
      *
      * <p>The caller must release the JDBC handles and close the LOB streams held by the returned entities. The ones
      * the mapper opened for a discarded duplicate are released unless a returned entity shares them. A custom

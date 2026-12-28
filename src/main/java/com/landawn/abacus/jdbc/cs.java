@@ -287,6 +287,10 @@ public final class cs { // NOSONAR
      */
     public static final String generatedKeyColumnNames = "generatedKeyColumnNames";
     /**
+     * Parameter name for the column getter marked as transferring ownership of its JDBC handles.
+     */
+    public static final String getter = "getter";
+    /**
      * Parameter name for joined entities grouped by their key values.
      */
     public static final String groupedPropEntities = "groupedPropEntities";
@@ -367,6 +371,10 @@ public final class cs { // NOSONAR
      */
     public static final String joinPropEntityClass = "joinPropEntityClass";
     /**
+     * Parameter name for the join-entity property names to select in a join load.
+     */
+    public static final String joinSelectPropNames = "joinSelectPropNames";
+    /**
      * Parameter name for the key column used in a generated UPDATE statement's WHERE clause.
      */
     public static final String keyColumnName = "keyColumnName";
@@ -434,6 +442,10 @@ public final class cs { // NOSONAR
      * Parameter name for SQL queries that use named parameters instead of positional parameters.
      */
     public static final String namedSql = "namedSql";
+    /**
+     * Parameter name for the callback notified of the join deletes issued by an observed invocation.
+     */
+    public static final String observer = "observer";
     /**
      * Parameter name for offset values used in pagination and result limiting.
      */

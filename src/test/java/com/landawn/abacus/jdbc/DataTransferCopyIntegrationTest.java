@@ -127,6 +127,35 @@ public class DataTransferCopyIntegrationTest extends TestBase {
         }
     }
 
+    // H2 returns an Interval object and, for a ROW, a result set. Bound as the JSON of a bean, neither could be inserted.
+    @Test
+    void defaultCopySetterHandsDriverObjectsBackUnchanged() throws Exception {
+        final String columns = "(id INT, elapsed INTERVAL DAY TO SECOND, pair ROW(x INT, y VARCHAR))";
+
+        try (Connection source = DriverManager.getConnection("jdbc:h2:mem:transfer_driver_objects_source", "sa", "");
+             Connection target = DriverManager.getConnection("jdbc:h2:mem:transfer_driver_objects_target", "sa", "");
+             Statement sourceStmt = source.createStatement();
+             Statement targetStmt = target.createStatement()) {
+            sourceStmt.execute("CREATE TABLE source_rows " + columns);
+            targetStmt.execute("CREATE TABLE copied_rows " + columns);
+            sourceStmt.execute("INSERT INTO source_rows VALUES (1, INTERVAL '1 2:3:4.5' DAY TO SECOND, ROW(1, 'b')), (2, NULL, NULL)");
+
+            assertEquals(2, DataTransferUtil.copyTable(source, "source_rows").to(target, "copied_rows"));
+            assertEquals(2, DataTransferUtil.copyFrom(source, "SELECT id + 2, elapsed, pair FROM source_rows")
+                    .to(target, "INSERT INTO copied_rows VALUES (?, ?, ?)"));
+
+            try (ResultSet rows = targetStmt.executeQuery("SELECT id, elapsed, pair FROM copied_rows ORDER BY id")) {
+                for (int id = 1; id <= 4; id++) {
+                    assertTrue(rows.next());
+                    assertEquals(id, rows.getInt(1));
+                    assertEquals(id % 2 == 0 ? null : "INTERVAL '1 02:03:04.5' DAY TO SECOND", rows.getString(2));
+                    assertEquals(id % 2 == 0 ? null : "ROW (1, b)", rows.getString(3));
+                }
+                assertFalse(rows.next());
+            }
+        }
+    }
+
     @Test
     void copyingAllColumnsRejectsExactStoredCaseInsteadOfReadingTheFoldedColumn() throws Exception {
         try (Connection source = DriverManager.getConnection("jdbc:h2:mem:transfer_review_exact_source", "sa", "");

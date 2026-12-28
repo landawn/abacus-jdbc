@@ -48,6 +48,9 @@ import com.landawn.abacus.util.u.Optional;
  * comments outside quoted text when it builds a query. A load that needs no query checks for
  * blank names without connecting to the database to interpret dialect-specific syntax.</p>
  *
+ * <p>JDBC handles (such as a {@code Blob}) read for parents and children are transferred to the caller or released as
+ * described in {@link JoinEntityReadOps}.</p>
+ *
  * <p>When joins are requested, the built-in find and list methods bypass result caches for the
  * parent lookup and the assembled result. An explicit load into an existing entity still modifies
  * the supplied instance. See {@link com.landawn.abacus.jdbc.JdbcUtil#openDaoCacheScope()}.</p>

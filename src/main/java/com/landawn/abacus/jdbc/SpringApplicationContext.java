@@ -180,6 +180,11 @@ public final class SpringApplicationContext implements ApplicationContextAware, 
         appContext = registeredContexts.isEmpty() ? null : registeredContexts.getLast().context; // NOSONAR
     }
 
+    /** Whether a failed lookup only means that the context has no such bean, rather than several candidates or one it cannot create. */
+    static boolean isNoSuchBean(final Throwable failure) {
+        return failure instanceof NoSuchBeanDefinitionException && !(failure instanceof NoUniqueBeanDefinitionException);
+    }
+
     /** Fast-path check used internally to skip Spring lookup plumbing when no ApplicationContext is registered. */
     boolean hasApplicationContext() {
         return appContext != null;

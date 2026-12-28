@@ -54,8 +54,8 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * returning the same entity class bypass both caches. This includes rows declared through a supertype,
  * an optional, map keys or values, either element of a {@code Tuple2} or nested procedure result sets.
  * For {@code Object} results the DAO checks the values for matching rows. The completed
- * {@code batchGet} result follows its own cache policy unless the mapper read JDBC handles or LOB
- * streams. Both caches skip such batches to prevent copying or sharing a live resource.</p>
+ * {@code batchGet} result follows its own cache policy unless a returned entity holds a JDBC handle or a
+ * stream (see below).</p>
  *
  * <p>Built-in reads that request join entities bypass both caches, including the nested lookup of
  * the parent. The helper populates the parent in place, and a write to a related table can change
@@ -172,7 +172,7 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * <p>If a broader return type or a value holder hides a live result, the caller receives that result and
  * both caches skip it. Both caches also skip input streams, readers and JDBC handles (connections,
  * statements, result sets, large objects, SQL references, arrays and SQL XML), including inside optionals
- * and procedure outputs returned alone or as the final tuple element. A live handle in a cursor
+ * and procedure outputs returned alone or as the final tuple element. A live handle or stream in a cursor
  * output, a generated {@link Query} result or the {@code Dataset} of a built-in {@code query} method
  * also excludes the entire result from caching.
  * This includes datasets, individual rows and collections of scalar, array, list or map rows,
@@ -180,7 +180,9 @@ import com.landawn.abacus.jdbc.JdbcUtil;
  * {@code queryForUniqueNonNull} with a target class, reads a collection, map, object array, dataset or mutable
  * holder as a single column, the caches skip the result because that value may conceal a live handle. Such a cell
  * in the {@code Dataset} of a built-in {@code query} method has this effect only if it was read without a property
- * type, or for an entity property that can hold a handle. The check does not inspect application bean properties.
+ * type, or for an entity property that can hold a handle. A bean row with a JDBC handle or a stream in one of its
+ * properties, or in those of a nested bean, excludes the result too, and so does a handle or stream that a row mapper
+ * passed to a built-in read returned. Rows with {@code null} there are cached.
  * Each call receives its own result to consume, close or free. If inspection of a generated row
  * fails, the proxy releases the undelivered JDBC handles it can recover from the row, excluding
  * any handles the caller supplied as inputs.</p>

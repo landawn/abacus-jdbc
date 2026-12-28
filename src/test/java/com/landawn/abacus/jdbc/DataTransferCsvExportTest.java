@@ -27,6 +27,7 @@ import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Array;
 import java.sql.Clob;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
@@ -35,6 +36,7 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.sql.SQLXML;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -43,6 +45,7 @@ import java.util.List;
 import java.util.stream.Stream;
 
 import javax.sql.DataSource;
+import javax.sql.RowSet;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -1250,6 +1253,86 @@ class DataTransferCsvExportTest extends DataTransferUtilTestSupport {
         assertEquals("\"note\"\nnull\n\"a,b\"", csv.toString());
         verify(note).free();
         verify(mockResultSet, never()).close();
+    }
+
+    private void stubSingleColumn(final Object first, final Object... others) throws SQLException {
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("v");
+        when(mockResultSet.next()).thenReturn(true, others.length > 0, false);
+        when(mockResultSet.getObject(1)).thenReturn(first, others);
+    }
+
+    @Test
+    void exportFreesEachArrayAndXmlHandleItReads() throws SQLException {
+        final Array numbers = mock(Array.class);
+        when(numbers.getArray()).thenReturn(new Integer[] { 1, 2 });
+        final SQLXML xml = mock(SQLXML.class);
+        when(xml.getString()).thenReturn("<a/>");
+        stubSingleColumn(numbers, xml);
+        final StringWriter csv = new StringWriter();
+
+        assertEquals(2, DataTransferUtil.exportCsv(mockResultSet, csv));
+
+        assertEquals("\"v\"\n\"[1, 2]\"\n\"<a/>\"", csv.toString());
+        verify(numbers).free();
+        verify(xml).free();
+    }
+
+    @Test
+    void exportToleratesDriversThatCannotFreeAnArray() throws SQLException {
+        final Array first = mock(Array.class);
+        when(first.getArray()).thenReturn(new Integer[] { 1 });
+        doThrow(new SQLFeatureNotSupportedException("free")).when(first).free();
+        final Array second = mock(Array.class);
+        when(second.getArray()).thenReturn(new Integer[] { 2 });
+        doThrow(new AbstractMethodError("free")).when(second).free();
+        stubSingleColumn(first, second);
+        final StringWriter csv = new StringWriter();
+
+        assertEquals(2, DataTransferUtil.exportCsv(mockResultSet, csv));
+        assertEquals("\"v\"\n\"[1]\"\n\"[2]\"", csv.toString());
+    }
+
+    @Test
+    void failureReadingAnArrayIsTheDriversSqlExceptionAndStillFreesTheHandle() throws SQLException {
+        final SQLException readFailure = new SQLException("array read failed");
+        final SQLException freeFailure = new SQLException("free failed");
+        final Array array = mock(Array.class);
+        when(array.getArray()).thenThrow(readFailure);
+        doThrow(freeFailure).when(array).free();
+        stubSingleColumn(array);
+
+        final SQLException thrown = assertThrows(SQLException.class, () -> DataTransferUtil.exportCsv(mockResultSet, new StringWriter()));
+
+        assertSame(readFailure, thrown);
+        assertArrayEquals(new Throwable[] { freeFailure }, thrown.getSuppressed());
+    }
+
+    @Test
+    void failureFreeingAWrittenHandleIsReported() throws SQLException {
+        final SQLException freeFailure = new SQLException("free failed");
+        final SQLXML xml = mock(SQLXML.class);
+        when(xml.getString()).thenReturn("<a/>");
+        doThrow(freeFailure).when(xml).free();
+        stubSingleColumn(xml);
+
+        assertSame(freeFailure, assertThrows(SQLException.class, () -> DataTransferUtil.exportCsv(mockResultSet, new StringWriter())));
+    }
+
+    @Test
+    void exportingARowSetKeepsItsArraysReadable() throws SQLException {
+        // A cached row set returns the array it stores, so it can be exported again.
+        final Array stored = mock(Array.class);
+        when(stored.getArray()).thenReturn(new Integer[] { 1 });
+        final RowSet rows = mock(RowSet.class);
+        when(rows.getMetaData()).thenReturn(mockResultSetMetaData);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("v");
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getObject(1)).thenReturn(stored);
+
+        assertEquals(1, DataTransferUtil.exportCsv(rows, new StringWriter()));
+        verify(stored, never()).free();
     }
 
     // ===== Export File Close Failure Precedence =====

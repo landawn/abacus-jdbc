@@ -801,6 +801,59 @@ class DaoCacheKeyAndFilterTest extends TestBase {
             assertSame(custom, registered.getSerializer(UUID.class));
         }
 
+        /** A driver's date class with a time zone of its own, like pgjdbc's PGTimestamp. */
+        private static final class ZonedTimestamp extends Timestamp {
+            private static final long serialVersionUID = 1L;
+            private final String zone;
+
+            ZonedTimestamp(final long time, final int nanos, final String zone) {
+                super(time);
+                setNanos(nanos);
+                this.zone = zone;
+            }
+
+            @Override
+            public String toString() {
+                return super.toString() + zone;
+            }
+        }
+
+        private static final class ZonedTime extends java.sql.Time {
+            private static final long serialVersionUID = 1L;
+
+            ZonedTime(final long time) {
+                super(time);
+            }
+        }
+
+        @Test
+        void driverDateSubclassesBypassCachingInsteadOfSharingTheKeyOfTheirMilliseconds() {
+            // Kryo wrote getTime() alone, so these three had one key and the later calls were served the first one's rows.
+            for (final Timestamp value : List.of(new ZonedTimestamp(1000, 1, "Z"), new ZonedTimestamp(1000, 2, "Z"), new ZonedTimestamp(1000, 1, "+09"))) {
+                assertNull(key(value));
+                assertNull(key(List.of(value)));
+                assertNull(key(new ArbitraryValue(value)));
+            }
+            assertNull(key(Map.of("at", new ZonedTime(1000))));
+
+            // The JDBC classes themselves are still keyed.
+            assertDistinctKeys(new java.sql.Date(0), new java.sql.Date(1));
+            assertDistinctKeys(List.of(Map.of("at", new java.sql.Time(0))), List.of(Map.of("at", new java.sql.Time(1))));
+            assertDistinctKeys(new ArbitraryValue(new java.sql.Date(0)), new ArbitraryValue(new java.sql.Date(1)));
+            final Timestamp plain = new Timestamp(1000);
+            plain.setNanos(1);
+            assertDistinctKeys(new ArbitraryValue(plain), new ArbitraryValue(new Timestamp(1000)));
+        }
+
+        @Test
+        void aClassOnlyRegistrationDoesNotMakeADateSubclassSafe() {
+            final var parser = ParserFactory.createKryoParser();
+            parser.register(ZonedTimestamp.class);
+
+            assertNull(DaoImpl.serializeCacheKey(parser, new Object[] { new ZonedTimestamp(1000, 1, "Z") }));
+            assertNotNull(DaoImpl.serializeCacheKey(parser, new Object[] { new java.sql.Date(1000) }));
+        }
+
         @Test
         void keyAdapters_preserveCustomBindingAndNullAwareDateSerializers() {
             final com.esotericsoftware.kryo.Kryo kryo = new com.esotericsoftware.kryo.Kryo();

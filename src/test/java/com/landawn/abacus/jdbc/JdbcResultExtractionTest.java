@@ -1219,8 +1219,7 @@ class JdbcResultExtractionTest extends JdbcTestSupport {
     @ValueSource(strings = { "hasNext", "advance", "count", "next" })
     void cancellationDropsLookaheadWithoutTakingOwnershipOfTheCursor(final String operation) throws SQLException {
         final ResultSet rs = mock(ResultSet.class);
-        final AtomicInteger closes = new AtomicInteger();
-        final ObjIteratorEx<String> rows = JdbcUtil.iterate(rs, row -> row.getString(1), closes::incrementAndGet);
+        final ObjIteratorEx<String> rows = JdbcUtil.iterate(rs, row -> row.getString(1));
         when(rs.next()).thenReturn(true, true, false);
         assertTrue(rows.hasNext());
         JdbcUtil.cancelRows(rows);
@@ -1232,10 +1231,8 @@ class JdbcResultExtractionTest extends JdbcTestSupport {
             default -> throw new AssertionError(operation);
         }
         assertFalse(rows.hasNext());
-        assertEquals(0, closes.get());
         rows.closeResource();
         rows.closeResource();
-        assertEquals(1, closes.get());
         verify(rs).next();
         verify(rs, never()).getString(1);
         verify(rs, never()).close();
@@ -1246,7 +1243,7 @@ class JdbcResultExtractionTest extends JdbcTestSupport {
         final ResultSet rs = mock(ResultSet.class);
         final AtomicInteger position = new AtomicInteger();
         when(rs.next()).thenAnswer(call -> position.incrementAndGet() <= 4);
-        final ObjIteratorEx<Integer> rows = JdbcUtil.iterate(rs, row -> position.get() % 2 == 0, row -> position.get(), null);
+        final ObjIteratorEx<Integer> rows = JdbcUtil.iterate(rs, row -> position.get() % 2 == 0, row -> position.get());
         assertFalse(JdbcUtil.discardPrefetchedRow(rows, true));
         assertEquals(0, position.get());
         assertTrue(rows.hasNext());

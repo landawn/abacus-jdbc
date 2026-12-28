@@ -41,17 +41,17 @@ class PreparedQueryLifecycleTest extends PreparedQueryTestSupport {
     @Test
     public void testCloseAfterExecution() {
         // Test default behavior (should be true)
-        assertTrue(query.isCloseAfterExecution());
+        assertTrue(query.isCloseAfterExecution);
 
         // Test setting to false
         PreparedQuery result = query.closeAfterExecution(false);
         assertSame(query, result);
-        assertFalse(query.isCloseAfterExecution());
+        assertFalse(query.isCloseAfterExecution);
 
         // Test setting back to true
         result = query.closeAfterExecution(true);
         assertSame(query, result);
-        assertTrue(query.isCloseAfterExecution());
+        assertTrue(query.isCloseAfterExecution);
     }
 
     @Test

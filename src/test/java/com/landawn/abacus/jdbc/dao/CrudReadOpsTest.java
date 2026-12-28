@@ -23,11 +23,15 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.Reader;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.sql.Blob;
 import java.sql.Clob;
 import java.sql.Connection;
@@ -81,19 +85,29 @@ import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.jdbc.BatchProjection;
 import com.landawn.abacus.jdbc.Jdbc;
 import com.landawn.abacus.jdbc.JdbcUtil;
+import com.landawn.abacus.jdbc.QueryOperation;
+import com.landawn.abacus.jdbc.annotation.Bind;
 import com.landawn.abacus.jdbc.annotation.CacheResult;
 import com.landawn.abacus.jdbc.annotation.Handler;
+import com.landawn.abacus.jdbc.annotation.MappedByKey;
+import com.landawn.abacus.jdbc.annotation.MergedById;
+import com.landawn.abacus.jdbc.annotation.PrefixFieldMapping;
 import com.landawn.abacus.jdbc.annotation.Query;
 import com.landawn.abacus.jdbc.annotation.SqlFragment;
 import com.landawn.abacus.jdbc.annotation.SqlFragmentList;
+import com.landawn.abacus.jdbc.annotation.Transactional;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.query.condition.Criteria;
 import com.landawn.abacus.type.TypeFactory;
 import com.landawn.abacus.util.Beans;
+import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.EntityId;
 import com.landawn.abacus.util.Holder;
+import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.ImmutableList;
+import com.landawn.abacus.util.Tuple;
+import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.Tuple.Tuple3;
 import com.landawn.abacus.util.u;
 import com.landawn.abacus.util.u.Optional;
@@ -2061,6 +2075,7 @@ public class CrudReadOpsTest extends TestBase {
     // ==================== Blob Locator Delivery, Cache Bypass & Handle Cleanup ====================
 
     @Nested
+    @Tag("integration")
     class BlobLocatorDeliveryAndCleanupTests {
 
         private DataSource singleBlobSource(final List<AtomicInteger> frees) throws SQLException {
@@ -2117,6 +2132,18 @@ public class CrudReadOpsTest extends TestBase {
             });
         }
 
+        // H2 supports no REF columns.
+        private <T> T refProxy(final Class<T> type, final Object delegate) {
+            return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] { type }, (proxy, method, args) -> {
+                if ("getRef".equals(method.getName())) {
+                    return mock(java.sql.Ref.class);
+                }
+                final Object result = invokeUnwrapping(delegate, method, args);
+                final Class<?> resultType = method.getReturnType();
+                return resultType == Connection.class || resultType == PreparedStatement.class || resultType == ResultSet.class ? refProxy(resultType, result) : result;
+            }));
+        }
+
         private Blob wrapBlob(final Blob delegate, final AtomicInteger frees) {
             return (Blob) Proxy.newProxyInstance(Blob.class.getClassLoader(), new Class<?>[] { Blob.class }, (proxy, method, args) -> {
                 if ("free".equals(method.getName()) && (args == null || args.length == 0)) {
@@ -2155,6 +2182,193 @@ public class CrudReadOpsTest extends TestBase {
                 b.free();
             }
             assertEquals(List.of(1, 1, 1, 1), frees.stream().map(AtomicInteger::get).toList());
+        }
+
+        // The copy made for the scope's cache fails on a JDBC handle, so these reads failed in a scope only.
+        @ParameterizedTest
+        @ValueSource(strings = { "get", "getOrNull", "findFirst", "list", "findRow", "merged", "mapped", "pair", "nested" })
+        public void beanReadsWithLocators_succeedInsideACacheScope(final String read) throws SQLException {
+            final List<AtomicInteger> frees = new ArrayList<>();
+            final BeanLocatorDao dao = JdbcUtil.createDao(BeanLocatorDao.class, singleBlobSource(frees));
+            try (var scope = JdbcUtil.openDaoCacheScope()) {
+                final Blob first = readLocator(dao, read);
+                first.free();
+                final Blob second = readLocator(dao, read);
+                assertNotSame(first, second);
+                second.free();
+            }
+            assertEquals(List.of(1, 1), frees.stream().map(AtomicInteger::get).toList());
+        }
+
+        private Blob readLocator(final BeanLocatorDao dao, final String read) throws SQLException {
+            final Condition cond = Filters.eq("id", "abc");
+            return switch (read) {
+                case "get" -> dao.get("abc").get().payload;
+                case "getOrNull" -> dao.getOrNull("abc").payload;
+                case "findFirst" -> dao.findFirst(cond).get().payload;
+                case "list" -> dao.list(cond).getFirst().payload;
+                case "findRow" -> dao.findRow("abc").payload;
+                case "merged" -> dao.listMerged().getFirst().payload;
+                case "mapped" -> dao.listMapped().get("abc").payload;
+                case "pair" -> dao.findPair("abc")._1.getFirst().payload;
+                case "nested" -> dao.findOwner("abc").get().part.photo;
+                default -> throw new IllegalArgumentException(read);
+            };
+        }
+
+        @Test
+        public void beanReadsWithLocators_areNotSharedByANoCopyCache() throws SQLException {
+            final CachedBlobBeanDao dao = JdbcUtil.createDao(CachedBlobBeanDao.class, singleBlobSource(new ArrayList<>()));
+            final Blob first = dao.get("abc").get().payload;
+            first.free();
+            // The next caller must not receive the freed locator from the cache.
+            assertNotSame(first, dao.get("abc").get().payload);
+        }
+
+        @Test
+        public void beanReadsWithoutALocator_areStillServedFromTheScopeCache() throws SQLException {
+            final JdbcDataSource ds = new JdbcDataSource();
+            ds.setURL("jdbc:h2:mem:blob_bean_null_" + UUID.randomUUID());
+            final BeanLocatorDao dao = JdbcUtil.createDao(BeanLocatorDao.class, ds);
+            try (Connection conn = ds.getConnection();
+                 Statement stmt = conn.createStatement();
+                 var scope = JdbcUtil.openDaoCacheScope()) {
+                stmt.execute("CREATE TABLE blob_locator_row (id VARCHAR(32), payload BLOB)");
+                stmt.execute("INSERT INTO blob_locator_row VALUES ('abc', NULL)");
+                assertNull(dao.get("abc").get().payload);
+                assertEquals(1, dao.list(Filters.eq("id", "abc")).size());
+                stmt.execute("DELETE FROM blob_locator_row");
+                assertTrue(dao.get("abc").isPresent());
+                assertEquals(1, dao.list(Filters.eq("id", "abc")).size());
+            }
+        }
+
+        // A cache that copies nothing handed the next caller a stream read to its end, and the copy for a scope failed.
+        @ParameterizedTest
+        @ValueSource(strings = { "get", "getOrNull", "findFirst", "list", "batchGet", "optional", "dataset", "selectedDataset", "mapper", "reader", "readerDataset" })
+        public void readsWithStreams_areNeverServedFromACache(final String read) throws Exception {
+            final JdbcDataSource ds = streamSource("X'616263'", "'abc'");
+            final CachedStreamDao dao = JdbcUtil.createDao(CachedStreamDao.class, ds);
+            final CachedOptionalStreamDao optional = JdbcUtil.createDao(CachedOptionalStreamDao.class, ds);
+            final CachedStreamIdDao ids = JdbcUtil.createDao(CachedStreamIdDao.class, ds);
+            try (Connection keepOpen = ds.getConnection()) {
+                for (int i = 0; i < 2; i++) {
+                    assertEquals("abc", readStream(dao, optional, ids, read));
+                }
+                try (var scope = JdbcUtil.openDaoCacheScope()) {
+                    for (int i = 0; i < 2; i++) {
+                        assertEquals("abc", readStream(dao, optional, ids, read));
+                    }
+                }
+            }
+        }
+
+        private String readStream(final CachedStreamDao dao, final CachedOptionalStreamDao optional, final CachedStreamIdDao ids, final String read)
+                throws Exception {
+            final Condition cond = Filters.eq("id", "abc");
+            final Object stream = switch (read) {
+                case "get" -> dao.get("abc").get().payload;
+                case "getOrNull" -> dao.getOrNull("abc").payload;
+                case "findFirst" -> dao.findFirst(cond).get().payload;
+                case "list" -> dao.list(cond).getFirst().payload;
+                case "batchGet" -> dao.batchGet(List.of("abc")).getFirst().payload;
+                case "optional" -> optional.get("abc").get().payload.get();
+                case "dataset" -> dao.query(cond).getColumn("payload").get(0);
+                case "selectedDataset" -> dao.query(List.of("payload"), cond).getColumn(0).get(0);
+                // Nothing in the declared types tells that the mapper returns streams.
+                case "mapper" -> ids.list(List.of("payload"), cond, Jdbc.Columns.ColumnOne.GET_BINARY_STREAM).getFirst();
+                case "reader" -> dao.list(cond).getFirst().note;
+                case "readerDataset" -> dao.query(cond).getColumn("note").get(0);
+                default -> throw new IllegalArgumentException(read);
+            };
+            return IOUtil.readAllToString(stream instanceof final InputStream in ? new InputStreamReader(in, StandardCharsets.UTF_8) : (Reader) stream);
+        }
+
+        @Test
+        public void datasetsWithASqlReference_areNeverServedFromACache() throws SQLException {
+            final JdbcDataSource ds = streamSource("NULL", "'abc'");
+            final CachedRefDao dao = JdbcUtil.createDao(CachedRefDao.class, refProxy(DataSource.class, ds));
+            final Condition cond = Filters.eq("id", "abc");
+            assertNotSame(dao.query(cond), dao.query(cond));
+            assertNotSame(dao.get("abc").get(), dao.get("abc").get());
+            try (var scope = JdbcUtil.openDaoCacheScope()) {
+                // The copy made for the scope fails on a driver's Ref.
+                assertNotNull(dao.query(cond).getColumn("payload").get(0));
+            }
+        }
+
+        private JdbcDataSource streamSource(final String payload, final String note) throws SQLException {
+            final JdbcDataSource ds = new JdbcDataSource();
+            ds.setURL("jdbc:h2:mem:stream_rows_" + UUID.randomUUID() + ";DB_CLOSE_DELAY=10");
+            try (Connection conn = ds.getConnection();
+                 Statement stmt = conn.createStatement()) {
+                stmt.execute("CREATE TABLE stream_row (id VARCHAR(32), payload VARBINARY(32), note VARCHAR(32))");
+                stmt.execute("INSERT INTO stream_row VALUES ('abc', " + payload + ", " + note + ")");
+            }
+            return ds;
+        }
+
+        @Test
+        public void readsWithoutAStream_areStillServedFromTheCache() throws SQLException {
+            final JdbcDataSource ds = streamSource("NULL", "NULL");
+            final CachedStreamDao dao = JdbcUtil.createDao(CachedStreamDao.class, ds);
+            final Condition cond = Filters.eq("id", "abc");
+            try (Connection conn = ds.getConnection();
+                 Statement stmt = conn.createStatement()) {
+                final StreamRow row = dao.get("abc").get();
+                final List<StreamRow> batch = dao.batchGet(List.of("abc"));
+                final Dataset dataset = dao.query(cond);
+                assertNull(row.payload);
+                stmt.execute("DELETE FROM stream_row");
+                assertSame(row, dao.get("abc").get());
+                assertSame(batch, dao.batchGet(List.of("abc")));
+                assertSame(dataset, dao.query(cond));
+            }
+        }
+
+        // The merge keeps one handle per property of a merged entity, and @MergedById into an Optional one entity.
+        @ParameterizedTest
+        @CsvSource({ "merged,a,a,1", "mapped,a,a,1", "set,a,a,1", "optional,a,b,1", "merged,a,b,0", "mapped,a,b,0", "prefix,a,b,0", "prefixMap,a,b,0",
+                "prefixOptional,a,b,1", "unique,a,b,2", "badKey,a,b,2" })
+        public void mergedQuery_releasesOnlyTheHandlesItDoesNotReturn(final String read, final String first, final String second, final int released)
+                throws SQLException {
+            final JdbcDataSource ds = new JdbcDataSource();
+            ds.setURL("jdbc:h2:mem:blob_merge_" + UUID.randomUUID());
+            final List<AtomicInteger> frees = new ArrayList<>();
+            final MergedLocatorDao dao = JdbcUtil.createDao(MergedLocatorDao.class, trackBlobFrees(ds, frees));
+            final MergedPartDao parts = JdbcUtil.createDao(MergedPartDao.class, trackBlobFrees(ds, frees));
+            try (Connection conn = ds.getConnection();
+                 Statement stmt = conn.createStatement()) {
+                stmt.execute("CREATE TABLE blob_locator_row (id VARCHAR(32), payload BLOB)");
+                stmt.execute("INSERT INTO blob_locator_row VALUES ('" + first + "', X'0102'), ('" + second + "', X'0304')");
+
+                final List<Blob> returned = switch (read) {
+                    case "merged" -> dao.listMerged().stream().map(it -> it.payload).toList();
+                    case "mapped" -> dao.listMapped().values().stream().map(it -> it.payload).toList();
+                    case "set" -> dao.setMerged().stream().map(it -> it.payload).toList();
+                    case "optional" -> List.of(dao.firstMerged().get().payload);
+                    case "prefix" -> parts.listParts().stream().map(it -> it.part.photo).toList();
+                    case "prefixMap" -> parts.mapParts().values().stream().map(it -> it.part.photo).toList();
+                    case "prefixOptional" -> List.of(parts.firstPart().get().part.photo);
+                    case "unique" -> {
+                        assertThrows(DuplicateResultException.class, dao::onlyMerged);
+                        yield List.of();
+                    }
+                    default -> {
+                        assertThrows(IllegalArgumentException.class, dao::mergedByMissingColumn); // The merge itself fails.
+                        yield List.of();
+                    }
+                };
+
+                assertEquals(2, frees.size());
+                assertEquals(2 - released, returned.size());
+                assertEquals(released, frees.stream().mapToInt(AtomicInteger::get).sum());
+                assertTrue(frees.stream().allMatch(it -> it.get() <= 1));
+                for (final Blob blob : returned) {
+                    blob.free(); // A second call per handle would show that the returned one had been freed.
+                }
+                assertEquals(List.of(1, 1), frees.stream().map(AtomicInteger::get).toList());
+            }
         }
 
         @Test
@@ -2359,6 +2573,39 @@ public class CrudReadOpsTest extends TestBase {
             final RejectBatchDao outer = JdbcUtil.createDao(RejectBatchDao.class, ds);
             assertThrows(IllegalStateException.class, () -> outer.batchGet(List.of("abc")));
             assertEquals(List.of(1, 1, 1, 1), frees.stream().map(AtomicInteger::get).toList());
+        }
+
+        // The rows were complete, so no read scope is left that could release their locators when the commit fails afterwards.
+        @Test
+        public void failedCommitOfABatchReleasesItsMappedLocatorsOnce() throws SQLException {
+            final List<AtomicInteger> frees = new ArrayList<>();
+            final DataSource ds = failingCommitSource(singleBlobSource(frees));
+            final TransactionalBatchDao dao = JdbcUtil.createDao(TransactionalBatchDao.class, ds);
+            final UncheckedSQLException failure = assertThrows(UncheckedSQLException.class, () -> dao.batchGet(List.of("abc"), null, 10));
+            assertEquals("commit failed", failure.getCause().getMessage());
+
+            // Inside a batch the enclosing read owns the rows of the list call, whose own commit fails.
+            final TransactionalListDao nested = JdbcUtil.createDao(TransactionalListDao.class, ds);
+            final BlobLocatorRow target = new BlobLocatorRow();
+            target.id = "abc";
+            assertThrows(UncheckedSQLException.class, () -> nested.batchGet(List.of("abc")));
+            assertThrows(UncheckedSQLException.class, () -> nested.batchRefresh(List.of(target), List.of("payload"), 100));
+            assertEquals(List.of(1, 1, 1), frees.stream().map(AtomicInteger::get).toList());
+        }
+
+        private DataSource failingCommitSource(final DataSource delegate) {
+            return (DataSource) Proxy.newProxyInstance(DataSource.class.getClassLoader(), new Class<?>[] { DataSource.class }, (proxy, method, args) -> {
+                final Object result = invokeUnwrapping(delegate, method, args);
+                if (!(result instanceof final Connection conn)) {
+                    return result;
+                }
+                return Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[] { Connection.class }, (connProxy, connMethod, connArgs) -> {
+                    if ("commit".equals(connMethod.getName())) {
+                        throw new SQLException("commit failed");
+                    }
+                    return invokeUnwrapping(conn, connMethod, connArgs);
+                });
+            });
         }
 
         @Test
@@ -4419,6 +4666,118 @@ public class CrudReadOpsTest extends TestBase {
     public interface BlobLocatorDao extends CrudDao<BlobLocatorRow, String, BlobLocatorDao> {
     }
 
+    public interface BeanLocatorDao extends CrudDao<BlobLocatorRow, String, BeanLocatorDao> {
+        @Query("SELECT * FROM blob_locator_row WHERE id = :id")
+        BlobLocatorRow findRow(@Bind("id") String id) throws SQLException;
+
+        @Query("SELECT * FROM blob_locator_row")
+        @MergedById("id")
+        List<BlobLocatorRow> listMerged() throws SQLException;
+
+        @Query("SELECT * FROM blob_locator_row")
+        @MappedByKey("id")
+        Map<String, BlobLocatorRow> listMapped() throws SQLException;
+
+        // The label names a property of the nested bean.
+        @Query("SELECT id, payload AS \"part.photo\" FROM blob_locator_row WHERE id = :id")
+        Optional<PartOwner> findOwner(@Bind("id") String id) throws SQLException;
+
+        default Tuple2<List<BlobLocatorRow>, Integer> findPair(final String id) throws SQLException {
+            return Tuple.of(list(Filters.eq("id", id)), 1);
+        }
+    }
+
+    public interface MergedLocatorDao extends CrudDao<BlobLocatorRow, String, MergedLocatorDao> {
+        @Query("SELECT * FROM blob_locator_row")
+        @MergedById("id")
+        List<BlobLocatorRow> listMerged() throws SQLException;
+
+        @Query("SELECT * FROM blob_locator_row")
+        @MergedById("id")
+        Set<BlobLocatorRow> setMerged() throws SQLException;
+
+        @Query("SELECT * FROM blob_locator_row")
+        @MappedByKey("id")
+        Map<String, BlobLocatorRow> listMapped() throws SQLException;
+
+        @Query("SELECT * FROM blob_locator_row ORDER BY id")
+        @MergedById("id")
+        Optional<BlobLocatorRow> firstMerged() throws SQLException;
+
+        @Query(value = "SELECT * FROM blob_locator_row", op = QueryOperation.findOnlyOne)
+        @MergedById("id")
+        Optional<BlobLocatorRow> onlyMerged() throws SQLException;
+
+        @Query("SELECT payload FROM blob_locator_row")
+        @MergedById("id")
+        List<BlobLocatorRow> mergedByMissingColumn() throws SQLException;
+    }
+
+    public interface MergedPartDao extends CrudDao<PartOwner, String, MergedPartDao> {
+        @Query("SELECT id, payload AS \"ph.photo\" FROM blob_locator_row")
+        @MergedById("id")
+        @PrefixFieldMapping("ph=part")
+        List<PartOwner> listParts() throws SQLException;
+
+        @Query("SELECT id, payload AS \"ph.photo\" FROM blob_locator_row")
+        @MappedByKey("id")
+        @PrefixFieldMapping("ph=part")
+        Map<String, PartOwner> mapParts() throws SQLException;
+
+        @Query("SELECT id, payload AS \"ph.photo\" FROM blob_locator_row ORDER BY id")
+        @MergedById("id")
+        @PrefixFieldMapping("ph=part")
+        Optional<PartOwner> firstPart() throws SQLException;
+    }
+
+    public static class StreamRow {
+        @Id
+        public String id;
+        public InputStream payload;
+        public Reader note;
+    }
+
+    @Table(name = "stream_row")
+    public static class OptionalStreamRow {
+        @Id
+        public String id;
+        public java.util.Optional<InputStream> payload;
+    }
+
+    @CacheResult(filter = { "get", "getOrNull", "findFirst", "list", "batchGet", "query" })
+    public interface CachedStreamDao extends NonUpdateCrudDao<StreamRow, String, CachedStreamDao> {
+    }
+
+    @Table(name = "stream_row")
+    public static class RefRow {
+        @Id
+        public String id;
+        public java.sql.Ref payload;
+        public Object note;
+    }
+
+    @CacheResult(filter = { "get", "query" })
+    public interface CachedRefDao extends NonUpdateCrudDao<RefRow, String, CachedRefDao> {
+    }
+
+    @Table(name = "stream_row")
+    public static class StreamRowId {
+        @Id
+        public String id;
+    }
+
+    @CacheResult(filter = "list")
+    public interface CachedStreamIdDao extends NonUpdateCrudDao<StreamRowId, String, CachedStreamIdDao> {
+    }
+
+    @CacheResult(filter = "get")
+    public interface CachedOptionalStreamDao extends NonUpdateCrudDao<OptionalStreamRow, String, CachedOptionalStreamDao> {
+    }
+
+    @CacheResult(filter = "get")
+    public interface CachedBlobBeanDao extends NonUpdateCrudDao<BlobLocatorRow, String, CachedBlobBeanDao> {
+    }
+
     public static class TaggedRow {
         @Id
         public String id;
@@ -4484,6 +4843,21 @@ public class CrudReadOpsTest extends TestBase {
 
     @Handler(impl = RejectDelivery.class, filter = "batchGet", externalCallsOnly = true)
     public interface RejectBatchDao extends CrudDao<BlobLocatorRow, String, RejectBatchDao> {
+    }
+
+    public interface TransactionalBatchDao extends CrudDao<BlobLocatorRow, String, TransactionalBatchDao> {
+        @Override
+        @Transactional
+        default List<BlobLocatorRow> batchGet(final Collection<? extends String> ids, final Collection<String> selectPropNames, final int batchSize)
+                throws SQLException {
+            return CrudDao.super.batchGet(ids, selectPropNames, batchSize);
+        }
+    }
+
+    public interface TransactionalListDao extends CrudDao<BlobLocatorRow, String, TransactionalListDao> {
+        @Override
+        @Transactional
+        List<BlobLocatorRow> list(Collection<String> selectPropNames, Condition cond) throws SQLException;
     }
 
     public record ImmutableBlobRecord(@Id String id, Blob payload) {

@@ -15,10 +15,14 @@
  */
 package com.landawn.abacus.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.atMost;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -34,9 +38,12 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLXML;
 import java.sql.Types;
+import java.util.Collection;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 
@@ -67,6 +74,19 @@ class AbstractQueryBeanHandleTest {
     public static class Folder {
         private Blob cover;
         private Doc doc;
+    }
+
+    @lombok.Data
+    @lombok.EqualsAndHashCode(of = "id")
+    public static class Versioned {
+        private int id;
+        private Blob first;
+    }
+
+    @lombok.Data
+    public static class Pair {
+        private Doc doc;
+        private Doc left;
     }
 
     public static class Picky {
@@ -229,6 +249,321 @@ class AbstractQueryBeanHandleTest {
 
         assertSame(a, ((Doc) docs.getFirst()).getFirst());
         open(a, b);
+    }
+
+    private void versions(final Blob... handles) throws SQLException {
+        rows = cursor("id", "first");
+        when(statement.executeQuery()).thenReturn(rows);
+        when(rows.next()).thenReturn(true, true, true, true, false);
+        when(rows.getInt(1)).thenReturn(1, 1, 1, 2); // The set declines the second and the third bean.
+        when(rows.getBlob(2)).thenReturn(handles[0], handles[1], handles[2], handles[3]);
+    }
+
+    @Test
+    void anEqualBeanDeclinedByASetReleasesItsHandles() throws SQLException {
+        final Blob d = mock(Blob.class);
+        versions(a, b, c, c); // The last bean, which the set keeps, holds the third one's locator.
+        final Collection<Object> docs = query().query(Jdbc.collectionCollector(Jdbc.BiRowMapper.to(Versioned.class), new LinkedHashSet<>()));
+        assertEquals(List.of(a, c), docs.stream().map(doc -> ((Versioned) doc).getFirst()).toList());
+        freedOnce(b);
+        open(a, c);
+
+        // The result can still be lost afterwards. Each locator is freed once.
+        setUp();
+        versions(a, b, c, d);
+        doThrow(failure).when(rows).close();
+        failsWith(failure, () -> query().query(Jdbc.collectionCollector(Jdbc.BiRowMapper.to(Versioned.class), new LinkedHashSet<>())));
+        freedOnce(a, b, c, d);
+    }
+
+    @Test
+    void aDeclinedBeanKeepsAHandleLentByACustomGetter() throws SQLException {
+        versions(a, b, c, c);
+        final Jdbc.BiRowMapper<Versioned> mapper = Jdbc.BiRowMapper.builder().get("first", (rs, i) -> rs.getBlob(i)).to(Versioned.class);
+
+        assertEquals(2, query().query(Jdbc.collectionCollector(mapper, new LinkedHashSet<>())).size());
+
+        open(a, b, c);
+    }
+
+    @Test
+    void aFailedReleaseOfADeclinedBeanFailsTheRead() throws SQLException {
+        final Blob d = mock(Blob.class);
+        versions(a, b, c, d);
+        doThrow(failure).when(b).free();
+
+        failsWith(failure, () -> query().query(Jdbc.collectionCollector(Jdbc.BiRowMapper.to(Versioned.class), new LinkedHashSet<>())));
+
+        freedOnce(a, b, c, d);
+    }
+
+    @lombok.Data
+    public static class Page {
+        @com.landawn.abacus.annotation.Id
+        private Long id;
+        private Blob first;
+        private Blob second;
+    }
+
+    private static Jdbc.ResultExtractor<List<Page>> mergedPages(final String kind) {
+        return switch (kind) {
+            case "id" -> Jdbc.ResultExtractor.toMergedList(Page.class);
+            case "property" -> Jdbc.ResultExtractor.toMergedList(Page.class, "id");
+            default -> Jdbc.ResultExtractor.toMergedList(Page.class, List.of("id"));
+        };
+    }
+
+    // Two rows of the page 1: the merge drops one value of "second". The page 2 holds c.
+    private Blob mergeablePages() throws SQLException {
+        final Blob dropped = mock(Blob.class);
+        rows = cursor("id", "first", "second");
+        when(statement.executeQuery()).thenReturn(rows);
+        when(rows.next()).thenReturn(true, true, true, false);
+        when(rows.getObject(1)).thenReturn(1L, 1L, 2L);
+        when(rows.getLong(1)).thenReturn(1L, 1L, 2L);
+        when(rows.getBlob(2)).thenReturn(a, a, a);
+        when(rows.getBlob(3)).thenReturn(b, dropped, c);
+        return dropped;
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "id,query", "property,query", "properties,query", "id,biQuery", "id,all", "id,biAll", "id,tuple", "id,stream", "id,biStream", "id,count" })
+    void aMergedListIsReleasedIfItCannotBeDelivered(final String kind, final String read) throws SQLException {
+        for (final boolean cursorFails : new boolean[] { true, false }) {
+            setUp();
+            final Blob dropped = mergeablePages();
+            when(statement.execute()).thenReturn(true);
+            when(statement.getResultSet()).thenReturn(rows);
+            when(statement.getUpdateCount()).thenReturn(-1);
+            final Jdbc.ResultExtractor<List<Page>> extractor = mergedPages(kind);
+            final Jdbc.BiResultExtractor<List<Page>> labelled = extractor.toBiResultExtractor();
+            final PreparedQuery query = query();
+            if (cursorFails) {
+                // Only a cursor that reports a statement error is not closed quietly by the calls reading every result set.
+                final ResultSet source = rows;
+                final ResultSet reporting = ResultSetProxy.wrap(source, false, () -> {
+                    source.close();
+                    throw failure;
+                });
+                when(statement.executeQuery()).thenReturn(reporting);
+                when(statement.getResultSet()).thenReturn(reporting);
+            } else {
+                query.onClose(() -> {
+                    throw new UncheckedSQLException(failure);
+                });
+            }
+
+            final Executable execution = () -> {
+                switch (read) {
+                    case "query" -> query.query(extractor);
+                    case "biQuery" -> query.query(labelled);
+                    case "all" -> query.queryAllResultSets(extractor);
+                    case "biAll" -> query.queryAllResultSets(labelled);
+                    case "tuple" -> query.query2ResultSets(labelled, Jdbc.BiResultExtractor.toList(Doc.class));
+                    default -> {
+                        try (Stream<List<Page>> pages = read.startsWith("bi") ? query.streamAllResultSets(labelled) : query.streamAllResultSets(extractor)) {
+                            if ("count".equals(read)) {
+                                pages.count();
+                            } else {
+                                // hasNext() reads the list ahead. The stream closes before the caller gets it.
+                                assertTrue(Stream.iteratorWithoutCloseWarning(pages).hasNext());
+                            }
+                        }
+                    }
+                }
+            };
+            final Throwable thrown = assertThrows(Throwable.class, execution);
+            assertTrue(thrown == failure || thrown.getCause() == failure, () -> String.valueOf(thrown));
+
+            if ("count".equals(read)) {
+                verify(rows, never()).getBlob(anyInt()); // Counting needs no entities.
+            } else {
+                freedOnce(a, b, c, dropped);
+            }
+        }
+    }
+
+    /** free() is an optional JDBC 4.0 method. The merge drops a locator of such a driver, which must not fail the read. */
+    @Test
+    void aDroppedHandleOfADriverWithoutFreeDoesNotFailTheRead() throws SQLException {
+        final Blob dropped = mergeablePages();
+        for (final Blob blob : List.of(b, dropped)) { // The merge drops one of them.
+            doThrow(new SQLFeatureNotSupportedException("free")).when(blob).free();
+        }
+        assertEquals(2, query().query(Jdbc.ResultExtractor.toMergedList(Page.class)).size());
+
+        setUp();
+        versions(a, b, c, c); // The set declines the second bean.
+        doThrow(new AbstractMethodError("free")).when(b).free();
+        assertEquals(2, query().query(Jdbc.collectionCollector(Jdbc.BiRowMapper.to(Versioned.class), new LinkedHashSet<>())).size());
+        verify(b).free();
+    }
+
+    @Test
+    void aDeliveredMergedListKeepsItsHandles() throws SQLException {
+        final Blob dropped = mergeablePages();
+
+        final List<Page> pages = query().query(Jdbc.ResultExtractor.toMergedList(Page.class));
+
+        assertEquals(2, pages.size());
+        assertSame(a, pages.getFirst().getFirst());
+        assertSame(c, pages.getLast().getSecond());
+        open(a, c);
+        final boolean keepsLast = pages.getFirst().getSecond() == dropped;
+        open(keepsLast ? dropped : b);
+        freedOnce(keepsLast ? b : dropped);
+    }
+
+    @Test
+    void aLaterMergedListLeavesHandlesDeliveredBefore() throws SQLException {
+        final ResultSet second = cursor("id", "first", "second");
+        rows = cursor("id", "first", "second");
+        for (final ResultSet cursor : new ResultSet[] { rows, second }) {
+            when(cursor.getObject(1)).thenReturn(1L);
+            when(cursor.getLong(1)).thenReturn(1L);
+        }
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getBlob(2)).thenReturn(a);
+        when(second.next()).thenReturn(true, false);
+        when(second.getBlob(2)).thenReturn(a);
+        when(second.getBlob(3)).thenReturn(b);
+        twoResults(statement, second);
+
+        try (Stream<List<Page>> pages = query().streamAllResultSets(Jdbc.ResultExtractor.toMergedList(Page.class))) {
+            final Iterator<List<Page>> iterator = Stream.iteratorWithoutCloseWarning(pages);
+            assertSame(a, iterator.next().getFirst().getFirst());
+            assertTrue(iterator.hasNext());
+        }
+
+        open(a);
+        freedOnce(b);
+    }
+
+    @Test
+    void closingTheStreamStopsReadingRowsToMerge() throws SQLException {
+        mergeablePages();
+        twoResults(statement, null);
+        try (Stream<List<Page>> pages = query().streamAllResultSets(Jdbc.ResultExtractor.toMergedList(Page.class))) {
+            when(rows.getBlob(3)).thenReturn(b).thenAnswer(call -> {
+                pages.close();
+                return c;
+            });
+            assertFalse(Stream.iteratorWithoutCloseWarning(pages).hasNext());
+        }
+
+        verify(rows, times(2)).next();
+        verify(rows).close();
+        freedOnce(a, b, c);
+    }
+
+    @Test
+    void aFailedMergeAfterABeanListReleasesASharedHandleOnce() throws SQLException {
+        final ResultSet second = cursor("first", "second"); // No id column.
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getBlob(1)).thenReturn(a);
+        when(second.next()).thenReturn(true, false);
+        when(second.getBlob(1)).thenReturn(a);
+        when(second.getBlob(2)).thenReturn(b);
+        twoResults(statement, second);
+
+        assertThrows(IllegalArgumentException.class, () -> query().query2ResultSets(Jdbc.BiResultExtractor.toList(Doc.class),
+                Jdbc.ResultExtractor.toMergedList(Page.class).toBiResultExtractor()));
+
+        freedOnce(a, b);
+    }
+
+    /** The driver returns the same locator in both results of one call. */
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void aLaterMergedListLeavesTheHandlesOfAnEarlierResultToTheQuery(final boolean fails) throws SQLException {
+        final ResultSet docs = cursor("first", "second");
+        when(docs.next()).thenReturn(true, false);
+        final Blob dropped = mergeablePages(); // The merge keeps either b or dropped.
+        final ResultSet pages = rows;
+        when(docs.getBlob(1)).thenReturn(b);
+        when(docs.getBlob(2)).thenReturn(dropped);
+        rows = docs;
+        twoResults(statement, pages);
+        if (fails) {
+            when(pages.getBlob(3)).thenReturn(b, dropped).thenThrow(failure);
+        }
+        final Executable read = () -> query().query2ResultSets(Jdbc.BiResultExtractor.toList(Doc.class), mergedPages("id").toBiResultExtractor());
+
+        if (fails) {
+            failsWith(failure, read);
+            freedOnce(a, b, dropped);
+        } else {
+            assertDoesNotThrow(read);
+            open(a, b, c, dropped);
+        }
+    }
+
+    @Test
+    void aHandleDroppedByAMergeIsNotFreedAgainForALaterResult() throws SQLException {
+        final Blob dropped = mergeablePages();
+        final ResultSet second = cursor("id", "first", "second");
+        when(second.next()).thenReturn(true, false);
+        when(second.getObject(1)).thenReturn(1L);
+        when(second.getLong(1)).thenReturn(1L);
+        when(second.getBlob(2)).thenReturn(b);
+        when(second.getBlob(3)).thenReturn(dropped);
+        twoResults(statement, second);
+
+        try (Stream<List<Page>> pages = query().streamAllResultSets(Jdbc.ResultExtractor.toMergedList(Page.class))) {
+            final Iterator<List<Page>> iterator = Stream.iteratorWithoutCloseWarning(pages);
+            iterator.next();
+            assertTrue(iterator.hasNext());
+        }
+
+        verify(b, atMost(1)).free(); // One of the two was delivered.
+        verify(dropped, atMost(1)).free();
+        open(a, c);
+    }
+
+    @Test
+    void anUndeliveredMergedListLeavesABoundInput() throws SQLException {
+        mergeablePages();
+        final PreparedQuery query = query().setBlob(1, a);
+        doThrow(failure).when(rows).close();
+
+        failsWith(failure, () -> query.query(Jdbc.ResultExtractor.toMergedList(Page.class)));
+
+        open(a);
+        freedOnce(b, c);
+    }
+
+    /** Two joined tables can report the same label. The bean only keeps the last handle, so nobody could free the first. */
+    @ParameterizedTest
+    @ValueSource(strings = { "class", "limited", "mapper", "filtered", "extractor", "biExtractor", "builder" })
+    void aRepeatedColumnDoesNotReadAHandleTheBeanCannotKeep(final String kind) throws SQLException {
+        rows = cursor("first", "second", "FIRST");
+        when(statement.executeQuery()).thenReturn(rows);
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getBlob(1)).thenReturn(a);
+        when(rows.getBlob(2)).thenReturn(b);
+        when(rows.getBlob(3)).thenReturn(c);
+
+        final Doc doc = (Doc) ((List<?>) list(query(), kind)).getFirst();
+
+        assertSame(c, doc.getFirst());
+        assertSame(b, doc.getSecond());
+        verify(rows, never()).getBlob(1);
+        open(b, c);
+    }
+
+    @Test
+    void aRepeatedNestedColumnIsOnlySkippedBelowTheSamePath() throws SQLException {
+        rows = cursor("doc.first", "left.first", "doc.first");
+        when(rows.getBlob(1)).thenReturn(a);
+        when(rows.getBlob(2)).thenReturn(b);
+        when(rows.getBlob(3)).thenReturn(c);
+
+        final Pair pair = Jdbc.BiRowMapper.to(Pair.class).apply(rows, List.of("doc.first", "left.first", "doc.first"));
+
+        assertSame(b, pair.getLeft().getFirst());
+        assertSame(c, pair.getDoc().getFirst());
+        verify(rows, never()).getBlob(1);
+        open(b, c);
     }
 
     private static Object one(final PreparedQuery query, final String kind) throws SQLException {

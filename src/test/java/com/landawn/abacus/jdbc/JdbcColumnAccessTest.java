@@ -485,7 +485,7 @@ class JdbcColumnAccessTest extends JdbcTestSupport {
         verify(rs).getMetaData();
         assertEquals(0, JdbcUtil.getColumnCount(rs));
         assertEquals(-1, JdbcUtil.getColumnIndex(rs, "id"));
-        assertTrue(assertThrows(SQLException.class, () -> JdbcUtil.extractResultSetToDataset(rs, 0, 1, null, null, false)).getMessage().contains("metadata"));
+        assertTrue(assertThrows(SQLException.class, () -> JdbcUtil.extractData(rs, 0, 1)).getMessage().contains("metadata"));
         verify(rs, never()).next();
     }
 

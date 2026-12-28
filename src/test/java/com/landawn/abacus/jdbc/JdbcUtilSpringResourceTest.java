@@ -12,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -62,6 +63,7 @@ import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.orm.jpa.EntityManagerFactoryInfo;
 import org.springframework.orm.jpa.EntityManagerHolder;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.AbstractPlatformTransactionManager;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -223,6 +225,49 @@ class JdbcUtilSpringResourceTest {
         } finally {
             TransactionSynchronizationManager.unbindResource(source);
         }
+    }
+
+    // A lost connection fails the commit, and Spring still runs the completion callbacks with its holder bound. Work there is
+    // outside the completing transaction, so its state must not be read from the lost connection.
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void isInTransaction_afterAFailedCommit_doesNotReadTheLostConnection(final boolean tracked) throws SQLException {
+        final SQLException lost = new SQLException("connection lost", "08006");
+        final Connection independent = mock(Connection.class);
+        when(source.getConnection()).thenReturn(connection, independent);
+        when(connection.getAutoCommit()).thenReturn(true);
+        doAnswer(invocation -> {
+            when(connection.getAutoCommit()).thenThrow(lost);
+            throw lost;
+        }).when(connection).commit();
+        final DataSourceTransactionManager manager = tracked ? SpringTestTransactions.manager(source) : new DataSourceTransactionManager(source);
+        final AtomicInteger status = new AtomicInteger(-1);
+        final AtomicReference<Boolean> inTransaction = new AtomicReference<>();
+        final AtomicReference<Throwable> callbackFailure = new AtomicReference<>();
+
+        assertThrows(TransactionException.class, () -> new TransactionTemplate(manager).executeWithoutResult(ignored -> {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(final int completionStatus) {
+                    status.set(completionStatus);
+                    try {
+                        inTransaction.set(JdbcUtil.isInTransaction(source));
+                        if (tracked) {
+                            try (SqlTransaction audit = JdbcUtil.beginTransaction(source)) {
+                                audit.commit();
+                            }
+                        }
+                    } catch (final Throwable e) { // Spring only logs a failing callback
+                        callbackFailure.set(e);
+                    }
+                }
+            });
+        }));
+
+        assertNull(callbackFailure.get());
+        assertEquals(TransactionSynchronization.STATUS_UNKNOWN, status.get());
+        assertEquals(false, inTransaction.get());
+        verify(independent, times(tracked ? 1 : 0)).commit();
     }
 
     @Test

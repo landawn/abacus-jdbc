@@ -1103,6 +1103,8 @@ class DataTransferCopyTest extends DataTransferUtilTestSupport {
         when(targetMetaData.getDatabaseProductVersion()).thenReturn("8");
         when(targetMetaData.getIdentifierQuoteString()).thenReturn("\"");
         when(targetMetaData.storesUpperCaseIdentifiers()).thenReturn(true);
+        // Hive folds column names to lower case and quotes with backticks. MySQL never folds column names.
+        when(mockDatabaseMetaData.getDatabaseProductName()).thenReturn("Apache Hive");
         when(mockDatabaseMetaData.storesLowerCaseIdentifiers()).thenReturn(true);
         when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
         when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("ordinary");
@@ -1118,6 +1120,21 @@ class DataTransferCopyTest extends DataTransferUtilTestSupport {
             verify(targetConnection).prepareStatement("INSERT INTO app.\"archive-items\"(" + values + ") VALUES (?, ?)");
             verify(insert).close();
         }
+    }
+
+    @Test
+    void copy_acceptsMixedCaseColumnsWhenMySqlStoresTableNamesInLowerCase() throws SQLException {
+        when(mockDatabaseMetaData.storesLowerCaseIdentifiers()).thenReturn(true);
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(2);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("id");
+        when(mockResultSetMetaData.getColumnLabel(2)).thenReturn("userId");
+        final PreparedStatement insert = mock(PreparedStatement.class);
+        when(mockConnection.prepareStatement("INSERT INTO target_table(id, userId) VALUES (?, ?)")).thenReturn(insert);
+
+        assertEquals(0, DataTransferUtil.copyTable(mockConnection, "source_table").to(mockConnection, "target_table"));
+
+        verify(mockConnection).prepareStatement("SELECT id, userId FROM source_table", ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
+        verify(insert).close();
     }
 
     private void assertTableCopyMetadataFailure(final Connection targetConnection, final SQLException metadataFailure, final Executable copy)
@@ -1552,6 +1569,125 @@ class DataTransferCopyTest extends DataTransferUtilTestSupport {
 
         assertEquals(List.of(date, date), bound);
         verify(mockResultSet, never()).getTimestamp(1);
+    }
+
+    /** A one-column source of the given handles; {@code events} records the target's batch calls and each handle's {@code free()}. */
+    private PreparedStatement handleCopy(final List<String> events, final Object... handles) throws SQLException {
+        for (int i = 0; i < handles.length; i++) {
+            final String event = "free" + i;
+            final Answer<Void> free = invocation -> {
+                events.add(event);
+                return null;
+            };
+            if (handles[i] instanceof final Array array) {
+                doAnswer(free).when(array).free();
+            } else {
+                doAnswer(free).when((SQLXML) handles[i]).free();
+            }
+        }
+
+        final int[] row = { -1 };
+        when(mockResultSetMetaData.getColumnCount()).thenReturn(1);
+        when(mockResultSet.next()).thenAnswer(invocation -> ++row[0] < handles.length);
+        when(mockResultSet.getObject(1)).thenAnswer(invocation -> handles[row[0]]);
+
+        final PreparedStatement target = mock(PreparedStatement.class);
+        when(target.executeBatch()).thenAnswer(invocation -> {
+            events.add("execute");
+            return new int[0];
+        });
+        return target;
+    }
+
+    @Test
+    void defaultCopyFreesEachHandleOnceAfterItsBatchHasExecuted() throws SQLException {
+        final Array first = mock(Array.class);
+        final SQLXML second = mock(SQLXML.class);
+        final Array third = mock(Array.class);
+        final List<String> events = new ArrayList<>();
+        final PreparedStatement target = handleCopy(events, first, second, third);
+
+        assertEquals(3, DataTransferUtil.copyFrom(mockPreparedStatement).batchSize(2).to(target));
+
+        // A driver may read a bound handle as late as executeBatch(). Freeing per batch bounds what is held.
+        assertEquals(List.of("execute", "free0", "free1", "execute", "free2"), events);
+        verify(target).setArray(1, first);
+        verify(target).setSQLXML(1, second);
+        verify(target).setArray(1, third);
+    }
+
+    @Test
+    void failedDefaultCopyFreesTheHandlesOfQueuedAndUnqueuedRows() throws SQLException {
+        final Array queued = mock(Array.class);
+        final Array rejected = mock(Array.class);
+        final List<String> events = new ArrayList<>();
+        final PreparedStatement target = handleCopy(events, queued, rejected);
+        final SQLException bindFailure = new SQLException("cannot bind");
+        final SQLException freeFailure = new SQLException("cannot free");
+        Mockito.doThrow(bindFailure).when(target).setArray(1, rejected);
+        Mockito.doThrow(freeFailure).when(queued).free();
+
+        assertSame(bindFailure, assertThrows(SQLException.class, () -> DataTransferUtil.copyFrom(mockPreparedStatement).to(target)));
+
+        assertEquals(List.of(freeFailure), Arrays.asList(bindFailure.getSuppressed()));
+        assertEquals(List.of("free1"), events);
+        verify(queued).free();
+        verify(target).clearBatch();
+    }
+
+    @Test
+    void failedBatchExecutionFreesItsHandlesOnce() throws SQLException {
+        final Array array = mock(Array.class);
+        final List<String> events = new ArrayList<>();
+        final PreparedStatement target = handleCopy(events, array);
+        final SQLException executionFailure = new SQLException("batch failed");
+        Mockito.doThrow(executionFailure).when(target).executeBatch();
+
+        assertSame(executionFailure, assertThrows(SQLException.class, () -> DataTransferUtil.copyFrom(mockPreparedStatement).to(target)));
+
+        assertEquals(List.of("free0"), events);
+    }
+
+    @Test
+    void defaultCopyIgnoresAnUnsupportedFree() throws SQLException {
+        final Array unsupported = mock(Array.class);
+        final Array last = mock(Array.class);
+        final List<String> events = new ArrayList<>();
+        final PreparedStatement target = handleCopy(events, unsupported, last);
+        Mockito.doThrow(new SQLFeatureNotSupportedException("free")).when(unsupported).free();
+
+        assertEquals(2, DataTransferUtil.copyFrom(mockPreparedStatement).to(target));
+
+        assertEquals(List.of("execute", "free1"), events);
+    }
+
+    @Test
+    void failureFreeingACopiedHandleIsReportedAfterFreeingTheRest() throws SQLException {
+        final Array failing = mock(Array.class);
+        final Array last = mock(Array.class);
+        final List<String> events = new ArrayList<>();
+        final PreparedStatement target = handleCopy(events, failing, last);
+        final SQLException freeFailure = new SQLException("cannot free");
+        Mockito.doThrow(freeFailure).when(failing).free();
+
+        assertSame(freeFailure, assertThrows(SQLException.class, () -> DataTransferUtil.copyFrom(mockPreparedStatement).to(target)));
+
+        assertEquals(List.of("execute", "free1"), events);
+        verify(failing).free();
+        verify(target).clearBatch(); // only the cleanup of the successful execution: nothing was pending any more
+    }
+
+    @Test
+    void copyLeavesHandlesBoundByACustomSetterToItsAuthor() throws SQLException {
+        final Array array = mock(Array.class);
+        final List<String> events = new ArrayList<>();
+        final PreparedStatement target = handleCopy(events, array);
+
+        assertEquals(1, DataTransferUtil.copyFrom(mockPreparedStatement)
+                .parameterSetter(DataTransferUtil.newResultSetParameterSetter(ResultSet::getObject))
+                .to(target));
+
+        assertEquals(List.of("execute"), events);
     }
 
     private PreparedStatement insertStatementRecordingBoundValuesTo(final List<Object> bound) throws SQLException {

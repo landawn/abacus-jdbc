@@ -31,6 +31,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.SQLXML;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -46,7 +47,6 @@ import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.function.Predicate;
-import java.util.function.Supplier;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.annotation.SequentialOnly;
@@ -215,6 +215,15 @@ import com.landawn.abacus.util.Throwables;
  * If the driver returns no metadata, these operations throw {@link SQLException} before writing output
  * or queuing a row.</p>
  *
+ * <p>The default copy setter frees each LOB it has read at once, and each {@link java.sql.Array} and {@link java.sql.SQLXML}
+ * value when the batch that binds it has executed or been discarded. Any other parameter setter, including
+ * {@link #newResultSetParameterSetter(ColumnGetter)}, leaves the handles it reads to its author. For the handles that
+ * a CSV export frees, see <b>CSV records</b> below. A failure to free one is reported as a failure of the transfer unless the
+ * driver does not support it.</p>
+ *
+ * <p>The default copy setter also passes a value whose class has no {@link Type} of its own (such as a PostgreSQL {@code PGobject} or an
+ * H2 {@code INTERVAL}) to {@link PreparedStatement#setObject(int, Object)} as it was read, not as the JSON of its bean properties.</p>
+ *
  * <p>Query copies and CSV exports accept a source SELECT with trailing statement terminators.
  * They remove those semicolons before preparing the statement, preserving comments, optimizer hints
  * and semicolons inside quoted values. When a copy uses one physical connection and the driver cannot
@@ -268,7 +277,9 @@ import com.landawn.abacus.util.Throwables;
  * {@code null}, which the default parser reads back as the string {@code "null"}. Values are formatted by the {@link Type} of
  * their runtime class: a {@code java.sql.Date}, {@code Time} or {@code Timestamp} is written as an ISO-8601 instant in
  * UTC (for example {@code 2020-01-02T11:04:05.000Z}), so parse it as such when importing; a {@code byte[]} (a binary or
- * {@code BLOB} column) is written as the list of its byte values (for example {@code [1, 2]}). On every platform the header
+ * {@code BLOB} column) is written as the list of its byte values (for example {@code [1, 2]}). The export frees each LOB,
+ * {@link java.sql.Array} and {@link java.sql.SQLXML} value it has read (not the arrays and XML values of a
+ * {@link javax.sql.RowSet}, which keeps them). On every platform the header
  * is followed by a line feed and data rows are separated by one; the last row is not followed by one.
  * A custom parser installed through {@link CsvUtil} receives one physical line at a time. A byte-order mark
  * ({@code U+FEFF}) at the start of the header is ignored.
@@ -2446,8 +2457,8 @@ public final class DataTransferUtil {
                 records.parseRecordInto(output);
                 return true;
             } catch (final ParsingException ignored) {
-                // Also thrown for extra fields, and its message embeds the entire record. Parse the record
-                // text again below for the failure importCsv documents, with a bounded preview.
+                // Also thrown for extra fields. Parse the record text again below for the
+                // IllegalArgumentException importCsv documents for them.
             }
         }
 
@@ -3187,6 +3198,9 @@ public final class DataTransferUtil {
 
             final Class<?>[] lastValueClasses = new Class<?>[columnCount];
             final Type<?>[] lastValueTypes = new Type<?>[columnCount];
+            final boolean[] jdbcHandles = new boolean[columnCount];
+            // A disconnected row set keeps its arrays for later reads: freeing one would break them.
+            final boolean ownsHandles = !(rs instanceof javax.sql.RowSet);
 
             while (rs.next()) {
                 if (result++ > 0) {
@@ -3213,9 +3227,14 @@ public final class DataTransferUtil {
                             valueType = Type.of(valueClass);
                             lastValueClasses[i] = valueClass;
                             lastValueTypes[i] = valueType;
+                            jdbcHandles[i] = ownsHandles && (value instanceof java.sql.Array || value instanceof java.sql.SQLXML);
                         }
 
-                        CsvUtil.writeField(bw, valueType, value);
+                        if (jdbcHandles[i]) {
+                            writeAndFreeHandle(bw, valueType, value);
+                        } else {
+                            CsvUtil.writeField(bw, valueType, value);
+                        }
                     }
                 }
             }
@@ -3232,6 +3251,11 @@ public final class DataTransferUtil {
             // which does not extend java.io.UncheckedIOException declared by exportCsv.
             primaryFailure = toJavaIoUncheckedIOException(e);
             throw (UncheckedIOException) primaryFailure;
+        } catch (final UncheckedSQLException e) {
+            // The Type of an Array or SQLXML reads the handle while formatting it and wraps the driver's SQLException.
+            final SQLException cause = JdbcFailures.sqlCause(e);
+            primaryFailure = cause;
+            throw cause;
         } catch (final Throwable e) { //NOSONAR - also undeclared checked exceptions from custom Writer/ResultSet implementations
             primaryFailure = e;
             throw e;
@@ -3262,6 +3286,59 @@ public final class DataTransferUtil {
         }
 
         return result;
+    }
+
+    /**
+     * Frees a {@link java.sql.Array} or {@link SQLXML} read for a transfer. Nobody else can: the caller never sees the handle,
+     * and until the transaction ends the driver may keep resources (such as a temporary LOB) for each transferred row. A handle
+     * borrowed from a DAO input is left alone, as a LOB is.
+     *
+     * @param handle the array or XML value to free
+     * @param primaryFailure the failure already propagating, or {@code null}
+     * @return the failure to propagate, or {@code null} if there is none
+     */
+    private static Throwable freeHandle(final Object handle, final Throwable primaryFailure) {
+        if (!JdbcUtil.isProtectedHandle(handle)) {
+            try {
+                if (handle instanceof final java.sql.Array array) {
+                    array.free();
+                } else {
+                    ((SQLXML) handle).free();
+                }
+            } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception of a driver
+                // free() is optional (JDBC 4.0) and the value has already been used.
+                if (!JdbcFailures.isFeatureNotSupported(e)) {
+                    return JdbcFailures.mergePreservingVmError(primaryFailure, e);
+                }
+            }
+        }
+
+        return primaryFailure;
+    }
+
+    /**
+     * Writes a {@link java.sql.Array} or {@link java.sql.SQLXML} read for the export and frees it, also if writing it fails.
+     *
+     * @param bw the CSV output
+     * @param type the formatting type of {@code handle}
+     * @param handle the array or XML value to write
+     * @throws IOException if writing the field fails
+     * @throws SQLException if freeing the handle fails after the field has been written, unless the driver doesn't support it
+     */
+    private static void writeAndFreeHandle(final BufferedCsvWriter bw, final Type<?> type, final Object handle) throws IOException, SQLException {
+        Throwable failure = null;
+
+        try {
+            CsvUtil.writeField(bw, type, handle);
+        } catch (final Throwable e) { //NOSONAR - also an undeclared checked exception of a driver
+            failure = e;
+        }
+
+        failure = freeHandle(handle, failure);
+
+        if (failure != null) {
+            throw JdbcFailures.rethrow(failure);
+        }
     }
 
     /**
@@ -3333,18 +3410,22 @@ public final class DataTransferUtil {
     }
 
     /**
-     * Supplies the default parameter setter used by the {@code copy(...)} methods when none is configured: binds
-     * every column of the current {@link ResultSet} row to the {@link PreparedQuery} by index. Each supplied
-     * setter caches the column count on first use, so it is not thread-safe and must only be reused for result
-     * sets with the same number of columns.
+     * The parameter setter used by the {@code copy(...)} methods when none is configured: binds every column of the current
+     * {@link ResultSet} row to the {@link PreparedQuery} by index. It caches the column count on first use and keeps the
+     * handles of the pending batch, so each copy needs its own instance.
      *
      * <p>The setter needs no database-specific date/time handling of its own: every copy reads its rows from the result set
      * of {@code JdbcUtil.executeQuery(PreparedStatement)}, which normalizes date/time values itself on every database (a
      * {@code java.sql.Date} of a column whose metadata class is {@code java.sql.Timestamp} is read, and bound, as a
      * {@code Timestamp}).</p>
+     *
+     * <p>A value whose class resolves to a bean {@link Type} is passed unchanged to
+     * {@link PreparedStatement#setObject(int, Object)}; a {@code Type} registered for its class is still used.</p>
      */
-    private static final Supplier<Throwables.BiConsumer<PreparedQuery, ResultSet, SQLException>> supplierOfStmtSetterByRS = () -> new Throwables.BiConsumer<>() {
+    private static final class RowCopier implements Throwables.BiConsumer<PreparedQuery, ResultSet, SQLException> {
         private int columnCount = -1;
+        /** The {@link java.sql.Array} and {@link SQLXML} values bound since the last batch; {@code null} until there is one. */
+        private List<Object> pendingHandles;
 
         @Override
         public void accept(final PreparedQuery stmt, final ResultSet rs) throws SQLException {
@@ -3353,10 +3434,43 @@ public final class DataTransferUtil {
             }
 
             for (int columnIndex = 1; columnIndex <= columnCount; columnIndex++) {
-                stmt.setObject(columnIndex, JdbcUtil.getColumnValue(rs, columnIndex));
+                final Object value = JdbcUtil.getColumnValue(rs, columnIndex);
+
+                if (value instanceof java.sql.Array || value instanceof SQLXML) {
+                    if (pendingHandles == null) {
+                        pendingHandles = new ArrayList<>();
+                    }
+                    pendingHandles.add(value);
+                }
+
+                final Type<Object> type = JdbcUtil.runtimeParameterType(value);
+                // A bean type here means a driver object (a PostgreSQL PGobject, an H2 Interval or ROW), not an entity to
+                // store as JSON: that JSON describes the driver's internals. Hand the object back as it was read.
+                stmt.bindTypedParameter(columnIndex, type != null && type.isBean() ? null : type, value);
             }
         }
-    };
+
+        /**
+         * Frees the handles bound since the last call. Call this only once the batch has executed or been discarded, since a
+         * driver may read a bound handle as late as that.
+         *
+         * @param primaryFailure the failure already propagating, or {@code null}
+         * @return the failure to propagate, or {@code null} if there is none
+         */
+        Throwable freeHandles(final Throwable primaryFailure) {
+            Throwable failure = primaryFailure;
+
+            if (pendingHandles != null) {
+                for (final Object handle : pendingHandles) {
+                    failure = freeHandle(handle, failure);
+                }
+
+                pendingHandles.clear();
+            }
+
+            return failure;
+        }
+    }
 
     /**
      * Copies all data from a table in the source data source to a table with the same name in the target data source.
@@ -3616,7 +3730,7 @@ public final class DataTransferUtil {
      */
     public static long copy(final javax.sql.DataSource sourceDataSource, final String selectSql, final javax.sql.DataSource targetDataSource,
             final String insertSql) throws IllegalArgumentException, UncheckedSQLException, SQLException {
-        return copy(sourceDataSource, selectSql, targetDataSource, insertSql, supplierOfStmtSetterByRS.get());
+        return copy(sourceDataSource, selectSql, targetDataSource, insertSql, new RowCopier());
     }
 
     /**
@@ -3656,7 +3770,7 @@ public final class DataTransferUtil {
     public static long copy(final javax.sql.DataSource sourceDataSource, final String selectSql, final int fetchSize,
             final javax.sql.DataSource targetDataSource, final String insertSql, final int batchSize)
             throws IllegalArgumentException, UncheckedSQLException, SQLException {
-        return copy(sourceDataSource, selectSql, fetchSize, targetDataSource, insertSql, batchSize, 0, supplierOfStmtSetterByRS.get());
+        return copy(sourceDataSource, selectSql, fetchSize, targetDataSource, insertSql, batchSize, 0, new RowCopier());
     }
 
     /**
@@ -4099,7 +4213,7 @@ public final class DataTransferUtil {
 
         // These statements are generated from validated names and the SELECT cannot contain binds.
         final SourceFetch fetch = fetchSize != null ? fetchSize : new SourceFetch(Math.max(JdbcUtil.DEFAULT_FETCH_SIZE_FOR_LARGE_RESULT_SET, batchSize), false);
-        return copyOnConnections(sourceConn, selectSql, fetch, targetConn, insertSql, batchSize, batchIntervalInMillis, supplierOfStmtSetterByRS.get());
+        return copyOnConnections(sourceConn, selectSql, fetch, targetConn, insertSql, batchSize, batchIntervalInMillis, new RowCopier());
     }
 
     /**
@@ -4257,7 +4371,7 @@ public final class DataTransferUtil {
      */
     public static long copy(final Connection sourceConn, final String selectSql, final Connection targetConn, final String insertSql)
             throws IllegalArgumentException, SQLException, UncheckedSQLException {
-        return copy(sourceConn, selectSql, targetConn, insertSql, supplierOfStmtSetterByRS.get());
+        return copy(sourceConn, selectSql, targetConn, insertSql, new RowCopier());
     }
 
     /**
@@ -4300,7 +4414,7 @@ public final class DataTransferUtil {
     @Deprecated
     public static long copy(final Connection sourceConn, final String selectSql, final int fetchSize, final Connection targetConn, final String insertSql,
             final int batchSize) throws IllegalArgumentException, SQLException, UncheckedSQLException {
-        return copy(sourceConn, selectSql, fetchSize, targetConn, insertSql, batchSize, 0, supplierOfStmtSetterByRS.get());
+        return copy(sourceConn, selectSql, fetchSize, targetConn, insertSql, batchSize, 0, new RowCopier());
     }
 
     /**
@@ -4483,6 +4597,10 @@ public final class DataTransferUtil {
 
         final TransferBatch batch = new TransferBatch(insertStmt, batchSize, batchIntervalInMillis);
 
+        if (parameterSetter instanceof final RowCopier rowCopier) {
+            batch.rowCopier = rowCopier;
+        }
+
         JdbcUtil.logSafely(() -> logger.debug("Copying data(batchSize={}, batchIntervalInMillis={})", batchSize, batchIntervalInMillis));
 
         try {
@@ -4516,6 +4634,8 @@ public final class DataTransferUtil {
         private final long intervalMillis;
         private int pending;
         private long count;
+        /** The default copy setter, whose handles live as long as the pending batch; {@code null} for any other binding. */
+        private RowCopier rowCopier;
 
         TransferBatch(final PreparedStatement stmt, final int batchSize, final long intervalMillis) {
             this.stmt = stmt;
@@ -4553,6 +4673,13 @@ public final class DataTransferUtil {
 
             JdbcUtil.executeBatch(stmt);
             pending = 0;
+
+            if (rowCopier != null) {
+                final Throwable freeFailure = rowCopier.freeHandles(null);
+                if (freeFailure != null) {
+                    throw JdbcFailures.rethrow(freeFailure);
+                }
+            }
         }
 
         void finish() throws SQLException {
@@ -4571,6 +4698,11 @@ public final class DataTransferUtil {
                 } catch (final Throwable cleanupFailure) {
                     primary = JdbcFailures.mergePreservingVmError(failure, cleanupFailure);
                 }
+            }
+
+            // Also for a row that failed before it was queued.
+            if (rowCopier != null) {
+                primary = rowCopier.freeHandles(primary);
             }
 
             if (query != null) {
@@ -5958,7 +6090,7 @@ public final class DataTransferUtil {
         public long to(final javax.sql.DataSource targetDataSource, final String insertSql)
                 throws IllegalArgumentException, UncheckedSQLException, SQLException {
             return copy(sourceDataSource, selectSql, fetchSize, targetDataSource, insertSql, batchSize, batchIntervalInMillis,
-                    parameterSetter != null ? parameterSetter : supplierOfStmtSetterByRS.get());
+                    parameterSetter != null ? parameterSetter : new RowCopier());
         }
     }
 
@@ -6085,7 +6217,7 @@ public final class DataTransferUtil {
          */
         public long to(final Connection targetConn, final String insertSql) throws IllegalArgumentException, SQLException, UncheckedSQLException {
             return copy(sourceConn, selectSql, fetchSize, targetConn, insertSql, batchSize, batchIntervalInMillis,
-                    parameterSetter != null ? parameterSetter : supplierOfStmtSetterByRS.get());
+                    parameterSetter != null ? parameterSetter : new RowCopier());
         }
     }
 
@@ -6190,7 +6322,7 @@ public final class DataTransferUtil {
          * @throws SQLException if executing the configured transfer, reading or binding rows, or closing owned JDBC resources fails
          */
         public long to(final PreparedStatement insertStmt) throws IllegalArgumentException, SQLException {
-            return copy(selectStmt, insertStmt, batchSize, batchIntervalInMillis, parameterSetter != null ? parameterSetter : supplierOfStmtSetterByRS.get());
+            return copy(selectStmt, insertStmt, batchSize, batchIntervalInMillis, parameterSetter != null ? parameterSetter : new RowCopier());
         }
     }
 

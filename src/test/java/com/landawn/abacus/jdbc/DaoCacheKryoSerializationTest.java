@@ -66,6 +66,18 @@ class DaoCacheKryoSerializationTest extends TestBase {
     @TempDir
     Path directory;
 
+    /** A driver's date class with a time zone of its own, like pgjdbc's PGTimestamp. */
+    private static final class ZonedTimestamp extends java.sql.Timestamp {
+        private static final long serialVersionUID = 1L;
+        private final String zone;
+
+        ZonedTimestamp(final long time, final int nanos, final String zone) {
+            super(time);
+            setNanos(nanos);
+            this.zone = zone;
+        }
+    }
+
     // ---- Container & view copying ----
 
     @Nested
@@ -333,6 +345,37 @@ class DaoCacheKryoSerializationTest extends TestBase {
             final List<UuidRow> rows = cached(new ArrayList<>(List.of(row)));
             assertNotSame(row, rows.get(0));
             assertEquals(id, rows.get(0).getId());
+        }
+
+        @Test
+        void driverDateSubclassesAreClonedWithAllTheirState() {
+            // Kryo rebuilt a date from its getTime(): the nanos and the zone were lost, and without a (long) constructor every
+            // call failed.
+            final ZonedTimestamp source = new ZonedTimestamp(1000, 123_456_789, "Z");
+            for (final ZonedTimestamp copy : List.of(cached(source), cached(new ArrayList<>(List.of(source))).get(0),
+                    (ZonedTimestamp) cached(new HashMap<String, Object>(Map.of("at", source))).get("at"))) {
+                assertNotSame(source, copy);
+                assertEquals(source, copy);
+                assertEquals("Z", copy.zone);
+            }
+
+            assertEquals(new java.sql.Date(5), cached(new java.sql.Date(5)));
+            assertEquals(new java.sql.Time(5), cached(new java.sql.Time(5)));
+        }
+
+        @Test
+        void aClassOnlyRegistrationDoesNotReduceADateSubclassToItsMilliseconds() throws Exception {
+            final var parser = com.landawn.abacus.parser.ParserFactory.createKryoParser();
+            parser.register(ZonedTimestamp.class);
+            final var envelope = Class.forName("com.landawn.abacus.jdbc.DaoImpl$KryoCacheCopy").getDeclaredConstructor(Object.class);
+            envelope.setAccessible(true);
+            final ZonedTimestamp source = new ZonedTimestamp(1000, 123_456_789, "Z");
+
+            final ZonedTimestamp copy = (ZonedTimestamp) ((List<?>) parser.deepCopy(envelope.newInstance(new ArrayList<>(List.of(source))))).get(0);
+
+            assertNotSame(source, copy);
+            assertEquals(source, copy);
+            assertEquals("Z", copy.zone);
         }
 
         @Test

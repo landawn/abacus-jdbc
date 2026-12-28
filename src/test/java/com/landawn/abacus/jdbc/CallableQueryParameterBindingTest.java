@@ -75,7 +75,9 @@ import org.mockito.Mockito;
 import com.landawn.abacus.type.AbstractType;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.type.TypeFactory;
+import com.landawn.abacus.util.EntityId;
 import com.landawn.abacus.util.Holder;
+import com.landawn.abacus.util.Seid;
 import com.landawn.abacus.util.u;
 
 class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
@@ -223,6 +225,59 @@ class CallableQueryParameterBindingTest extends CallableQueryTestSupport {
         parameters.put("code", "abc");
         callableQuery.setParameters((Object) parameters);
         verify(callableStatement).setString("code", "abc");
+    }
+
+    // An EntityId was rejected as neither a bean nor a map, unlike in NamedQuery.
+    @Test
+    void objectOverloadBindsEntityIdByKey() throws Exception {
+        final InputStream input = new ByteArrayInputStream(new byte[] { 7 });
+
+        assertSame(callableQuery, callableQuery.setParameters(Seid.of("Order.id", 12L, "Order.code", null)));
+        verify(callableStatement).setLong("id", 12L);
+        verify(callableStatement).setObject("code", null);
+
+        callableQuery.setParameters(Seid.of("first", input, "second", input));
+        final ArgumentCaptor<InputStream> bound = ArgumentCaptor.forClass(InputStream.class);
+        verify(callableStatement).setBinaryStream(eq("first"), bound.capture());
+        verify(callableStatement).setBinaryStream(eq("second"), bound.capture());
+        for (final InputStream copy : bound.getAllValues()) {
+            assertArrayEquals(new byte[] { 7 }, copy.readAllBytes());
+        }
+        verify(callableStatement, never()).close();
+    }
+
+    // The properties of such a class, not its keys, were sent to the driver as procedure parameter names.
+    @Test
+    void objectOverloadUsesEntityIdEntriesEvenForABeanClass() throws SQLException {
+        final EntityId id = mock(BeanLikeEntityId.class);
+        final Set<Map.Entry<String, Object>> entries = Set.of(Map.entry("code", "abc"));
+        when(id.entrySet()).thenReturn(entries);
+
+        callableQuery.setParameters(id);
+
+        verify(callableStatement).setString("code", "abc");
+        verify(callableStatement, never()).setString(eq("label"), any());
+    }
+
+    @Test
+    void failedEntityIdBindingClosesTheQuery() throws SQLException {
+        final SQLException failure = new SQLException("unknown parameter");
+        doThrow(failure).when(callableStatement).setString("code", "abc");
+
+        assertSame(failure, assertThrows(SQLException.class, () -> callableQuery.setParameters(Seid.of("code", "abc"))));
+        verify(callableStatement).close();
+    }
+
+    public abstract static class BeanLikeEntityId implements EntityId {
+        private String label;
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
     }
 
     @ParameterizedTest

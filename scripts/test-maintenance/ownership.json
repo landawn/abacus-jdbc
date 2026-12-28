@@ -25,6 +25,10 @@
       "DaoImpl",
       "DaoUtil"
     ],
+    "BatchJoinDeliveryTest": [
+      "BatchProjection",
+      "JoinDelivery"
+    ],
     "BinaryKeyMatchingTest": [
       "DaoUtil",
       "BatchUpsert",
@@ -145,6 +149,10 @@
       "JdbcUtil",
       "JdbcFailures"
     ],
+    "JoinEntityDeleteNoOpTest": [
+      "JoinEntityDeleteOps",
+      "UncheckedJoinEntityDeleteOps"
+    ],
     "JoinEntityNullTargetEntityClassTest": [
       "JoinEntityReadOps",
       "UncheckedJoinEntityReadOps"
@@ -181,6 +189,10 @@
     "JoinTaskObserverFailureTest": [
       "JoinTasks",
       "DaoUtil"
+    ],
+    "JoinedReadDeliveryTest": [
+      "JoinDelivery",
+      "BatchProjection"
     ],
     "OutsideTransactionLeakedRollbackSpringSuspensionTest": [
       "TransactionContext"

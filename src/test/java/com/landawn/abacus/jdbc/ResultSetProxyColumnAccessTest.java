@@ -522,14 +522,12 @@ class ResultSetProxyColumnAccessTest extends ResultSetProxyTestSupport {
     }
 
     @Test
-    void readingLobsAfterAnotherColumnDoesNotRequireMoreMetadata() throws SQLException {
+    void readingLobsDoesNotRequireMetadata() throws SQLException {
         final ResultSet raw = mock(ResultSet.class);
-        final ResultSetMetaData metadata = mock(ResultSetMetaData.class);
         final Blob blob = mock(Blob.class);
         final Clob clob = mock(Clob.class);
         final byte[] bytes = { 5, 8 };
-        when(raw.getMetaData()).thenReturn(metadata).thenThrow(new SQLException("metadata already read"));
-        when(metadata.getColumnCount()).thenReturn(3);
+        when(raw.getMetaData()).thenThrow(new SQLException("metadata unavailable"));
         when(raw.getObject(1)).thenReturn("name");
         when(raw.getObject(2)).thenReturn(blob);
         when(raw.getObject(3)).thenReturn(clob);
@@ -544,7 +542,7 @@ class ResultSetProxyColumnAccessTest extends ResultSetProxyTestSupport {
         assertEquals("abc", wrapped.getObject(3));
         verify(blob).free();
         verify(clob).free();
-        verify(raw).getMetaData();
+        verify(raw, never()).getMetaData();
     }
 
     @Test

@@ -19,7 +19,10 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
 import java.util.Map;
+import java.util.SimpleTimeZone;
+import java.util.TimeZone;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -32,6 +35,7 @@ import java.util.function.LongSupplier;
 import javax.sql.DataSource;
 
 import org.h2.jdbcx.JdbcDataSource;
+import org.h2.util.DateTimeUtils;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
@@ -40,6 +44,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.util.Throwables;
 
 @Tag("integration")
 @Tag("2025")
@@ -622,6 +627,126 @@ class DBLockIntegrationTest extends TestBase {
             assertTrue(fixture.lock.unlock("expired-resource", renewedExpiredCode));
             assertTrue(fixture.lock.unlock("stale-resource", renewedStaleCode));
         }
+    }
+
+    // The date/time columns hold the wall clock of the JVM's time zone, which repeats an hour when daylight saving time ends.
+    // America/New_York went back from 02:00 to 01:00 at 2024-11-03T06:00:00Z.
+    private static final long CLOCK_SET_BACK_AT = Instant.parse("2024-11-03T06:00:00Z").toEpochMilli();
+
+    @ParameterizedTest
+    @CsvSource({ "-120, , -119, tryLock", // the lease ends after the change, at a lower wall-clock time than now
+            "-150, -100, -50, tryLock", // the same after a renewal
+            "-30, 1, 2, tryLock", // refreshed after the change, at a lower wall-clock time than one minute ago
+            "-30, 0, 59, tryLock", //
+            "-30, 1, 2, newInstance" })
+    void aRenewedLeaseIsNotReclaimedWhenDaylightSavingTimeEnds(final long acquired, final Long refreshed, final long contended, final String contender)
+            throws Exception {
+        inNewYork((database, now) -> {
+            try (DBLock holder = unscheduledLock(database, now)) {
+                now.set(CLOCK_SET_BACK_AT + acquired * 1000L);
+                final String code = holder.tryLock("resource", 180_000L, 0L);
+                assertNotNull(code);
+
+                if (refreshed != null) {
+                    now.set(CLOCK_SET_BACK_AT + refreshed * 1000L);
+                    holder.refreshLocks();
+                }
+
+                now.set(CLOCK_SET_BACK_AT + contended * 1000L);
+                try (DBLock other = unscheduledLock(database, now)) { // also removes stale rows of this host
+                    if (contender.equals("tryLock")) {
+                        assertNull(other.tryLock("resource", 60_000L, 0L));
+                    }
+                }
+
+                assertTrue(holder.unlock("resource", code), "The live lease was reclaimed");
+            }
+        });
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "-7200, 10, 11", // before the repeated hour, an expired lease can be reclaimed at once
+            "-1800, 180, 61", // within its first pass, once it has not been refreshed for a minute
+            "-1800, 10, 61", //
+            "600, 10, 11", // within its second pass, and afterwards, at once
+            "7200, 10, 11", //
+            "7200, 180, 61" })
+    void anAbandonedLeaseIsStillReclaimedAroundTheEndOfDaylightSavingTime(final long acquired, final long liveSeconds, final long elapsedSeconds)
+            throws Exception {
+        inNewYork((database, now) -> {
+            now.set(CLOCK_SET_BACK_AT + acquired * 1000L);
+            try (DBLock abandoned = unscheduledLock(database, now);
+                 DBLock other = unscheduledLock(database, now)) {
+                assertNotNull(abandoned.tryLock("resource", liveSeconds * 1000L, 0L));
+                assertNull(other.tryLock("resource", 60_000L, 0L));
+
+                now.addAndGet(elapsedSeconds * 1000L);
+                assertNotNull(other.tryLock("resource", 60_000L, 0L));
+            }
+        });
+    }
+
+    // The holder's clock is two seconds ahead, or it refreshed the row after the contender had read the clock.
+    @Test
+    void aLeaseRefreshedJustAfterTheClockWasSetBackIsNotReclaimedByAContenderStillBeforeIt() throws Exception {
+        inNewYork((database, holderNow) -> {
+            final AtomicLong contenderNow = new AtomicLong(CLOCK_SET_BACK_AT - 1000L);
+            holderNow.set(CLOCK_SET_BACK_AT - 30_000L);
+            try (DBLock holder = unscheduledLock(database, holderNow)) {
+                final String code = holder.tryLock("resource", 180_000L, 0L);
+                assertNotNull(code);
+                holderNow.set(CLOCK_SET_BACK_AT + 1000L);
+                holder.refreshLocks();
+
+                try (DBLock other = unscheduledLock(database, contenderNow)) {
+                    assertNull(other.tryLock("resource", 60_000L, 0L));
+                }
+                assertTrue(holder.unlock("resource", code), "The live lease was reclaimed");
+            }
+        });
+    }
+
+    // Such a zone has no java.time rules to look up. Creating a DBLock failed, and expired rows were never removed.
+    @Test
+    void anExpiredLeaseIsReclaimedInACustomDefaultTimeZone() throws Exception {
+        inTimeZone(new SimpleTimeZone(0, "Plant-1"), "UTC", (database, now) -> {
+            try (DBLock abandoned = unscheduledLock(database, now);
+                 DBLock other = unscheduledLock(database, now)) {
+                assertNotNull(abandoned.tryLock("resource", 10_000L, 0L));
+                assertNull(other.tryLock("resource", 60_000L, 0L));
+
+                now.addAndGet(11_000L);
+                assertNotNull(other.tryLock("resource", 60_000L, 0L));
+            }
+        });
+    }
+
+    private static void inNewYork(final Throwables.BiConsumer<JdbcDataSource, AtomicLong, Exception> test) throws Exception {
+        inTimeZone(TimeZone.getTimeZone("America/New_York"), "America/New_York", test);
+    }
+
+    private static void inTimeZone(final TimeZone zone, final String sessionZone, final Throwables.BiConsumer<JdbcDataSource, AtomicLong, Exception> test)
+            throws Exception {
+        final TimeZone original = TimeZone.getDefault();
+        TimeZone.setDefault(zone);
+        try {
+            final JdbcDataSource database = new JdbcDataSource();
+            // H2 caches the JVM's default time zone, so the session's has to be set too.
+            database.setURL("jdbc:h2:mem:lock_dst_" + System.nanoTime() + ";TIME ZONE=" + sessionZone);
+            try (Connection keepOpen = database.getConnection()) {
+                test.accept(database, new AtomicLong(CLOCK_SET_BACK_AT));
+            }
+        } finally {
+            TimeZone.setDefault(original);
+            // Otherwise H2 would keep New York for all later tests if this one is the first in the JVM to use it.
+            DateTimeUtils.resetCalendar();
+        }
+    }
+
+    private static DBLock unscheduledLock(final DataSource ds, final AtomicLong now) throws Exception {
+        final DBLock lock = new DBLock(ds, "dst_locks", now::get);
+        ((ScheduledFuture<?>) field(lock, "scheduledFuture")).cancel(false);
+        return lock;
     }
 
     // =========================================================================

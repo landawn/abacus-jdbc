@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.atMost;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -1149,45 +1150,13 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = { 0, 1, 2 })
-    void rowIteratorCloseCallbackRunsOnceWithoutClosingBorrowedResultSet(final int variant) throws SQLException {
-        final AtomicInteger closes = new AtomicInteger();
-        final ObjIteratorEx<Integer> iterator = closeableRowIterator(variant, closes::incrementAndGet);
-
-        iterator.closeResource();
-        iterator.closeResource();
-
-        assertEquals(1, closes.get());
-        verify(mockResultSet, never()).close();
-        verify(mockResultSet, never()).next();
-    }
-
-    @ParameterizedTest
-    @ValueSource(ints = { 0, 1, 2 })
-    void rowIteratorCloseWithoutCallbackKeepsBorrowedResultSet(final int variant) throws SQLException {
-        final ObjIteratorEx<Integer> iterator = closeableRowIterator(variant, null);
+    @ValueSource(ints = { 0, 1, 2, 3 })
+    void closedRowIteratorEndsAndKeepsBorrowedResultSet(final int variant) throws SQLException {
+        final ObjIteratorEx<Integer> iterator = rowIterator(mockResultSet, variant);
 
         assertDoesNotThrow(iterator::closeResource);
         assertDoesNotThrow(iterator::closeResource);
 
-        verify(mockResultSet, never()).close();
-        verify(mockResultSet, never()).next();
-    }
-
-    @ParameterizedTest
-    @ValueSource(ints = { 0, 1, 2 })
-    void failedRowIteratorCloseCallbackIsNotRetried(final int variant) throws SQLException {
-        final AtomicInteger closes = new AtomicInteger();
-        final IllegalStateException failure = new IllegalStateException("close failed");
-        final ObjIteratorEx<Integer> iterator = closeableRowIterator(variant, () -> {
-            closes.incrementAndGet();
-            throw failure;
-        });
-
-        assertSame(failure, assertThrows(IllegalStateException.class, iterator::closeResource));
-        assertDoesNotThrow(iterator::closeResource);
-
-        assertEquals(1, closes.get());
         assertFalse(iterator.hasNext());
         assertEquals(0, iterator.count());
         iterator.advance(1);
@@ -1203,13 +1172,13 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
         final ObjIteratorEx<Integer> iterator = switch (variant) {
             case 0 -> JdbcUtil.iterate(mockResultSet, (RowMapper<Integer>) row -> {
                 throw failure;
-            }, null);
+            });
             case 1 -> JdbcUtil.iterate(mockResultSet, row -> true, (RowMapper<Integer>) row -> {
                 throw failure;
-            }, null);
+            });
             case 2 -> JdbcUtil.iterate(mockResultSet, (BiRowMapper<Integer>) (row, labels) -> {
                 throw failure;
-            }, null);
+            });
             default -> JdbcUtil.iterate(mockResultSet, (row, labels) -> true, (BiRowMapper<Integer>) (row, labels) -> {
                 throw failure;
             });
@@ -1264,7 +1233,7 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
         final AtomicInteger rowNumber = new AtomicInteger();
         when(mockResultSet.getType()).thenReturn(ResultSet.TYPE_FORWARD_ONLY);
         when(mockResultSet.next()).thenAnswer(call -> rowNumber.incrementAndGet() <= 4);
-        final ObjIteratorEx<Integer> iterator = JdbcUtil.iterate(mockResultSet, (RowMapper<Integer>) row -> rowNumber.get(), null);
+        final ObjIteratorEx<Integer> iterator = JdbcUtil.iterate(mockResultSet, (RowMapper<Integer>) row -> rowNumber.get());
 
         if (lookahead) {
             assertTrue(iterator.hasNext());
@@ -1289,7 +1258,7 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
         };
         final ObjIteratorEx<Integer> iterator = withLabels
                 ? JdbcUtil.iterate(mockResultSet, (row, labels) -> rowNumber.get() % 2 == 0, (row, labels) -> mapper.apply(row))
-                : JdbcUtil.iterate(mockResultSet, row -> rowNumber.get() % 2 == 0, mapper, null);
+                : JdbcUtil.iterate(mockResultSet, row -> rowNumber.get() % 2 == 0, mapper);
 
         assertTrue(iterator.hasNext());
         iterator.advance(1);
@@ -1312,7 +1281,7 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
         when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("payload");
         final RowMapper<Blob> mapper = Jdbc.Columns.ColumnOne.GET_BLOB;
         final ObjIteratorEx<Blob> rows = withLabels ? JdbcUtil.iterate(mockResultSet, (row, labels) -> position.get() % 2 == 0, mapper.toBiRowMapper())
-                : JdbcUtil.iterate(mockResultSet, row -> position.get() % 2 == 0, mapper, null);
+                : JdbcUtil.iterate(mockResultSet, row -> position.get() % 2 == 0, mapper);
 
         assertTrue(rows.hasNext());
         rows.advance(1);
@@ -1336,7 +1305,7 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
         final ObjIteratorEx<?> rows = bean
                 ? JdbcUtil.iterate(mockResultSet, (rs, labels) -> rs.getBoolean(2),
                         BiRowMapper.builder().get("payload", Jdbc.ColumnGetter.GET_BLOB).to(Payload.class))
-                : JdbcUtil.iterate(mockResultSet, rs -> rs.getBoolean(2), RowMapper.toDisposableObjArray(), null);
+                : JdbcUtil.iterate(mockResultSet, rs -> rs.getBoolean(2), RowMapper.toDisposableObjArray());
 
         assertTrue(rows.hasNext());
         rows.advance(1);
@@ -1356,7 +1325,7 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
         when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("payload");
         final boolean adapted = reader.equals("adapted");
         final RowMapper<Object[]> mapper = adapted ? BiRowMapper.TO_ARRAY.toRowMapper() : RowMapper.builder().get(1, (row, i) -> row.getBlob(i)).toArray();
-        final ObjIteratorEx<Object[]> rows = JdbcUtil.iterate(mockResultSet, row -> true, mapper, null);
+        final ObjIteratorEx<Object[]> rows = JdbcUtil.iterate(mockResultSet, row -> true, mapper);
 
         rows.advance(2);
         verify(mockResultSet, never()).getBlob(1);
@@ -1729,6 +1698,188 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
         verify(custom, never()).free();
     }
 
+    @lombok.Data
+    public static class PageDoc {
+        private java.sql.Blob content;
+    }
+
+    // Pages of one bean each, followed by an empty page.
+    private void stubBeanPages(final java.sql.Blob... handles) throws SQLException {
+        final List<ResultSet> pages = new ArrayList<>();
+        for (final java.sql.Blob handle : handles) {
+            final ResultSet page = arrayPage();
+            when(page.next()).thenReturn(true, false);
+            when(page.getBlob(1)).thenReturn(handle);
+            pages.add(page);
+        }
+        pages.add(arrayPage());
+        stubArrayPages(pages.toArray(new ResultSet[0]));
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("content");
+    }
+
+    private Stream<List<PageDoc>> beanPages(final boolean labels, final Jdbc.BiParametersSetter<AbstractQuery, List<PageDoc>> setter) {
+        final String sql = "SELECT content FROM documents WHERE content > ?";
+        return labels ? JdbcUtil.queryByPage(mockConnection, sql, 10, setter, Jdbc.BiResultExtractor.toList(PageDoc.class))
+                : JdbcUtil.queryByPage(mockConnection, sql, 10, setter, Jdbc.ResultExtractor.toList(PageDoc.class));
+    }
+
+    // Only the bean mapper knows the handles in such a page: its shape does not tell them, unlike that of a Dataset.
+    @ParameterizedTest
+    @CsvSource({ "count, false", "count, true", "step, false", "closeAfterHasNext, false", "closeAfterHasNext, true", "queryCloseFails, false",
+            "closedByQueryClose, false" })
+    void queryByPage_beanPagesNobodyReceives_releaseTheirHandles(final String ending, final boolean labels) throws SQLException {
+        final java.sql.Blob first = mock(java.sql.Blob.class);
+        final java.sql.Blob second = mock(java.sql.Blob.class);
+        final IllegalStateException failure = new IllegalStateException("query close");
+        final AtomicReference<Stream<List<PageDoc>>> opened = new AtomicReference<>();
+        stubBeanPages(first, second);
+
+        try (Stream<List<PageDoc>> pages = beanPages(labels, (query, previous) -> {
+            if (previous != null) {
+                // Still usable as the cursor of this query.
+                verify(previous.get(0).getContent(), never()).free();
+            } else if ("queryCloseFails".equals(ending)) {
+                query.closeAfterExecution(false);
+                query.onClose(() -> {
+                    throw failure;
+                });
+            } else if ("closedByQueryClose".equals(ending)) {
+                query.onClose(() -> opened.get().close());
+            }
+        })) {
+            opened.set(pages);
+            switch (ending) {
+                case "count" -> assertEquals(2, pages.count());
+                case "step" -> assertSame(first, pages.step(2).toList().get(0).get(0).getContent());
+                case "closeAfterHasNext" -> assertTrue(Stream.iteratorWithoutCloseWarning(pages).hasNext());
+                case "queryCloseFails" -> assertSame(failure, assertThrows(IllegalStateException.class, pages::toList));
+                default -> assertTrue(pages.toList().isEmpty());
+            }
+        }
+
+        final boolean counted = "count".equals(ending);
+        final boolean stepped = "step".equals(ending);
+        verify(first, times(stepped ? 0 : 1)).free();
+        verify(second, times(counted || stepped ? 1 : 0)).free();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "count", "closeAfterHasNext" })
+    void queryByPage_handleBoundByTheCallerInABeanPage_isNotFreed(final String ending) throws SQLException {
+        final java.sql.Blob bound = mock(java.sql.Blob.class);
+        stubBeanPages(bound);
+
+        try (Stream<List<PageDoc>> pages = beanPages(false, (query, previous) -> query.setBlob(1, bound))) {
+            if ("count".equals(ending)) {
+                assertEquals(1, pages.count());
+            } else {
+                assertTrue(Stream.iteratorWithoutCloseWarning(pages).hasNext());
+            }
+        }
+
+        verify(bound, never()).free();
+    }
+
+    // The merge reads the handles into a Dataset first, which does not know who owns a handle the driver returns again.
+    @ParameterizedTest
+    @ValueSource(strings = { "count", "closeAfterHasNext" })
+    void queryByPage_mergedPagesNobodyReceives_releaseOnlyTheirOwnHandles(final String ending) throws SQLException {
+        final java.sql.Blob bound = mock(java.sql.Blob.class);
+        final java.sql.Blob delivered = mock(java.sql.Blob.class);
+        final java.sql.Blob own = mock(java.sql.Blob.class);
+        stubBeanPages(delivered, own, bound, delivered);
+
+        try (Stream<List<PageDoc>> pages = JdbcUtil.queryByPage(mockConnection, "SELECT content FROM documents WHERE content > ?", 10,
+                (query, previous) -> query.setBlob(1, bound), Jdbc.ResultExtractor.toMergedList(PageDoc.class, "content"))) {
+            final ObjIteratorEx<List<PageDoc>> iterator = (ObjIteratorEx<List<PageDoc>>) Stream.iteratorWithoutCloseWarning(pages);
+            assertSame(delivered, iterator.next().get(0).getContent());
+            if ("count".equals(ending)) {
+                assertEquals(3, iterator.count());
+            } else {
+                iterator.advance(2);
+                assertTrue(iterator.hasNext());
+            }
+        }
+
+        verify(own).free();
+        verify(bound, never()).free();
+        verify(delivered, never()).free();
+    }
+
+    // A later page that nobody receives can hold a handle of an earlier page. It is the caller's if that page was delivered.
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void queryByPage_handleReturnedByTwoBeanPages_isNotFreedUnderItsReceiverOrTwice(final boolean delivered) throws SQLException {
+        final java.sql.Blob echoed = mock(java.sql.Blob.class);
+        stubBeanPages(echoed, echoed);
+
+        try (Stream<List<PageDoc>> pages = beanPages(false, (query, previous) -> {
+        })) {
+            final ObjIteratorEx<List<PageDoc>> iterator = (ObjIteratorEx<List<PageDoc>>) Stream.iteratorWithoutCloseWarning(pages);
+            if (delivered) {
+                assertSame(echoed, iterator.next().get(0).getContent());
+            } else {
+                iterator.advance(1);
+            }
+            assertTrue(iterator.hasNext());
+            verify(echoed, never()).free();
+        }
+
+        // The stream cannot tell an echoed handle from one lent by a custom getter, so it may leave it open.
+        verify(echoed, atMost(delivered ? 0 : 1)).free();
+    }
+
+    @lombok.Data
+    public static class PageStreamDoc {
+        private java.io.BufferedInputStream content;
+    }
+
+    // The mapper opens this stream on the locator the driver returned. Closing the stream also frees the locator.
+    @Test
+    void queryByPage_streamOpenedForASkippedBeanPage_isClosed() throws SQLException {
+        final AtomicInteger closed = new AtomicInteger();
+        final java.sql.Blob locator = mock(java.sql.Blob.class);
+        when(locator.getBinaryStream()).thenAnswer(call -> new java.io.ByteArrayInputStream(new byte[] { 1 }) {
+            @Override
+            public void close() {
+                closed.incrementAndGet();
+            }
+        });
+        final ResultSet first = arrayPage();
+        when(first.next()).thenReturn(true, false);
+        when(first.getBlob(1)).thenReturn(locator);
+        final ResultSet last = arrayPage();
+        stubArrayPages(first, last);
+        when(mockResultSetMetaData.getColumnLabel(1)).thenReturn("content");
+
+        try (Stream<List<PageStreamDoc>> pages = JdbcUtil.queryByPage(mockConnection, "SELECT content FROM documents", 10, (query, previous) -> {
+            if (previous != null) {
+                assertNotNull(previous.get(0).getContent());
+                assertEquals(0, closed.get());
+            }
+        }, Jdbc.BiResultExtractor.toList(BiRowMapper.builder().get("content", Jdbc.ColumnGetter.GET_BLOB).to(PageStreamDoc.class)))) {
+            assertEquals(1, pages.count());
+        }
+
+        assertEquals(1, closed.get());
+        verify(locator).free();
+    }
+
+    @Test
+    void queryByPage_deliveredBeanPages_keepTheirHandles() throws SQLException {
+        final java.sql.Blob first = mock(java.sql.Blob.class);
+        final java.sql.Blob second = mock(java.sql.Blob.class);
+        stubBeanPages(first, second);
+
+        try (Stream<List<PageDoc>> pages = beanPages(false, (query, previous) -> {
+        })) {
+            assertEquals(List.of(first, second), pages.map(page -> page.get(0).getContent()).toList());
+        }
+
+        verify(first, never()).free();
+        verify(second, never()).free();
+    }
+
     @ParameterizedTest(name = "dataSource={0}, named={1}, extractor={2}")
     @CsvSource({ "false, false, 0", "false, false, 1", "false, false, 2", "false, true, 0", "false, true, 1", "false, true, 2", "true, false, 0",
             "true, false, 1", "true, false, 2", "true, true, 0", "true, true, 1", "true, true, 2" })
@@ -1848,20 +1999,11 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
         assertEquals(List.of(prior, close), List.of(read.getSuppressed()));
     }
 
-    private ObjIteratorEx<Integer> closeableRowIterator(final int variant, final Runnable onClose) {
-        return switch (variant) {
-            case 0 -> JdbcUtil.iterate(mockResultSet, (RowMapper<Integer>) row -> 1, onClose);
-            case 1 -> JdbcUtil.iterate(mockResultSet, row -> true, row -> 1, onClose);
-            case 2 -> JdbcUtil.iterate(mockResultSet, (BiRowMapper<Integer>) (row, labels) -> 1, onClose);
-            default -> throw new AssertionError(variant);
-        };
-    }
-
     private static ObjIteratorEx<Integer> rowIterator(final ResultSet rs, final int variant) {
         return switch (variant) {
-            case 0 -> JdbcUtil.iterate(rs, (RowMapper<Integer>) row -> 1, null);
-            case 1 -> JdbcUtil.iterate(rs, row -> true, row -> 1, null);
-            case 2 -> JdbcUtil.iterate(rs, (BiRowMapper<Integer>) (row, labels) -> 1, null);
+            case 0 -> JdbcUtil.iterate(rs, (RowMapper<Integer>) row -> 1);
+            case 1 -> JdbcUtil.iterate(rs, row -> true, row -> 1);
+            case 2 -> JdbcUtil.iterate(rs, (BiRowMapper<Integer>) (row, labels) -> 1);
             default -> JdbcUtil.iterate(rs, (row, labels) -> true, (row, labels) -> 1);
         };
     }
@@ -1943,7 +2085,7 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
         final ResultSet rs = twoRowsWithFailingMetadata(cursorRow, 1);
         final BiRowMapper<String> rowMapper = (r, labels) -> labels.get(0) + "=" + r.getInt(1);
 
-        final var iter = JdbcUtil.iterate(rs, rowMapper, (Runnable) null);
+        final var iter = JdbcUtil.iterate(rs, rowMapper);
 
         assertTrue(iter.hasNext());
         assertThrows(UncheckedSQLException.class, iter::next);
@@ -1963,7 +2105,7 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
         final ResultSet rs = twoRowsWithFailingMetadata(cursorRow, 1);
         final BiRowMapper<String> rowMapper = (r, labels) -> labels.get(0) + "=" + r.getInt(1);
 
-        final var iter = JdbcUtil.iterate(rs, rowMapper, (Runnable) null);
+        final var iter = JdbcUtil.iterate(rs, rowMapper);
 
         assertThrows(UncheckedSQLException.class, iter::next);
         assertEquals(2, iter.count());
@@ -2823,7 +2965,7 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
     void skipAndRowIterator_coverCancellationDuringNextGetRowIsAfterLastAndFailedAbsolute() throws SQLException {
         // 1. skip(rs, 1, owner) where rs.next() cancels the iterator (second !rowsReleased(owner) == false).
         final ResultSet rs1 = mock(ResultSet.class);
-        final var iter1 = JdbcUtil.iterate(rs1, rs -> rs.getObject(1), null);
+        final var iter1 = JdbcUtil.iterate(rs1, rs -> rs.getObject(1));
         when(rs1.next()).thenAnswer(inv -> {
             JdbcUtil.cancelRows(iter1);
             return true;
@@ -2833,7 +2975,7 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
 
         // 2. skip(rs, 2, owner) where rs.getRow() cancels the iterator and throws SQLException (!rowsReleased false at catch).
         final ResultSet rs2 = mock(ResultSet.class);
-        final var iter2 = JdbcUtil.iterate(rs2, rs -> rs.getObject(1), null);
+        final var iter2 = JdbcUtil.iterate(rs2, rs -> rs.getObject(1));
         when(rs2.getRow()).thenAnswer(inv -> {
             JdbcUtil.cancelRows(iter2);
             throw new SQLException("getRow failed");
@@ -2843,7 +2985,7 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
 
         // 3. skip(rs, 2, owner) where getRow() == 0 and isAfterLast() cancels and returns false (rowsReleased true before forward check).
         final ResultSet rs3 = mock(ResultSet.class);
-        final var iter3 = JdbcUtil.iterate(rs3, rs -> rs.getObject(1), null);
+        final var iter3 = JdbcUtil.iterate(rs3, rs -> rs.getObject(1));
         when(rs3.getRow()).thenReturn(0);
         when(rs3.isAfterLast()).thenAnswer(inv -> {
             JdbcUtil.cancelRows(iter3);
@@ -2867,7 +3009,7 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
         assertEquals(2L, JdbcUtil.skip(rs5, 2));
 
         final ResultSet rs6 = mock(ResultSet.class);
-        final var iter6 = JdbcUtil.iterate(rs6, rs -> rs.getObject(1), null);
+        final var iter6 = JdbcUtil.iterate(rs6, rs -> rs.getObject(1));
         when(rs6.getType()).thenReturn(ResultSet.TYPE_SCROLL_INSENSITIVE);
         when(rs6.getRow()).thenReturn(1, 0);
         when(rs6.absolute(3)).thenThrow(new SQLException("absolute failed"));
@@ -2880,7 +3022,7 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
 
         // 6. advance(2) where skip returns 2 (< rowsToSkip is FALSE) but getRow() after absolute cancels iterator (|| cancelled TRUE).
         final ResultSet rs7 = mock(ResultSet.class);
-        final var iter7 = JdbcUtil.iterate(rs7, rs -> rs.getObject(1), null);
+        final var iter7 = JdbcUtil.iterate(rs7, rs -> rs.getObject(1));
         when(rs7.getType()).thenReturn(ResultSet.TYPE_SCROLL_INSENSITIVE);
         when(rs7.getRow()).thenReturn(1).thenAnswer(inv -> {
             JdbcUtil.cancelRows(iter7);
@@ -2895,7 +3037,7 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
     void rowIteratorCount_stopsWhenNextCancelsOrClosesResource() throws SQLException {
         // 1. rs.next() calls cancelRows(iter) -> hits 4th operand (!cancelled) in count() while loop.
         final ResultSet rs1 = mock(ResultSet.class);
-        final var iter1 = JdbcUtil.iterate(rs1, rs -> rs.getObject(1), null);
+        final var iter1 = JdbcUtil.iterate(rs1, rs -> rs.getObject(1));
         when(rs1.next()).thenAnswer(inv -> {
             JdbcUtil.cancelRows(iter1);
             return true;
@@ -2904,7 +3046,7 @@ class JdbcUtilStreamTest extends JdbcUtilTestSupport {
 
         // 2. rs.next() calls closeResource() -> hits 3rd operand (resultSet != null) in count() while loop.
         final ResultSet rs2 = mock(ResultSet.class);
-        final var iter2 = JdbcUtil.iterate(rs2, rs -> rs.getObject(1), null);
+        final var iter2 = JdbcUtil.iterate(rs2, rs -> rs.getObject(1));
         when(rs2.next()).thenAnswer(inv -> {
             iter2.closeResource();
             return true;

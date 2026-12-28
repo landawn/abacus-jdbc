@@ -113,7 +113,11 @@ final class JdbcFailures {
         }
     }
 
-    /** Recognizes unavailable JDBC features, including legacy method stubs and drivers reporting only an SQLState. */
+    /**
+     * Recognizes unavailable JDBC features, including legacy method stubs and drivers reporting only an SQLState: class
+     * {@code 0A} ("feature not supported"), {@code HYC00} ("optional feature not implemented") or {@code S1C00} ("driver not
+     * capable", e.g. older MySQL Connector/J and ODBC-style drivers).
+     */
     static boolean isFeatureNotSupported(final Throwable failure) {
         if (failure instanceof SQLFeatureNotSupportedException || failure instanceof UnsupportedOperationException || failure instanceof AbstractMethodError) {
             return true;
